@@ -512,6 +512,12 @@ pub fn choose_with(
         residuals.copy_from_slice(kept);
     }
 
+    // Nothing beats a free coding. A silent fit from rest would give
+    // no orders in either search, even if the decoder has prior state.
+    if best_cost == 0 || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0)) {
+        return (best, best_cost);
+    }
+
     // The fit sees what came before as well as the block itself.
     let mut context = [0.0f64; FIT_CONTEXT + crate::format::MAX_BLOCK];
     let carried = past.len().min(FIT_CONTEXT);
@@ -648,9 +654,8 @@ pub fn choose_with(
         }
     }
 
-    if best.filter.fir.order == 0 && best.filter.iir.order == 0 {
-        fill_residuals(&best.filter, &state, samples, residuals);
-    }
+    // plain copied the samples up front. Only a winning filter
+    // overwrites those residuals.
     (best, best_cost)
 }
 
@@ -710,6 +715,24 @@ fn install(residuals: &[i32; MAX_IIR_ORDER], order: usize) -> FilterState {
 /// `x / (1 + B)`: what a second filter with taps `B` leaves the first one to
 /// model, `y[t] = x[t] − Σ b_k · y[t − k]`, run from rest.
 fn prefilter(samples: &[f64], taps: &[f64], out: &mut [f64]) {
+    // Keep the previous outputs in registers for both search designs.
+    if let &[a, b] = taps {
+        let (mut prev, mut older) = (0.0, 0.0);
+        for (&x, y) in samples.iter().zip(out) {
+            *y = (x - a * prev) - b * older;
+            older = prev;
+            prev = *y;
+        }
+        return;
+    }
+    if let &[a] = taps {
+        let mut prev = 0.0;
+        for (&x, y) in samples.iter().zip(out) {
+            *y = x - a * prev;
+            prev = *y;
+        }
+        return;
+    }
     for t in 0..samples.len() {
         let mut y = samples[t];
         for (k, tap) in taps.iter().enumerate() {
@@ -1528,6 +1551,25 @@ mod tests {
                     "order {order}, {coeff_bits} bits shifted {coeff_shift}, history {}",
                     taps.state.is_some()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn prefilter_matches_the_recurrence_from_rest() {
+        let signal: Vec<_> = tone(552, 11.0, 2_000_000.0)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        for taps in SECOND_FILTERS {
+            let mut got = vec![0.0; signal.len()];
+            prefilter(&signal, taps, &mut got);
+            for (i, &x) in signal.iter().enumerate() {
+                let mut expected = x;
+                for (j, tap) in taps.iter().take(i).enumerate() {
+                    expected -= tap * got[i - j - 1];
+                }
+                assert_eq!(got[i].to_bits(), expected.to_bits());
             }
         }
     }
