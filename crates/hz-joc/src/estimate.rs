@@ -1094,30 +1094,14 @@ impl Fitter {
     /// The object's error over the frame and half the next, ramped, and
     /// stepped at each split from one: its sums against the downmix, slot
     /// by slot, kept for the step chosen.
+    #[allow(clippy::needless_range_loop)] // matrices indexed as matrices
     fn weigh(
         &mut self,
         frame: &Frame,
         slots: &[Slot; 2 * SLOTS],
         held: &Matrix,
     ) -> (f64, [f64; SLOTS + 1]) {
-        // Fix the matrix width for the two standard downmixes so the
-        // small dot products can be unrolled without changing their order.
-        match frame.channels {
-            5 => self.weigh_channels(frame, slots, held, 5),
-            7 => self.weigh_channels(frame, slots, held, 7),
-            _ => unreachable!("a five- or seven-channel downmix"),
-        }
-    }
-
-    #[inline(always)]
-    #[allow(clippy::needless_range_loop)]
-    fn weigh_channels(
-        &mut self,
-        frame: &Frame,
-        slots: &[Slot; 2 * SLOTS],
-        held: &Matrix,
-        n: usize,
-    ) -> (f64, [f64; SLOTS + 1]) {
+        let n = frame.channels;
         for (rhs, energy) in self.slot_rhs.iter_mut().zip(&mut self.slot_energy) {
             *rhs = [0.0; MAX_CHANNELS];
             *energy = 0.0;
@@ -1920,7 +1904,6 @@ impl Step {
 
 /// `Σ|o − mixᵀx|²` from the sums `a = Σ Re xxᴴ`, `g = Σ Re x·conj o` and
 /// `e = Σ|o|²`.
-#[inline(always)]
 fn error(
     a: &[[f64; MAX_CHANNELS]; MAX_CHANNELS],
     g: &[f64; MAX_CHANNELS],
@@ -2071,7 +2054,6 @@ impl Eliminated {
     /// a step of each at a time: each system's steps are its own, in its own
     /// order, but one's division need not wait on another's.
     #[allow(clippy::needless_range_loop)] // a textbook elimination, indexed as one
-    #[inline(always)]
     fn solve_side_by_side<const K: usize>(
         systems: [&Self; K],
         mut rhs: [[f64; MAX_CHANNELS]; K],
