@@ -40,7 +40,7 @@ EXTRA_CASES = {
 def run(binary, args, case, out):
     mode = CASES.get(case) or EXTRA_CASES[case]
     command = [binary, *mode.split(), "--config", os.devnull, args.master, "--out", out]
-    if args.frames:
+    if args.frames is not None:
         command.extend(["--frames", str(args.frames)])
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
@@ -85,6 +85,8 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("need at least one pair")
+    if args.frames is not None and args.frames < 1:
+        parser.error("--frames must be a positive integer")
     Path("target").mkdir(exist_ok=True)
     print("case      wall A  wall B  speed   CPU A   CPU B  output")
     with tempfile.TemporaryDirectory(dir="target") as temp:
