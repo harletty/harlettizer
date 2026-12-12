@@ -11,7 +11,7 @@
 //! layouts the mix presentation states: 7.1.4, and the stereo pair a decoder
 //! folds it to.
 //!
-//! The measurement runs on a thread of its own, and each unit's substreams
+//! The bed render and measurement run on their own threads. Each unit's substreams
 //! are coded on threads of theirs ([`hz_iamf::Writer::with_threads`]): the
 //! meters see every unit in order and each substream's coder the same calls,
 //! so the sequence is the same to the byte as on one thread, which is where
@@ -321,6 +321,63 @@ pub(crate) fn report_written(config: &Config, samples: u64, sample_rate: u32) ->
     Ok(())
 }
 
+/// Render the next bed while the previous unit's substreams are coded.
+/// Each buffer and any read error reach the writer in source order.
+struct Bed {
+    source: Source,
+    following: Following,
+    input_scale: f64,
+    quantiser: Quantiser,
+    levels: Levels,
+    raw: Vec<i32>,
+    input: Vec<f32>,
+    mixed: Vec<f64>,
+    at: u64,
+    total: u64,
+}
+
+impl Stage for Bed {
+    type In = Vec<i32>;
+    type Out = Result<Vec<i32>>;
+
+    fn run(&mut self, mut unit: Vec<i32>) -> Self::Out {
+        let width = self.following.channels();
+        let stride = self.source.channels();
+        let want = (self.total - self.at).min((unit.len() / width) as u64) as usize;
+        let got = if want == 0 {
+            0
+        } else {
+            match self.source.fill(&mut self.raw, want) {
+                Ok(got) => got,
+                Err(error) => {
+                    // Ignore queued requests after the first failed read.
+                    self.total = self.at;
+                    return Err(error);
+                }
+            }
+        };
+        if got < want {
+            self.total = self.at + got as u64;
+        }
+        unit.truncate(got * width);
+        if got == 0 {
+            return Ok(unit);
+        }
+        let input = &mut self.input[..got * stride];
+        for (x, &r) in input.iter_mut().zip(&self.raw) {
+            *x = (f64::from(r) * self.input_scale) as f32;
+        }
+        let mixed = &mut self.mixed[..unit.len()];
+        mixed.fill(0.0);
+        self.following.render(input, stride, got, self.at, mixed);
+        for (q, &m) in unit.iter_mut().zip(mixed.iter()) {
+            *q = self.quantiser.code(m, &mut self.levels);
+        }
+        self.at += got as u64;
+        Ok(unit)
+    }
+}
+
 pub fn run(config: Config) -> Result<()> {
     run_on(config, true)
 }
@@ -332,7 +389,7 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
         return crate::iamf_objects::run(config, threads);
     }
     let path = config.input.as_path();
-    let mut source = Source::open(path, config.mono_prefix.as_deref())?;
+    let source = Source::open(path, config.mono_prefix.as_deref())?;
     // Creating the output truncates it, and every file of the input is still
     // to be read: refuse one that is the input, before any work is done.
     hz_io::paths::refuse_inputs(source.files(), &config.out)?;
@@ -406,62 +463,50 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
         .map_or(source.frames(), |limit| limit.min(source.frames()));
     let mut progress = Progress::new(config.progress, total);
 
-    let mut raw = vec![0i32; frame * stride];
-    let mut input = vec![0f32; frame * stride];
-    let mut mixed = vec![0f64; frame * width];
-    let mut quantised = vec![0i32; frame * width];
+    let quantiser = Quantiser::bits(config.bits);
+    let full_scale = quantiser.full_scale();
+    let mut render = Lane::new(
+        Bed {
+            source,
+            following,
+            input_scale,
+            quantiser,
+            levels: Levels::default(),
+            raw: vec![0; frame * stride],
+            input: vec![0.0; frame * stride],
+            mixed: vec![0.0; frame * width],
+            at: 0,
+            total,
+        },
+        "iamf-bed",
+        threads,
+    );
+    for _ in 0..LANE_DEPTH {
+        render.send(vec![0; frame * width]);
+    }
+
     let measuring = Measuring {
         whole: Measure::new(sample_rate),
         dialogue: None,
     };
     let mut measurer = Measurer::new(measuring, frame * width, threads);
 
-    let quantiser = Quantiser::bits(config.bits);
-    let full_scale = quantiser.full_scale();
-    let mut levels = Levels::default();
-
     let mut at = 0u64;
     while at < total {
-        let want = (total - at).min(frame as u64) as usize;
-        let got = source.fill(&mut raw, want)?;
+        let quantised = render.recv()?;
+        let got = quantised.len() / width;
         if got == 0 {
             break;
         }
-        for (x, &r) in input[..got * stride].iter_mut().zip(&raw[..got * stride]) {
-            *x = (f64::from(r) * input_scale) as f32;
-        }
-
-        // The block, split at every update the master makes inside it so
-        // that each lands on its own sample.
-        mixed[..got * width].fill(0.0);
-        following.render(
-            &input[..got * stride],
-            stride,
-            got,
-            at,
-            &mut mixed[..got * width],
-        );
-
-        // Into the codec's integers, and measured as a decoder will hand them
-        // back: the bed as it is, and folded to stereo the decoder's way.
-        for (q, &m) in quantised[..got * width]
-            .iter_mut()
-            .zip(&mixed[..got * width])
-        {
-            *q = quantiser.code(m, &mut levels);
-        }
         let mut measured = measurer.unit();
-        for (f, &q) in measured.whole[..got * width]
-            .iter_mut()
-            .zip(&quantised[..got * width])
-        {
+        for (f, &q) in measured.whole[..got * width].iter_mut().zip(&quantised) {
             *f = (f64::from(q) / full_scale) as f32;
         }
         measured.len = got * width;
         measurer.push(measured);
 
         writer
-            .push(&quantised[..got * width], &[])
+            .push(&quantised, &[])
             .map_err(|e| Error::io(&config.out, e))?;
         at += got as u64;
         if let Some(progress) = progress.as_mut() {
@@ -470,7 +515,9 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
         if got < frame {
             break;
         }
+        render.send(quantised);
     }
+    let levels = render.into_stage().levels;
     if at == 0 {
         return Err(Error::unsupported(path, "no audio to encode"));
     }
