@@ -414,7 +414,30 @@ fn quantise(coefficients: &[f64]) -> Option<(u32, [i32; MAX_LPC_ORDER])> {
 /// predictor that has diverged and is not worth having.
 fn lpc_residual(samples: &[i64], coefficients: &[i32], shift: u32, out: &mut [i64]) -> bool {
     let order = coefficients.len();
-    for i in order..samples.len() {
+    // Adjacent predictions only read the original signal, so a group
+    // can share each tap. The shifted samples still fit their input i32.
+    const LANES: usize = 8;
+    let mut i = order;
+    while i + LANES <= samples.len() {
+        let mut prediction = [0i64; LANES];
+        for (j, &c) in coefficients.iter().enumerate() {
+            let at = i - 1 - j;
+            for (p, &x) in prediction.iter_mut().zip(&samples[at..at + LANES]) {
+                *p += i64::from(c) * i64::from(x as i32);
+            }
+        }
+        let mut overflow = 0i64;
+        for k in 0..LANES {
+            let r = samples[i + k] - (prediction[k] >> shift);
+            overflow |= r ^ i64::from(r as i32);
+            out[i + k] = r;
+        }
+        if overflow != 0 {
+            return false;
+        }
+        i += LANES;
+    }
+    for i in i..samples.len() {
         let mut prediction = 0i64;
         for (j, &c) in coefficients.iter().enumerate() {
             prediction += i64::from(c) * samples[i - 1 - j];
@@ -510,13 +533,17 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
         let start = (p * span).saturating_sub(predictor);
         let end = (p + 1) * span - predictor;
         let mut sum = 0u64;
-        let mut width = 1;
+        // LPC residuals fit i32. A fourth difference of i32 inputs
+        // needs at most 36 signed bits. Even 4608 folded codes fit u64.
+        // The highest set magnitude bit fixes the whole partition's width.
+        let mut magnitude = 0u64;
         for &r in &residual[start..end] {
-            sum = sum.saturating_add(zigzag(r));
-            width = width.max(signed_width(r));
+            let code = zigzag(r);
+            sum += code;
+            magnitude |= code >> 1;
         }
         sums[p] = sum;
-        widths[p] = width;
+        widths[p] = 65 - magnitude.leading_zeros();
         lengths[p] = (end - start) as u64;
     }
 
@@ -860,6 +887,42 @@ mod tests {
         (0..n)
             .map(|i| (amplitude * (std::f64::consts::TAU * i as f64 / period).sin()).round() as i32)
             .collect()
+    }
+
+    #[test]
+    fn batched_lpc_matches_each_scalar_prediction() {
+        let mut seed = 19u32;
+        for order in 1..=MAX_LPC_ORDER {
+            let taps: Vec<_> = (0..order).map(|i| (i as i32 - 4) * 1579).collect();
+            for len in [order + 1, order + 7, order + 8, order + 9, 127, 960] {
+                for shift in [0, 9, 15] {
+                    let samples: Vec<_> = (0..len)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            i64::from((seed as i32) >> 8)
+                        })
+                        .collect();
+                    let expected: Vec<_> = samples
+                        .windows(order + 1)
+                        .map(|w| {
+                            let p = w[..order]
+                                .iter()
+                                .rev()
+                                .zip(&taps)
+                                .map(|(&s, &t)| s * i64::from(t))
+                                .sum::<i64>();
+                            w[order] - (p >> shift)
+                        })
+                        .collect();
+                    let mut out = vec![0; len];
+                    let fits = lpc_residual(&samples, &taps, shift, &mut out);
+                    assert_eq!(fits, expected.iter().all(|&x| i32::try_from(x).is_ok()));
+                    if fits {
+                        assert_eq!(&out[order..], expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
