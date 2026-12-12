@@ -77,6 +77,30 @@ impl Quantiser {
         self.ceiling / self.full_scale
     }
 
+    /// Quantise a whole block. At unit step, the rounded value is
+    /// already on the grid. Convert just the largest magnitude back to
+    /// full scale, using the same rounding and clipping as `code`.
+    pub fn code_block(&self, input: &[f64], output: &mut [i32], levels: &mut Levels) {
+        assert_eq!(input.len(), output.len());
+        if input.is_empty() {
+            return;
+        }
+        if self.step != 1.0 || !(self.full_scale > 0.0 && self.full_scale.is_finite()) {
+            for (dst, &x) in output.iter_mut().zip(input) {
+                *dst = self.code(x, levels);
+            }
+            return;
+        }
+        let mut peak = 0.0f64;
+        for (dst, &x) in output.iter_mut().zip(input) {
+            let raw = (x * self.full_scale).round();
+            peak = peak.max(raw.abs());
+            levels.clipped += u64::from(!(self.floor..=self.ceiling).contains(&raw));
+            *dst = raw.clamp(self.floor, self.top) as i32;
+        }
+        levels.peak = levels.peak.max(peak / self.full_scale);
+    }
+
     /// `value`, at ±1, into the domain: rounded to the step, clamped, and
     /// counted in `levels`.
     #[inline]
@@ -93,6 +117,31 @@ impl Quantiser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_matches_individual_samples() {
+        for bits in [16, 24, 32] {
+            for step in [1.0, 16.0] {
+                let q = Quantiser::bits(bits).stepped(step);
+                let mut x = vec![0.0, -0.0, 1.0, -1.0, 1.25, -2.0, f64::INFINITY, f64::NAN];
+                for v in [-q.full_scale, 0.0, q.full_scale] {
+                    for d in -6..=6 {
+                        x.push((v + f64::from(d) * 0.5) / q.full_scale);
+                    }
+                }
+                let mut actual = Levels {
+                    peak: 0.7,
+                    clipped: 3,
+                };
+                let mut expected = actual;
+                let scalar: Vec<_> = x.iter().map(|&v| q.code(v, &mut expected)).collect();
+                let mut out = vec![0; x.len()];
+                q.code_block(&x, &mut out, &mut actual);
+                assert_eq!(out, scalar);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     /// Rounded to the step, clamped to the top of the domain that lands on
     /// it, and a clip counted only where the mix itself went past full scale.
