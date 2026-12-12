@@ -678,6 +678,15 @@ const WARM_UP: usize = 64;
 /// The state a decoder would hold after running `filter` over `samples`
 /// from rest.
 fn history_after(filter: &Filter, samples: &[i32]) -> State {
+    // Run the same short feedback loop as the actual block. Warm-up
+    // saturates on overflow, so replay that rare case with the scalar model.
+    let mut scratch = [0; WARM_UP];
+    if samples.len() <= WARM_UP && filter.iir.order <= 2 {
+        let residual = &mut scratch[..samples.len()];
+        if short_residuals(filter, &State::default(), samples, residual) != u32::MAX {
+            return state_from(samples, residual);
+        }
+    }
     let mut state = State::default();
     for sample in samples {
         let prediction = filter.predict(&state);
@@ -842,18 +851,7 @@ fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usi
     // cheapest found.
     let mut bound = budget;
     for codebook in huffman::NONE..=huffman::MAX_CODEBOOK {
-        // A coding's range only ever widens with the width, so the widths that
-        // hold this block are everything from the narrowest one upwards, and
-        // the narrowest is found by halving rather than by walking up from
-        // zero and failing ten times.
-        let holds = |width: u32| {
-            let (low, high) = huffman::range(codebook, width, 0);
-            lowest >= low && highest <= high
-        };
-        let estimate = estimated_width(codebook, lowest, highest);
-        let Some(narrowest) = narrowest_width_from(holds, estimate) else {
-            continue;
-        };
+        let narrowest = minimum_width(codebook, lowest, highest);
         for width in narrowest..=(narrowest + SWEEP).min(MAX_HUFF_LSBS) {
             let floor = residuals.len() * (width as usize + huffman::SHORTEST[codebook as usize]);
             if floor >= bound {
@@ -877,7 +875,7 @@ fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usi
 /// `holds` has to be monotone — false below the answer, true from it up —
 /// which the format's codings are: a wider field only ever spans more.
 ///
-/// Kept as what [`narrowest_width_from`] has to agree with.
+/// Kept as what [`minimum_width`] has to agree with.
 #[cfg(test)]
 fn narrowest_width(holds: impl Fn(u32) -> bool) -> Option<u32> {
     if !holds(MAX_HUFF_LSBS) {
@@ -896,42 +894,24 @@ fn narrowest_width(holds: impl Fn(u32) -> bool) -> Option<u32> {
     Some(low)
 }
 
-/// The narrowest width `holds` accepts, or `None` if none up to the widest
-/// does, walking from `estimate` rather than halving from the whole range.
-///
-/// `holds` has to be monotone, as for [`narrowest_width`], and then this is
-/// the same answer: if the estimate holds, the answer is the lowest width at
-/// or under it that still does, and if it does not, the first width above it
-/// that does. With an estimate within a width or two of the answer — see
-/// [`estimated_width`] — that is two or three calls where the halving made six,
-/// each one a pass over the codebook's range, twelve per candidate filter.
-fn narrowest_width_from(holds: impl Fn(u32) -> bool, estimate: u32) -> Option<u32> {
-    let mut width = estimate.min(MAX_HUFF_LSBS);
-    if holds(width) {
-        while width > 0 && holds(width - 1) {
-            width -= 1;
-        }
-        return Some(width);
-    }
-    while width < MAX_HUFF_LSBS {
-        width += 1;
-        if holds(width) {
-            return Some(width);
-        }
-    }
-    None
-}
-
-/// Near the narrowest width a codebook holds a block in, from the block's
-/// extremes: the codebooks span about `2^width` either side of nought with no
-/// codebook, and about eight times that with one.
-fn estimated_width(codebook: u8, lowest: i64, highest: i64) -> u32 {
-    let reach = (-lowest).max(highest + 1).max(1) as u64;
-    let bits = u64::BITS - (reach - 1).leading_zeros();
-    if codebook == huffman::NONE {
-        bits + 1
-    } else {
-        bits.saturating_sub(3)
+/// Invert the zero-offset ranges in `huffman::range`. For a positive
+/// width w, a block fits if max(-low, high+1) <= r * 2^w, with r equal
+/// to 1/2, 9, 8 or 15/2. Count the bits of (reach - 1) / r for integral
+/// r, doubling reach first for the last book. At width zero the raw
+/// coding holds only zero, and the last book holds -7..=7.
+/// A width over the field limit leaves the caller's sweep empty.
+#[inline]
+fn minimum_width(codebook: u8, lowest: i64, highest: i64) -> u32 {
+    let reach = (-lowest).max(highest + 1) as u64;
+    let bits = |v: u64| u64::BITS - v.leading_zeros();
+    match codebook {
+        0 if lowest == 0 && highest == 0 => 0,
+        0 => bits(reach - 1) + 1,
+        1 => bits((reach - 1) / 9),
+        2 => bits((reach - 1) / 8),
+        3 if lowest >= -7 && highest <= 7 => 0,
+        3 => bits((2 * reach - 1) / 15),
+        _ => unreachable!(),
     }
 }
 
@@ -984,6 +964,65 @@ pub fn plain(samples: &[i32], residuals: &mut [i32]) -> (Coding, usize) {
     }
 }
 
+/// The search designs use at most two feedback taps. Keep those
+/// residuals in registers and read each FIR window straight from a
+/// contiguous prefix and block. The eight possible FIR lengths are
+/// fixed per trial, so the inner dot product can be unrolled.
+fn short_residuals(filter: &Filter, start: &State, samples: &[i32], out: &mut [i32]) -> u32 {
+    let mut input = [0; MAX_ORDER + crate::format::MAX_BLOCK];
+    for (dst, src) in input.iter_mut().zip(start.signal.iter().rev()) {
+        *dst = *src;
+    }
+    input[MAX_ORDER..MAX_ORDER + samples.len()].copy_from_slice(samples);
+    let mut feedback = [0i64; 2];
+    for (dst, &src) in feedback
+        .iter_mut()
+        .zip(&filter.iir.coefficients[..filter.iir.order])
+    {
+        *dst = i64::from(src);
+    }
+    #[inline(always)]
+    fn run<const N: usize>(
+        input: &[i32],
+        filter: &Filter,
+        start: &State,
+        [a, b]: [i64; 2],
+        out: &mut [i32],
+    ) -> u32 {
+        let mut prev = i64::from(start.residual[0]);
+        let mut older = i64::from(start.residual[1]);
+        let mut magnitude = 0u32;
+        for (window, slot) in input.windows(MAX_ORDER + 1).zip(out) {
+            let mut sum = 0i64;
+            for k in 0..N {
+                sum += i64::from(filter.fir.coefficients[k]) * i64::from(window[MAX_ORDER - 1 - k]);
+            }
+            let prediction = (sum + a * prev + b * older) >> filter.shift;
+            let value = i64::from(window[MAX_ORDER]) - prediction;
+            let Ok(r) = i32::try_from(value) else {
+                return u32::MAX;
+            };
+            *slot = r;
+            magnitude |= (r ^ (r >> 31)) as u32;
+            older = prev;
+            prev = value;
+        }
+        33 - magnitude.leading_zeros()
+    }
+    match filter.fir.order {
+        0 => run::<0>(&input, filter, start, feedback, out),
+        1 => run::<1>(&input, filter, start, feedback, out),
+        2 => run::<2>(&input, filter, start, feedback, out),
+        3 => run::<3>(&input, filter, start, feedback, out),
+        4 => run::<4>(&input, filter, start, feedback, out),
+        5 => run::<5>(&input, filter, start, feedback, out),
+        6 => run::<6>(&input, filter, start, feedback, out),
+        7 => run::<7>(&input, filter, start, feedback, out),
+        8 => run::<8>(&input, filter, start, feedback, out),
+        _ => unreachable!(),
+    }
+}
+
 /// Run the filter and return the width the residuals need.
 ///
 /// The second filter feeds back: each residual becomes part of the state the
@@ -992,6 +1031,16 @@ pub fn plain(samples: &[i32], residuals: &mut [i32]) -> (Coding, usize) {
 /// magnitude is checked every sample rather than at the end. A candidate that
 /// diverges is reported as unusably wide and dropped.
 fn fill_residuals(filter: &Filter, start: &State, samples: &[i32], residuals: &mut [i32]) -> u32 {
+    if filter.iir.order <= 2
+        && samples.len() <= crate::format::MAX_BLOCK
+        && samples.len() == residuals.len()
+    {
+        return short_residuals(filter, start, samples, residuals);
+    }
+    ring_residuals(filter, start, samples, residuals)
+}
+
+fn ring_residuals(filter: &Filter, start: &State, samples: &[i32], residuals: &mut [i32]) -> u32 {
     // Both histories as rings rather than arrays shifted along. The shift was
     // two memory moves a sample, in the innermost loop of the whole encoder;
     // both lengths are powers of two, so a ring costs an add and a mask. The
@@ -1092,6 +1141,46 @@ fn magnitude_width(value: i32) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn short_feedback_matches_the_general_rings() {
+        let mut seed = 59u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32) >> 8
+        };
+        for fir in 0..=MAX_ORDER {
+            for iir in 0..=2 {
+                for len in [0, 1, 8, 32, 40, 64, 80, 160] {
+                    let samples: Vec<_> = (0..len).map(|_| next()).collect();
+                    let state = State {
+                        signal: std::array::from_fn(|_| next()),
+                        residual: std::array::from_fn(|_| next()),
+                    };
+                    for shift in [8, 13, 15] {
+                        let filter = Filter {
+                            fir: Taps {
+                                order: fir,
+                                coefficients: std::array::from_fn(|_| next() >> 9),
+                                ..Taps::default()
+                            },
+                            iir: Taps {
+                                order: iir,
+                                coefficients: std::array::from_fn(|_| next() >> 9),
+                                ..Taps::default()
+                            },
+                            shift,
+                        };
+                        let mut reference = vec![0; len];
+                        let mut fast = vec![0; len];
+                        let width = ring_residuals(&filter, &state, &samples, &mut reference);
+                        assert_eq!(short_residuals(&filter, &state, &samples, &mut fast), width);
+                        assert_eq!(reference, fast);
+                    }
+                }
+            }
+        }
+    }
+
     /// The search as it was before it was bounded, kept verbatim as what the
     /// bounded one has to agree with.
     fn best_entropy_unbounded(residuals: &[i32]) -> Option<(u8, u32, usize)> {
@@ -1164,11 +1253,11 @@ mod tests {
         out
     }
 
-    /// Walking from an estimate finds the width halving does, for every
+    /// The closed form finds the width halving does, for every
     /// codebook and every pair of extremes — around nought, far from it, at
     /// the codec's ends and past what any width holds.
     #[test]
-    fn the_narrowest_width_from_an_estimate_is_the_halved_one() {
+    fn the_closed_form_matches_the_range_search() {
         let mut state = 0x6a09_e667u32;
         let mut next = move || {
             state ^= state << 13;
@@ -1195,25 +1284,24 @@ mod tests {
             let b = (i64::from(next() as i32)) >> (31 - scale.min(31));
             pairs.push((a.min(b), a.max(b)));
         }
+        for book in 0..=3 {
+            for w in 0..=MAX_HUFF_LSBS {
+                let (lo, hi) = huffman::range(book, w, 0);
+                pairs.extend([(lo, hi), (lo - 1, hi), (lo, hi + 1)]);
+            }
+        }
         for (lowest, highest) in pairs {
             for codebook in huffman::NONE..=huffman::MAX_CODEBOOK {
                 let holds = |width: u32| {
                     let (low, high) = huffman::range(codebook, width, 0);
                     lowest >= low && highest <= high
                 };
+                let w = minimum_width(codebook, lowest, highest);
                 assert_eq!(
-                    narrowest_width_from(holds, estimated_width(codebook, lowest, highest)),
+                    (w <= MAX_HUFF_LSBS).then_some(w),
                     narrowest_width(holds),
                     "codebook {codebook}, [{lowest}, {highest}]"
                 );
-                // And from any estimate at all, however far off.
-                for estimate in [0, 5, 12, 24, 40] {
-                    assert_eq!(
-                        narrowest_width_from(holds, estimate),
-                        narrowest_width(holds),
-                        "codebook {codebook}, [{lowest}, {highest}] from {estimate}"
-                    );
-                }
             }
         }
     }
