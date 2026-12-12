@@ -1216,10 +1216,31 @@ impl BedFill {
         for frame in q[..got * width].chunks_exact_mut(width) {
             frame[..self.width].fill(0);
         }
-        for &(channel, slot) in &self.routes {
-            for n in 0..got {
-                let x = f64::from(raw[n * stride + channel]) * scale.input;
-                q[n * width + slot] = scale.code(x, account);
+        // At matching depths a routed integer is already the exact code.
+        // Measure the peak once in integer units. Use the normal path for
+        // samples outside the declared domain so clipping is still counted.
+        if scale.input * scale.output.full_scale() == 1.0 && scale.output.step() == 1.0 {
+            let limit = scale.output.full_scale() as i64;
+            let mut peak = 0u32;
+            for &(channel, slot) in &self.routes {
+                for n in 0..got {
+                    let sample = raw[n * stride + channel];
+                    let out = if (-limit..limit).contains(&i64::from(sample)) {
+                        peak = peak.max(sample.unsigned_abs());
+                        sample
+                    } else {
+                        scale.code(f64::from(sample) * scale.input, account)
+                    };
+                    q[n * width + slot] = out;
+                }
+            }
+            account.levels.peak = account.levels.peak.max(f64::from(peak) * scale.input);
+        } else {
+            for &(channel, slot) in &self.routes {
+                for n in 0..got {
+                    let x = f64::from(raw[n * stride + channel]) * scale.input;
+                    q[n * width + slot] = scale.code(x, account);
+                }
             }
         }
         if let Some((first, voices)) = &mut self.dialogue {
@@ -2716,6 +2737,44 @@ fn cluster_subblocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_bed_keeps_the_quantiser_levels_and_clipping() {
+        let mut bed = BedFill {
+            routes: vec![(0, 1), (1, 0)],
+            width: 3,
+            dialogue: None,
+        };
+        for bits in [16, 24, 32] {
+            let full = 1i64 << (bits - 1);
+            let scale = Scale {
+                input: 1.0 / full as f64,
+                output: Quantiser::bits(bits),
+            };
+            let raw = [
+                1,
+                -7,
+                (full - 1) as i32,
+                -123,
+                (-full) as i32,
+                0,
+                i32::MIN,
+                i32::MAX,
+            ];
+            for frames in 1..=4 {
+                let mut actual = Account::default();
+                let mut got = [99; 12];
+                bed.fill(&raw, 2, frames, 0, &scale, &mut got, 3, &mut actual);
+                let mut expected = Account::default();
+                for n in 0..frames {
+                    let right = scale.code(f64::from(raw[2 * n + 1]) * scale.input, &mut expected);
+                    let left = scale.code(f64::from(raw[2 * n]) * scale.input, &mut expected);
+                    assert_eq!(&got[3 * n..3 * n + 3], &[right, left, 0]);
+                }
+                assert_eq!(actual.levels, expected.levels);
+            }
+        }
+    }
 
     fn keyframe(sample_pos: u64, x: f64, gain: f64, ramp_samples: u32) -> Keyframe {
         Keyframe {

@@ -544,6 +544,7 @@ struct Search {
     work: Vec<i32>,
     best: Vec<i32>,
     codes: Vec<u32>,
+    window: Vec<f64>,
     windowed: Vec<f64>,
     /// A channel less the core, being priced against the channel.
     difference: Vec<i32>,
@@ -734,6 +735,9 @@ impl Encoder {
                 work: vec![0; FRAME_SAMPLES],
                 best: vec![0; FRAME_SAMPLES],
                 codes: vec![0; FRAME_SAMPLES],
+                window: (0..FRAME_SAMPLES)
+                    .map(|n| (std::f64::consts::PI * (n as f64 + 0.5) / FRAME_SAMPLES as f64).sin())
+                    .collect(),
                 windowed: vec![0.0; FRAME_SAMPLES],
                 difference: vec![0; FRAME_SAMPLES],
             },
@@ -1298,20 +1302,25 @@ fn rice_fits(codes: &[u32], k: u32) -> bool {
 }
 
 /// The cheapest Rice parameter up to `max_k` for `codes`, and its bits.
-fn best_rice(codes: &[u32], max_k: u32) -> (u32, u64) {
+fn best_rice(codes: &[u32], max_k: u32) -> Option<(u32, u64)> {
     if codes.is_empty() {
-        return (0, 0);
+        return Some((0, 0));
+    }
+    let largest = codes.iter().copied().max().unwrap_or(0);
+    if largest >> max_k > MAX_QUOTIENT {
+        return None;
     }
     let sum: u64 = codes.iter().map(|&u| u64::from(u)).sum();
     let mean = sum / codes.len() as u64;
     let mut k = (u64::BITS - mean.leading_zeros()).min(max_k);
-    let largest = codes.iter().copied().max().unwrap_or(0);
-    while k < max_k && largest >> k > MAX_QUOTIENT {
+    while largest >> k > MAX_QUOTIENT {
         k += 1;
     }
+    // Unless capped, sum < len * 2^k. Increasing k would cost len more
+    // bits and save at most the sum of the quotients, strictly less than
+    // len. The cost is convex, so walk down only, preferring ties.
     let mut bits = rice_bits(codes, k);
-    // The cost is convex in k: walk down while it falls, then up.
-    while k > 0 && rice_fits(codes, k - 1) {
+    while k > 0 && largest >> (k - 1) <= MAX_QUOTIENT {
         let lower = rice_bits(codes, k - 1);
         if lower > bits {
             break;
@@ -1319,15 +1328,7 @@ fn best_rice(codes: &[u32], max_k: u32) -> (u32, u64) {
         k -= 1;
         bits = lower;
     }
-    while k < max_k {
-        let higher = rice_bits(codes, k + 1);
-        if higher >= bits {
-            break;
-        }
-        k += 1;
-        bits = higher;
-    }
-    (k, bits)
+    Some((k, bits))
 }
 
 /// The binary width that holds every one of `codes`: 0 for all zeroes,
@@ -1347,12 +1348,8 @@ fn binary_width(codes: &[u32]) -> u32 {
 fn best_pair(a: &[u32], b: &[u32], parameter_bits: u32, rice: bool) -> Option<(u32, u32, u64)> {
     let max = (1u32 << parameter_bits) - 1;
     if rice {
-        let (ka, ba) = best_rice(a, max);
-        let (kb, bb) = best_rice(b, max);
-        // The quotient bound can leave a run unfittable at the largest k.
-        if !rice_fits(a, ka) || !rice_fits(b, kb) {
-            return None;
-        }
+        let (ka, ba) = best_rice(a, max)?;
+        let (kb, bb) = best_rice(b, max)?;
         Some((ka, kb, ba + bb))
     } else {
         let (wa, wb) = (binary_width(a), binary_width(b));
@@ -1777,23 +1774,15 @@ fn match_pairs(
 fn reflection(
     x: &[i32],
     max_order: usize,
+    window: &[f64],
     windowed: &mut [f64],
     out: &mut [f64; MAX_ORDER],
 ) -> usize {
-    let len = x.len();
-    for (n, (w, &v)) in windowed.iter_mut().zip(x).enumerate() {
-        // A sine window: the frame's edges are not where the signal stops.
-        let shape = (std::f64::consts::PI * (n as f64 + 0.5) / len as f64).sin();
+    // The sine window is the same for every channel of every frame.
+    for ((w, &v), &shape) in windowed.iter_mut().zip(x).zip(window) {
         *w = f64::from(v) * shape;
     }
-    let mut r = [0.0f64; MAX_ORDER + 1];
-    for (lag, slot) in r.iter_mut().enumerate().take(max_order + 1) {
-        *slot = windowed[lag..]
-            .iter()
-            .zip(windowed.iter())
-            .map(|(a, b)| a * b)
-            .sum();
-    }
+    let mut r = hz_core::autocorrelation::lags::<{ MAX_ORDER + 1 }>(windowed);
     if r[0] <= 0.0 {
         return 0;
     }
@@ -1868,7 +1857,25 @@ fn direct_form(indices: &[i8], coeff: &mut [i32; MAX_ORDER]) -> Option<()> {
 fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     let order = coeff.len();
     out[..order].copy_from_slice(&x[..order]);
-    for n in order..x.len() {
+    // Adjacent predictions are independent. Accumulate a group in tap
+    // order, so the inner loop can use packed integer products.
+    const LANES: usize = 16;
+    let mut n = order;
+    while n + LANES <= x.len() {
+        let mut sums = [0i64; LANES];
+        for (k, &tap) in coeff.iter().rev().enumerate() {
+            let at = n - order + k;
+            for (sum, &sample) in sums.iter_mut().zip(&x[at..at + LANES]) {
+                *sum += i64::from(sample) * i64::from(tap);
+            }
+        }
+        for (j, sum) in sums.into_iter().enumerate() {
+            let prediction = i32::try_from((sum + (1 << 15)) >> 16).ok()?;
+            out[n + j] = x[n + j].wrapping_add(clip23(prediction));
+        }
+        n += LANES;
+    }
+    for n in n..x.len() {
         let mut sum = 0i64;
         for k in 0..order {
             sum += i64::from(x[n - order + k]) * i64::from(coeff[order - k - 1]);
@@ -1903,7 +1910,7 @@ fn search_prediction(
     }
     let max_order = MAX_ORDER.min(segment_samples);
     let mut k = [0.0f64; MAX_ORDER];
-    let fitted = reflection(x, max_order, &mut search.windowed, &mut k);
+    let fitted = reflection(x, max_order, &search.window, &mut search.windowed, &mut k);
     let mut indices = [0i8; MAX_ORDER];
     for (index, &k) in indices.iter_mut().zip(&k[..fitted]) {
         *index = quantise_reflection(k);

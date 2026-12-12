@@ -18,7 +18,7 @@
 //! the stream; what the values mean is the estimator's business.
 
 use crate::huffman::{Codebook, Kind};
-use hz_core::bits::BitWriter;
+use hz_core::bits::{BitCounter, BitSink, BitWriter};
 use hz_core::bits_read::{BitReader, Ran};
 
 /// Parameter bands by `joc_num_bands_idx` (clause 6.3.3.3).
@@ -272,15 +272,14 @@ impl Joc {
         writer.finish()
     }
 
-    /// Write the payload from a byte boundary, padding to the next one.
-    ///
-    /// # Panics
-    /// If the model is not one the syntax can say: an object count outside
-    /// one to sixty-four, a reserved downmix configuration, data points other
-    /// than one or two, offsets that do not match them, a coefficient or
-    /// channel step a codebook has no codeword for, or a tail longer than the
-    /// absent objects at the end.
-    pub fn write(&self, w: &mut BitWriter) {
+    /// The fixed part of a budget search, before the codewords and padding.
+    pub(crate) fn info_bits(&self) -> usize {
+        let mut count = BitCounter::new();
+        self.write_info(&mut count);
+        count.bits()
+    }
+
+    fn write_info(&self, w: &mut impl BitSink) {
         assert!(self.downmix_config <= 4, "a reserved downmix configuration");
         assert!(
             (1..=64).contains(&self.objects.len()),
@@ -291,7 +290,6 @@ impl Joc {
             "presence bits go unflagged only when nothing follows them"
         );
         assert!(self.unflagged_tail < self.objects.len() + 1);
-        let start = w.bit_position();
         w.put(3, u32::from(self.downmix_config));
         w.put(6, self.objects.len() as u32 - 1);
         w.put(3, 0); // no extension
@@ -320,7 +318,19 @@ impl Joc {
                 }
             }
         }
+    }
 
+    /// Write the payload from a byte boundary, padding to the next one.
+    ///
+    /// # Panics
+    /// If the model is not one the syntax can say: an object count outside
+    /// one to sixty-four, a reserved downmix configuration, data points other
+    /// than one or two, offsets that do not match them, a coefficient or
+    /// channel step a codebook has no codeword for, or a tail longer than the
+    /// absent objects at the end.
+    pub fn write(&self, w: &mut BitWriter) {
+        let start = w.bit_position();
+        self.write_info(w);
         let channels = self.channels();
         for o in self.objects.iter().flatten() {
             let bands = o.bands();

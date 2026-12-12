@@ -653,7 +653,7 @@ fn rice_costs_are_what_is_written() {
         }
         assert_eq!(w.bit_position() as u64, rice_bits(&codes, k));
     }
-    let (k, bits) = best_rice(&codes, 31);
+    let (k, bits) = best_rice(&codes, 31).unwrap();
     for other in 0..31 {
         assert!(rice_bits(&codes, other) >= bits, "{other} beats {k}");
     }
@@ -751,4 +751,66 @@ fn white_noise_is_refused_by_the_navigation_check() {
         other => panic!("{other:?}"),
     }
     assert_eq!(encoder.frames(), 0);
+}
+
+#[test]
+fn rice_search_matches_every_legal_parameter_including_ties() {
+    let mut seed = 42u32;
+    for len in [0, 1, 2, 15, 16, 97, 512] {
+        for shift in 0..=32 {
+            let mut run: Vec<_> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed.checked_shr(shift).unwrap_or(0)
+                })
+                .collect();
+            for spike in [0, MAX_QUOTIENT, MAX_QUOTIENT + 1, u32::MAX] {
+                if let Some(first) = run.first_mut() {
+                    *first = spike;
+                }
+                for cap in [0, 7, 15, 31] {
+                    let expected = (0..=cap)
+                        .filter(|&k| rice_fits(&run, k))
+                        .map(|k| (k, rice_bits(&run, k)))
+                        .min_by_key(|&(_, bits)| bits);
+                    assert_eq!(best_rice(&run, cap), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn grouped_prediction_matches_each_scalar_sum() {
+    let mut state = 17u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state as i32) >> 8
+    };
+    let x: Vec<_> = (0..FRAME_SAMPLES).map(|_| next()).collect();
+    for order in 1..=MAX_ORDER {
+        for scale in [1, 128] {
+            let coeff: Vec<_> = (0..order).map(|_| next() / scale).collect();
+            let mut got = vec![0; x.len()];
+            let result = adaptive_residual(&x, &coeff, &mut got);
+            let mut expected = x.clone();
+            let mut valid = Some(());
+            for n in order..x.len() {
+                let sum: i64 = coeff
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| i64::from(c) * i64::from(x[n - 1 - i]))
+                    .sum();
+                let Ok(prediction) = i32::try_from((sum + (1 << 15)) >> 16) else {
+                    valid = None;
+                    break;
+                };
+                expected[n] = x[n].wrapping_add(clip23(prediction));
+            }
+            assert_eq!(result, valid);
+            if valid.is_some() {
+                assert_eq!(got, expected);
+            }
+        }
+    }
 }

@@ -1105,13 +1105,23 @@ impl Encoder {
                 );
             }
         }
+        // Reusing a channel's exponents reuses the whole histogram.
+        // Grouping still rounds once per block across all its channels.
+        let mut histograms = [[0u16; 16]; MAX_CHANNELS];
         let mut bits = 0;
         for blk in 0..BLOCKS {
             let mut counts = bitalloc::primed_counts();
             for ch in self.coded_channels() {
-                let bap = self.bap[set].at(ch, self.exp_ref[ch][blk]);
-                for value in &bap[self.start_freq[ch]..self.end_freq[ch]] {
-                    counts[usize::from(*value)] += 1;
+                let histogram = &mut histograms[ch];
+                if self.strategy[ch][blk] != EXP_REUSE {
+                    histogram.fill(0);
+                    let bap = self.bap[set].at(ch, blk);
+                    for &value in &bap[self.start_freq[ch]..self.end_freq[ch]] {
+                        histogram[usize::from(value)] += 1;
+                    }
+                }
+                for (total, &n) in counts.iter_mut().zip(histogram.iter()) {
+                    *total += n;
                 }
             }
             bits += bitalloc::mantissa_bits(&counts);
@@ -1734,9 +1744,14 @@ impl Encoder {
 /// full scale has no exponent to be said with.
 fn to_fixed24(value: f32) -> i32 {
     const LIMIT: f32 = 16_777_215.0;
-    (value * 16_777_216.0)
-        .round_ties_even()
-        .clamp(-LIMIT, LIMIT) as i32
+    // f32 has unit spacing from 2^23 to 2^24. Adding a bias of the
+    // same sign rounds once to nearest even there. Larger magnitudes
+    // are already integers. This vectorises even without SSE4.1.
+    const UNIT: f32 = 8_388_608.0;
+    let x = value * 16_777_216.0;
+    let bias = UNIT.copysign(x);
+    let rounded = if x.abs() < UNIT { (x + bias) - bias } else { x };
+    rounded.clamp(-LIMIT, LIMIT) as i32
 }
 
 /// A fixed-point value's exponent: its leading zeros below bit 23, 24 for
@@ -1980,6 +1995,34 @@ fn pow_poly(mut a: u32, mut n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_point_rounds_like_the_scalar_conversion() {
+        let check = |x: f32| {
+            let expected = (x * 16_777_216.0)
+                .round_ties_even()
+                .clamp(-16_777_215.0, 16_777_215.0) as i32;
+            assert_eq!(to_fixed24(x), expected, "{x}");
+        };
+        for x in [
+            0.0,
+            0.5,
+            1.5,
+            2.5,
+            8_388_607.5,
+            8_388_608.0,
+            16_777_215.0,
+            16_777_216.0,
+        ] {
+            check(x / 16_777_216.0);
+            check(-x / 16_777_216.0);
+        }
+        let mut seed = 41u32;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            check(f32::from_bits(seed));
+        }
+    }
 
     fn sine(frequency: f32, amplitude: f32, start: usize, rate: f32) -> Vec<f32> {
         (0..FRAME_SAMPLES)
