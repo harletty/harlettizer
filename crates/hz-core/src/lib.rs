@@ -10,6 +10,7 @@
 //! that crate, where its invariants are next to the code that keeps them; this
 //! is for the things that would otherwise be defined twice and drift.
 
+pub mod autocorrelation;
 pub mod bits;
 pub mod bits_read;
 pub mod coords;
