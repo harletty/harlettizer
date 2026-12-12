@@ -1313,10 +1313,14 @@ fn rice_fits(codes: &[u32], k: u32) -> bool {
 
 /// The cheapest Rice parameter up to `max_k` for `codes`, and its bits.
 fn best_rice(codes: &[u32], max_k: u32) -> Option<(u32, u64)> {
-    if codes.is_empty() {
-        return Some((0, 0));
+    rice_for_max(codes, max_k, codes.iter().copied().max().unwrap_or(0))
+}
+
+#[inline(always)]
+fn rice_for_max(codes: &[u32], max_k: u32, largest: u32) -> Option<(u32, u64)> {
+    if largest == 0 {
+        return Some((0, codes.len() as u64));
     }
-    let largest = codes.iter().copied().max().unwrap_or(0);
     if largest >> max_k > MAX_QUOTIENT {
         return None;
     }
@@ -1353,7 +1357,10 @@ fn best_rice(codes: &[u32], max_k: u32) -> Option<(u32, u64)> {
 /// The binary width that holds every one of `codes`: 0 for all zeroes,
 /// else at least 2 (a width of 1 cannot be coded).
 fn binary_width(codes: &[u32]) -> u32 {
-    let largest = codes.iter().copied().max().unwrap_or(0);
+    width_for_max(codes.iter().copied().max().unwrap_or(0))
+}
+
+fn width_for_max(largest: u32) -> u32 {
     if largest == 0 {
         0
     } else {
@@ -1575,27 +1582,65 @@ fn write_segment(
 /// Bits a channel costs as the cheapest fresh codes per segment would code
 /// it on its own: the measure the searches compare candidates by.
 fn channel_bits(codes: &[u32], part_a: usize, segment_samples: usize, parameter_bits: u32) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the feature check covers the wide reduction loops.
+        return unsafe { channel_bits_avx2(codes, part_a, segment_samples, parameter_bits) };
+    }
+    channel_bits_inner(codes, part_a, segment_samples, parameter_bits)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn channel_bits_avx2(
+    codes: &[u32],
+    part_a: usize,
+    segment_samples: usize,
+    parameter_bits: u32,
+) -> u64 {
+    channel_bits_inner(codes, part_a, segment_samples, parameter_bits)
+}
+
+#[inline(always)]
+fn channel_bits_inner(
+    codes: &[u32],
+    part_a: usize,
+    segment_samples: usize,
+    parameter_bits: u32,
+) -> u64 {
     let mut total = 0;
     for (segment, run) in codes.chunks(segment_samples).enumerate() {
         let samples = if segment == 0 { part_a } else { 0 };
         let (a, b) = run.split_at(samples.min(run.len()));
         let header = u64::from(parameter_bits) * (1 + u64::from(segment == 0)) + 2;
-        let best = [true, false]
-            .into_iter()
-            .filter_map(|rice| best_pair(a, b, parameter_bits, rice))
-            .map(|(_, _, bits)| bits)
-            .min()
-            .expect("a Rice code holds anything");
+        // Both candidate codes need the peak. Keep one flag for both
+        // parts, even when each part would prefer a different code.
+        let max = (1 << parameter_bits) - 1;
+        let pa = a.iter().copied().max().unwrap_or(0);
+        let pb = b.iter().copied().max().unwrap_or(0);
+        let wa = width_for_max(pa);
+        let wb = width_for_max(pb);
+        let mut best = u64::MAX;
+        if wa <= max + 1 && wb <= max + 1 {
+            best = a.len() as u64 * u64::from(wa) + b.len() as u64 * u64::from(wb);
+        }
+        if let Some((_, ba)) = rice_for_max(a, max, pa)
+            && let Some((_, bb)) = rice_for_max(b, max, pb)
+        {
+            best = best.min(ba + bb);
+        }
+        assert_ne!(best, u64::MAX, "a Rice code holds anything");
         total += header + best;
     }
     total
 }
 
-/// The residual of fixed predictor `order`: the signal differenced `order`
-/// times, the first sample of each difference kept as it is.
-fn fixed_residual(x: &[i32], order: u8, out: &mut [i32]) {
-    out.copy_from_slice(x);
-    for _ in 0..order {
+/// Advance through orders zero to three. Every difference uses the
+/// previous order's values, with the first sample left unchanged.
+fn next_fixed(x: &[i32], order: u8, out: &mut [i32]) {
+    if order == 0 {
+        out.copy_from_slice(x);
+    } else {
         for n in (1..out.len()).rev() {
             out[n] = out[n].wrapping_sub(out[n - 1]);
         }
@@ -1612,7 +1657,7 @@ fn zigzag_all(residual: &[i32], codes: &mut [u32]) {
 fn fixed_bits(x: &[i32], segment_samples: usize, parameter_bits: u32, search: &mut Search) -> u64 {
     (0..=3)
         .map(|order| {
-            fixed_residual(x, order, &mut search.work);
+            next_fixed(x, order, &mut search.work);
             zigzag_all(&search.work, &mut search.codes);
             channel_bits(&search.codes, 0, segment_samples, parameter_bits)
         })
@@ -1641,15 +1686,16 @@ fn decorrelate(set: &mut Set, parameter_bits: u32, segment_samples: usize, searc
     }
     let mut decorrelated = std::mem::take(&mut search.pair);
     for (a, row) in gain.iter_mut().enumerate().take(n) {
+        let x = &set.samples[a];
+        let energy: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        if energy == 0.0 {
+            continue;
+        }
         for b in 0..n {
             if a == b {
                 continue;
             }
-            let (x, y) = (&set.samples[a], &set.samples[b]);
-            let energy: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-            if energy == 0.0 {
-                continue;
-            }
+            let y = &set.samples[b];
             let cross: f64 = x
                 .iter()
                 .zip(y)
@@ -1930,7 +1976,7 @@ fn search_prediction(
     let mut best_bits = u64::MAX;
     let mut best = (0u8, 0u8);
     for order in 0..=3u8 {
-        fixed_residual(x, order, &mut search.work);
+        next_fixed(x, order, &mut search.work);
         zigzag_all(&search.work, &mut search.codes);
         let bits = channel_bits(&search.codes, 0, segment_samples, parameter_bits) + 2;
         if bits < best_bits {
