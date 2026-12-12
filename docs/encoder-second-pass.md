@@ -229,6 +229,30 @@ runs, as indicated. They overlap and cannot be added together.
    produce identical codes would require a proof covering ties and
    rounding. No such shortcut is assumed here.
 
+## Recheck after the IAMF default changed
+
+The measurements above used 4096 samples for lossless IAMF and 960
+for Opus. After #81, the CLI defaults to 960 samples for all three.
+A separate comparison of `31d5155` and `e011968` on B used that new
+default on both sides. All 30 IAMF pairs (five per case) matched byte
+for byte. A single additional pair per remaining case also matched.
+The updated release workspace suite passed all 842 tests with Opus.
+
+| Case | Wall seconds | CPU seconds | Speed |
+|---|---:|---:|---:|
+| `lpcm` | 0.115 → 0.097 | 0.202 → 0.166 | 1.182× |
+| `flac` | 0.128 → 0.109 | 0.389 → 0.352 | 1.178× |
+| `opus` | 0.236 → 0.241 | 0.765 → 0.733 | 0.980× |
+| `objects` | 0.139 → 0.129 | 0.377 → 0.356 | 1.085× |
+| `obj-pcm` | 0.143 → 0.138 | 0.211 → 0.200 | 1.035× |
+| `obj-opus` | 0.217 → 0.209 | 0.755 → 0.750 | 1.040× |
+
+Opus bed CPU time decreased slightly while elapsed time increased.
+The effect is small enough to warrant a repeat on other hardware.
+To repeat this check, build the two revisions above and run
+`compare_encoders 0-7 "$B" --pairs 5 --cases lpcm flac opus objects obj-pcm obj-opus`
+with the helper below.
+
 ## Reproduction
 
 Build both revisions with `cargo build --release --locked -p hz-cli --features opus`
