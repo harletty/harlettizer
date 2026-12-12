@@ -465,6 +465,9 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
 
     let quantiser = Quantiser::bits(config.bits);
     let full_scale = quantiser.full_scale();
+    // On one or two CPUs the writer and measurement already compete
+    // for the available cores. Render inline there, with a single buffer.
+    let overlap = threads && std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
     let mut render = Lane::new(
         Bed {
             source,
@@ -479,9 +482,14 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
             total,
         },
         "iamf-bed",
-        threads,
+        overlap,
     );
-    for _ in 0..LANE_DEPTH {
+    let depth = if render.stage().is_some() {
+        1
+    } else {
+        LANE_DEPTH
+    };
+    for _ in 0..depth {
         render.send(vec![0; frame * width]);
     }
 
