@@ -91,6 +91,50 @@ impl Quantiser {
             }
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if input.len() >= 8 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports the vector build of the unit grid.
+            return unsafe { self.unit_avx2(input, output, levels) };
+        }
+        self.unit(input, output, levels);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn unit_avx2(&self, input: &[f64], output: &mut [i32], levels: &mut Levels) {
+        const N: usize = 8;
+        let mut peaks = [0.0f64; N];
+        let mut clipped = [0u64; N];
+        let whole = input.len() / N * N;
+        for (src, dst) in input.chunks_exact(N).zip(output.chunks_exact_mut(N)) {
+            for i in 0..N {
+                // Vector truncation plus an exact test of the fractional
+                // part gives round-to-nearest with ties away from zero.
+                // Adding 0.5 before truncating would move just-under-half
+                // values to the wrong side of a tie.
+                let v = src[i] * self.full_scale;
+                let t = v.trunc();
+                let raw = if (v - t).abs() >= 0.5 {
+                    t + 1.0f64.copysign(v)
+                } else {
+                    t
+                };
+                let mag = raw.abs();
+                if mag > peaks[i] {
+                    peaks[i] = mag;
+                }
+                clipped[i] += u64::from(!(self.floor..=self.ceiling).contains(&raw));
+                dst[i] = raw.clamp(self.floor, self.top) as i32;
+            }
+        }
+        levels.peak = levels
+            .peak
+            .max(peaks.into_iter().fold(0.0, f64::max) / self.full_scale);
+        levels.clipped += clipped.into_iter().sum::<u64>();
+        self.unit(&input[whole..], &mut output[whole..], levels);
+    }
+
+    fn unit(&self, input: &[f64], output: &mut [i32], levels: &mut Levels) {
         let mut peak = 0.0f64;
         for (dst, &x) in output.iter_mut().zip(input) {
             let raw = (x * self.full_scale).round();
@@ -138,6 +182,30 @@ mod tests {
                 let mut out = vec![0; x.len()];
                 q.code_block(&x, &mut out, &mut actual);
                 assert_eq!(out, scalar);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unit_blocks_match_scalar_rounding_at_neighbours_of_ties() {
+        for bits in [16, 24, 32] {
+            let q = Quantiser::bits(bits);
+            let mut input = Vec::new();
+            for half in [0.5f64, 1.5, 1024.5, q.full_scale - 0.5, q.full_scale + 0.5] {
+                for x in [half.next_down(), half, half.next_up()] {
+                    input.extend([x / q.full_scale, -x / q.full_scale]);
+                }
+            }
+            input.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0]);
+            for start in 0..8 {
+                let mut expected = Levels::default();
+                let mut actual = Levels::default();
+                let samples = &input[start..];
+                let reference: Vec<_> = samples.iter().map(|&v| q.code(v, &mut expected)).collect();
+                let mut out = vec![0; samples.len()];
+                q.code_block(samples, &mut out, &mut actual);
+                assert_eq!(out, reference);
                 assert_eq!(actual, expected);
             }
         }
