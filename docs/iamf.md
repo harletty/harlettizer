@@ -13,6 +13,12 @@ Media's immersive audio format, the one YouTube and Chrome call Eclipsa Audio:
 by default rendered to a 7.1.4 bed, or with `--objects` its objects carried as
 IAMF v2.0 objects beside its bed (see [Objects](#objects-iamf-v20)).
 
+All codecs default to 960 samples per channel per temporal unit. At 48 kHz
+this gives the 20 ms frames used by [IAMF over HDMI](https://aomediacodec.github.io/iamf-hdmi/v1.0.0.html).
+The encoder keeps the source sample rate. For the previous FLAC or LPCM
+block size, pass `--frame-size 4096`. Larger blocks can improve FLAC
+compression and reduce the overhead of object positions.
+
 ## Why a bed, and why v1.1
 
 IAMF had no objects until v2.0 (September 2026), and v2.0 is not what a browser
@@ -730,7 +736,7 @@ mixing, coding and measuring, about as many.
 | `--codec <CODEC>` | `flac` | `flac`, `lpcm`, or `opus` in a build with the `opus` feature |
 | `--bits <BITS>` | `24` | 16 or 24; 32 for LPCM; none for Opus |
 | `--bitrate <KBPS>` | `96` | Opus only: kilobits a second for each channel |
-| `--frame-size <SAMPLES>` | `4096`, Opus `960` | Samples a channel per temporal unit: the FLAC block size, at most 4608; an Opus packet's length, 480, 960, 1920 or 2880 |
+| `--frame-size <SAMPLES>` | `960` | Samples per channel per temporal unit (20 ms at 48 kHz). FLAC allows up to 4608. Opus accepts 480, 960, 1920 or 2880. |
 | `--headphones <MODE>` | `stereo` | What a decoder playing to headphones does: `stereo`, the loudspeaker fold, or `binaural`, its own binaural renderer |
 | `--frames <N>` | | Stop after this many frames of audio |
 | `--mono-prefix <PREFIX>` | | As for `encode` |

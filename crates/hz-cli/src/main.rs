@@ -419,12 +419,12 @@ enum Command {
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
 
-        /// Samples a channel per temporal unit. Every FLAC frame is this
-        /// long, so it is also the FLAC block size, 4096 unless asked and
-        /// 4608 at most; an Opus packet is 960 unless asked — 20 ms — and
-        /// 480, 1920 or 2880 otherwise.
-        #[arg(long, value_name = "SAMPLES")]
-        frame_size: Option<usize>,
+        /// Samples per channel in one temporal unit. The default gives
+        /// 20 ms at 48 kHz. For FLAC this sets the block size (up to 4608).
+        /// Use 4096 for the previous lossless default. Opus accepts 480,
+        /// 960, 1920 or 2880.
+        #[arg(long, value_name = "SAMPLES", default_value_t = iamf::DEFAULT_FRAME)]
+        frame_size: usize,
 
         /// What a decoder playing to headphones does with the bed:
         /// `stereo`, the same fold as for two loudspeakers, or `binaural`,
@@ -973,8 +973,6 @@ fn main() -> ExitCode {
                 )),
                 (_, bits) => Ok(bits.unwrap_or(24)),
             };
-            let frame_size =
-                frame_size.unwrap_or(if lossy { iamf::OPUS_FRAME } else { iamf::FRAME });
             let objects = if objects {
                 match positions.as_str() {
                     "cart16" => Ok(Some(hz_iamf::PositionKind::Cart16)),
@@ -1025,5 +1023,30 @@ fn main() -> ExitCode {
             eprintln!("harlettizer: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iamf_frame_size_defaults_to_960_and_respects_overrides() {
+        let frame = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["harlettizer", "iamf", "input.wav", "--out", "output.iamf"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let Command::Iamf { frame_size, .. } = cli.command else {
+                unreachable!()
+            };
+            frame_size
+        };
+        assert_eq!(frame(&[]), 960);
+        assert_eq!(frame(&["--codec", "lpcm", "--objects"]), 960);
+        assert_eq!(frame(&["--codec", "opus"]), 960);
+        assert_eq!(frame(&["--objects", "--frame-size", "4096"]), 4096);
     }
 }
