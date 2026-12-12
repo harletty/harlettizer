@@ -61,6 +61,7 @@ pub struct Encoder {
     bits: u32,
     block: usize,
     window: Vec<f64>,
+    energy: f64,
     windowed: Vec<f64>,
     shifted: Vec<i64>,
     residual: Vec<i64>,
@@ -123,6 +124,7 @@ impl Encoder {
             sample_rate,
             bits,
             block,
+            energy: window.iter().map(|w| w * w).sum(),
             window,
             windowed: vec![0.0; block],
             shifted: vec![0; block],
@@ -364,7 +366,7 @@ impl Encoder {
         // Rice-codes in about log₂σ bits a sample, and each order adds a warm-
         // up sample and a coefficient. Ranking, not pricing — the winner is
         // priced exactly by the caller.
-        let energy: f64 = self.window.iter().map(|w| w * w).sum();
+        let energy = self.energy;
         let mut chosen = 1;
         let mut least = f64::INFINITY;
         for order in 1..=reached {
@@ -590,9 +592,11 @@ fn put_residual(w: &mut BitWriter, residual: &[i64], predictor: usize, block: us
         match plan.partitions[p] {
             Ok(k) => {
                 w.put(parameter_bits, k);
-                for &r in values {
-                    put_rice(w, zigzag(r), k);
-                }
+                w.pack(|w| {
+                    for &r in values {
+                        w.rice(zigzag(r), k);
+                    }
+                });
             }
             Err(width) => {
                 w.put(parameter_bits, escape);
@@ -603,26 +607,6 @@ fn put_residual(w: &mut BitWriter, residual: &[i64], predictor: usize, block: us
             }
         }
     }
-}
-
-/// One Rice codeword: the quotient in unary — zeros, then a one — and the
-/// remainder in `k` bits. One write when it fits, which is nearly always.
-#[inline]
-fn put_rice(w: &mut BitWriter, u: u64, k: u32) {
-    let quotient = u >> k;
-    let low = (u & ((1u64 << k) - 1)) as u32;
-    if quotient + 1 + u64::from(k) <= 32 {
-        // The quotient's zeros are the leading bits of a wider field.
-        w.put(quotient as u32 + 1 + k, (1u32 << k) | low);
-        return;
-    }
-    let mut zeros = quotient;
-    while zeros >= 32 {
-        w.put(32, 0);
-        zeros -= 32;
-    }
-    w.put(zeros as u32 + 1, 1);
-    w.put(k, low);
 }
 
 /// A signed value of up to 32 bits, held wider.

@@ -365,9 +365,8 @@ impl Stage for Bed {
         let mixed = &mut self.mixed[..unit.len()];
         mixed.fill(0.0);
         self.following.render(input, stride, got, self.at, mixed);
-        for (q, &m) in unit.iter_mut().zip(mixed.iter()) {
-            *q = self.quantiser.code(m, &mut self.levels);
-        }
+        self.quantiser
+            .code_block(mixed, &mut unit, &mut self.levels);
         self.at += got as u64;
         Ok(unit)
     }

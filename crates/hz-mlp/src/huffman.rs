@@ -215,18 +215,6 @@ pub fn code(codebook: u8, symbol: usize) -> Code {
     table(codebook).expect("codebook 0 has no symbols")[symbol]
 }
 
-/// A table's code lengths, padded to a power of two so that a symbol masked
-/// to five bits indexes it without a bounds check.
-const fn lengths(table: &[Code]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < table.len() {
-        out[i] = table[i].1 as u8;
-        i += 1;
-    }
-    out
-}
-
 /// A table's shortest code.
 const fn shortest(table: &[Code]) -> usize {
     let mut out = table[0].1;
@@ -239,14 +227,6 @@ const fn shortest(table: &[Code]) -> usize {
     }
     out as usize
 }
-
-/// Every codebook's code lengths, by codebook number; none for codebook zero.
-const LENGTHS: [[u8; 32]; 4] = [
-    [0; 32],
-    lengths(&TABLE_0),
-    lengths(&TABLE_1),
-    lengths(&TABLE_2),
-];
 
 /// Every codebook's shortest code, by codebook number; zero for codebook
 /// zero, which writes nothing but the raw bits.
@@ -273,17 +253,37 @@ pub fn cost_fitting(codebook: u8, lsb_bits: u32, residuals: &[i32]) -> usize {
     if codebook == NONE {
         return raw;
     }
-    let offset = sign_offset(codebook, lsb_bits, 0);
-    let table = &LENGTHS[codebook as usize];
-    let mut bits = 0u32;
-    for residual in residuals {
-        let value = i64::from(*residual) - offset;
-        debug_assert!(
-            value >= 0 && ((value >> lsb_bits) as usize) < symbols(codebook),
-            "a residual the coding does not hold"
-        );
-        bits += u32::from(table[(value >> lsb_bits) as usize & 31]);
+    if lsb_bits >= 32 {
+        return cost(codebook, lsb_bits, 0, residuals).expect("a fitting coding");
     }
+    debug_assert!({
+        let (low, high) = range(codebook, lsb_bits, 0);
+        residuals
+            .iter()
+            .all(|&x| (low..=high).contains(&i64::from(x)))
+    });
+    // The first two books are symmetric about -1/2. Their lengths
+    // are linear in the distance from the central pair, with a
+    // three-bit plateau in book 1. Book 3 centres on zero and shifts
+    // the boundary by half a bin when there are low bits. Compute
+    // the distance directly so independent samples can run in lanes.
+    let distance = |&x: &i32| ((x ^ (x >> 31)) as u32) >> lsb_bits;
+    let bits: u32 = match codebook {
+        1 => residuals.iter().map(|x| (distance(x) + 1).max(3)).sum(),
+        2 => residuals.iter().map(|x| distance(x) + 2).sum(),
+        3 => {
+            let half = (1u32 << lsb_bits) >> 1;
+            residuals
+                .iter()
+                .map(|&x| {
+                    let bin = (x >> lsb_bits) + i32::from((x as u32 & half) != 0);
+                    let m = bin.unsigned_abs();
+                    1 + m + u32::from(m != 0)
+                })
+                .sum()
+        }
+        _ => unreachable!(),
+    };
     raw + bits as usize
 }
 

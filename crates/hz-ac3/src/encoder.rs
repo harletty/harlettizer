@@ -1685,24 +1685,21 @@ impl Encoder {
             }
         }
 
-        for &ch in self.mantissa_order() {
-            let bap = self.bap[self.best].at(ch, self.exp_ref[ch][blk]);
-            let qmant = self.qmant.at(ch, blk);
-            for bin in self.start_freq[ch]..self.end_freq[ch] {
-                let q = qmant[bin];
-                let bits = match bap[bin] {
-                    0 => continue,
-                    1 if q != GROUPED => 5,
-                    2 | 4 if q != GROUPED => 7,
-                    1 | 2 | 4 => continue,
-                    3 => 3,
-                    14 => 14,
-                    15 => 16,
-                    b => u32::from(b) - 1,
-                };
-                w.put(bits, (q as u32) & ((1u32 << bits) - 1));
+        w.pack(|w| {
+            const WIDTH: [u32; 16] = [0, 5, 7, 3, 7, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+            for &ch in self.mantissa_order() {
+                let bap = self.bap[self.best].at(ch, self.exp_ref[ch][blk]);
+                let qmant = self.qmant.at(ch, blk);
+                for bin in self.start_freq[ch]..self.end_freq[ch] {
+                    let q = qmant[bin];
+                    let b = bap[bin];
+                    // GROUPED may be a genuine level at larger widths.
+                    let skip = q == GROUPED && matches!(b, 1 | 2 | 4);
+                    let bits = if skip { 0 } else { WIDTH[usize::from(b)] };
+                    w.put(bits, q as u32);
+                }
             }
-        }
+        });
     }
 
     /// E-AC-3 has one CRC, over the whole frame past the sync word.

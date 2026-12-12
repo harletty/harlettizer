@@ -147,6 +147,43 @@ pub struct BitWriter {
     partial: u8,
 }
 
+/// A run of fields with no intervening alignment, patch or checksum.
+/// Emit one full word at a time, carrying fewer than 32 bits between
+/// calls. Even a 32-bit field therefore fits in the accumulator.
+pub struct Packed<'a> {
+    bytes: &'a mut Vec<u8>,
+    held: u32,
+    word: u64,
+}
+
+impl Packed<'_> {
+    #[inline]
+    pub fn put(&mut self, bits: u32, value: u32) {
+        assert!(bits <= 32);
+        self.word = (self.word << bits) | (u64::from(value) & ((1u64 << bits) - 1));
+        self.held += bits;
+        if self.held >= 32 {
+            self.held -= 32;
+            let full = (self.word >> self.held) as u32;
+            self.bytes.extend_from_slice(&full.to_be_bytes());
+        }
+    }
+
+    /// Unary zeroes, a one, then the low k bits.
+    #[inline]
+    pub fn rice(&mut self, value: u64, k: u32) {
+        assert!(k < 32);
+        let mut zeros = value >> k;
+        while zeros > u64::from(31 - k) {
+            let take = zeros.min(32);
+            self.put(take as u32, 0);
+            zeros -= take;
+        }
+        let stop = 1u32 << k;
+        self.put(zeros as u32 + 1 + k, stop | (value as u32 & (stop - 1)));
+    }
+}
+
 impl BitWriter {
     pub fn new() -> Self {
         Self::default()
@@ -211,6 +248,20 @@ impl BitWriter {
         accumulator &= (1u64 << held) - 1;
         self.partial = accumulator as u8;
         self.filled = held;
+    }
+
+    /// Pack consecutive fields without padding either end of the run.
+    pub fn pack(&mut self, write: impl FnOnce(&mut Packed<'_>)) {
+        let mut pack = Packed {
+            bytes: &mut self.bytes,
+            word: u64::from(self.partial),
+            held: self.filled,
+        };
+        write(&mut pack);
+        let (held, word) = (pack.held, pack.word);
+        self.filled = 0;
+        self.partial = 0;
+        self.put(held, word as u32);
     }
 
     /// Append whole bytes, which is a copy when the writer is on a boundary.
@@ -377,6 +428,36 @@ impl BitWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_runs_preserve_both_boundaries_and_long_quotients() {
+        for prefix in 0..8 {
+            let mut plain = BitWriter::new();
+            let mut fast = BitWriter::new();
+            plain.put(prefix, 0x55);
+            fast.put(prefix, 0x55);
+            for k in 0..32 {
+                fast.pack(|packed| {
+                    for bits in 0..=32 {
+                        plain.put(bits, 0xdead_beef);
+                        packed.put(bits, 0xdead_beef);
+                    }
+                    for q in [0, 1, 7, 31, 32, 63, 64, 259] {
+                        for _ in 0..q {
+                            plain.put_bit(false);
+                        }
+                        plain.put_bit(true);
+                        plain.put(k, 0x76ad);
+                        packed.rice((q << k) | (0x76ad & ((1u64 << k) - 1)), k);
+                    }
+                });
+                plain.put(5, 23);
+                fast.put(5, 23);
+                assert_eq!(fast.bit_position(), plain.bit_position());
+                assert_eq!(fast.padded(), plain.padded());
+            }
+        }
+    }
 
     #[test]
     fn fields_pack_most_significant_first() {

@@ -329,8 +329,11 @@ struct Set {
     samples: Vec<Vec<i32>>,
     /// The decorrelated channels, in coded order.
     coded: Vec<Vec<i32>>,
-    /// Each coded channel's prediction residual, then zigzagged.
+    /// Winners of this frame's core comparison, in input order. Pairing
+    /// can permute the channels but only changes the second of a pair.
+    cached: Vec<Option<Prediction>>,
     residual: Vec<Vec<i32>>,
+    /// Final zigzagged residuals, in coded order.
     codes: Vec<Vec<u32>>,
     band: Band,
 }
@@ -353,6 +356,7 @@ impl Set {
             downmix,
             samples: buffers(),
             coded: buffers(),
+            cached: vec![None; n],
             residual: buffers(),
             codes: vec![vec![0u32; FRAME_SAMPLES]; n],
             band: Band {
@@ -1089,12 +1093,17 @@ impl Encoder {
                     }
                 }
             }
-            let itself = search_prediction(x, parameter_bits, segment_samples, search).0;
-            let against = search_prediction(&difference, parameter_bits, segment_samples, search).0;
-            if against < itself {
+            let itself = search_prediction(x, parameter_bits, segment_samples, search);
+            set.residual[ch].copy_from_slice(&search.best);
+            let against = search_prediction(&difference, parameter_bits, segment_samples, search);
+            set.cached[ch] = Some(if against.0 < itself.0 {
                 x.copy_from_slice(&difference);
                 set.full &= !(1 << ch);
-            }
+                set.residual[ch].copy_from_slice(&search.best);
+                against
+            } else {
+                itself
+            });
         }
         search.difference = difference;
     }
@@ -1248,6 +1257,7 @@ fn load(set: &mut Set, pcm: &[i32], channels: usize, shift: u32) {
             *sample = pcm[n * channels + input] >> shift;
         }
     }
+    set.cached.fill(None);
     set.full = (1 << set.channels()) - 1;
 }
 
@@ -1319,9 +1329,18 @@ fn best_rice(codes: &[u32], max_k: u32) -> Option<(u32, u64)> {
     // Unless capped, sum < len * 2^k. Increasing k would cost len more
     // bits and save at most the sum of the quotients, strictly less than
     // len. The cost is convex, so walk down only, preferring ties.
-    let mut bits = rice_bits(codes, k);
+    // In a candidate that fits, one quotient is at most 2^16.
+    // Even the shared run across every channel fits in a u32 sum.
+    let price = |k: u32| {
+        if codes.len() > (u32::MAX / MAX_QUOTIENT) as usize {
+            return rice_bits(codes, k);
+        }
+        let total: u32 = codes.iter().map(|&u| u >> k).sum();
+        codes.len() as u64 * u64::from(k + 1) + u64::from(total)
+    };
+    let mut bits = price(k);
     while k > 0 && largest >> (k - 1) <= MAX_QUOTIENT {
-        let lower = rice_bits(codes, k - 1);
+        let lower = price(k - 1);
         if lower > bits {
             break;
         }
@@ -1532,36 +1551,25 @@ fn write_segment(
             w.put(parameter_bits, field(p.part_b, p.rice));
         }
     }
-    let range = segment * segment_samples..(segment + 1) * segment_samples;
-    for ch in 0..set.channels() {
-        let p = previous.of(ch);
-        let codes = &set.codes[ch][range.clone()];
-        let (a, b) = codes.split_at(p.part_a_samples.min(codes.len()));
-        for (run, k) in [(a, p.part_a), (b, p.part_b)] {
-            if p.rice {
-                for &u in run {
-                    put_rice(w, u, k);
-                }
-            } else if k > 0 {
-                for &u in run {
-                    w.put(k, u);
+    w.pack(|w| {
+        let range = segment * segment_samples..(segment + 1) * segment_samples;
+        for ch in 0..set.channels() {
+            let p = previous.of(ch);
+            let codes = &set.codes[ch][range.clone()];
+            let (a, b) = codes.split_at(p.part_a_samples.min(codes.len()));
+            for (run, k) in [(a, p.part_a), (b, p.part_b)] {
+                if p.rice {
+                    for &u in run {
+                        w.rice(u64::from(u), k);
+                    }
+                } else if k > 0 {
+                    for &u in run {
+                        w.put(k, u);
+                    }
                 }
             }
         }
-    }
-}
-
-fn put_rice(w: &mut BitWriter, u: u32, k: u32) {
-    let mut quotient = u >> k;
-    while quotient >= 31 {
-        w.put(31, 0);
-        quotient -= 31;
-    }
-    // The quotient's zeroes and the stop bit.
-    w.put(quotient + 1, 1);
-    if k > 0 {
-        w.put(k, u & ((1u32 << k) - 1));
-    }
+    });
 }
 
 /// Bits a channel costs as the cheapest fresh codes per segment would code
@@ -1835,19 +1843,17 @@ fn quantise_reflection(k: f64) -> i8 {
 /// The direct-form coefficients the decoder makes of quantised reflection
 /// coefficients (`chs_filter_band_data`), or `None` where an intermediate
 /// leaves 32 bits — which the decoders' C and Rust would wrap differently.
-fn direct_form(indices: &[i8], coeff: &mut [i32; MAX_ORDER]) -> Option<()> {
-    for (j, &index) in indices.iter().enumerate() {
-        let magnitude = i64::from(REFLECTION_COEFFS[usize::from(index.unsigned_abs())]);
-        let rc = if index < 0 { -magnitude } else { magnitude };
-        for k in 0..j.div_ceil(2) {
-            let (t1, t2) = (i64::from(coeff[k]), i64::from(coeff[j - k - 1]));
-            let a = t1 + ((rc * t2 + (1 << 15)) >> 16);
-            let b = t2 + ((rc * t1 + (1 << 15)) >> 16);
-            coeff[k] = i32::try_from(a).ok()?;
-            coeff[j - k - 1] = i32::try_from(b).ok()?;
-        }
-        coeff[j] = rc as i32;
+fn extend_direct_form(index: i8, j: usize, coeff: &mut [i32; MAX_ORDER]) -> Option<()> {
+    let magnitude = i64::from(REFLECTION_COEFFS[usize::from(index.unsigned_abs())]);
+    let rc = if index < 0 { -magnitude } else { magnitude };
+    for k in 0..j.div_ceil(2) {
+        let (t1, t2) = (i64::from(coeff[k]), i64::from(coeff[j - k - 1]));
+        let a = t1 + ((rc * t2 + (1 << 15)) >> 16);
+        let b = t2 + ((rc * t1 + (1 << 15)) >> 16);
+        coeff[k] = i32::try_from(a).ok()?;
+        coeff[j - k - 1] = i32::try_from(b).ok()?;
     }
+    coeff[j] = rc as i32;
     Some(())
 }
 
@@ -1855,12 +1861,29 @@ fn direct_form(indices: &[i8], coeff: &mut [i32; MAX_ORDER]) -> Option<()> {
 /// are, then each sample plus the clipped prediction the decoder will
 /// subtract. `None` where a prediction leaves 32 bits before its clip.
 fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: this is the only extra feature used by the wide build.
+        return unsafe { adaptive_avx2(x, coeff, out) };
+    }
+    adaptive_batch(x, coeff, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
+    adaptive_batch(x, coeff, out)
+}
+
+#[inline(always)]
+fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     let order = coeff.len();
     out[..order].copy_from_slice(&x[..order]);
     // Adjacent predictions are independent. Accumulate a group in tap
     // order, so the inner loop can use packed integer products.
     const LANES: usize = 16;
     let mut n = order;
+    let mut overflow = [0u64; LANES];
     while n + LANES <= x.len() {
         let mut sums = [0i64; LANES];
         for (k, &tap) in coeff.iter().rev().enumerate() {
@@ -1870,10 +1893,16 @@ fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
             }
         }
         for (j, sum) in sums.into_iter().enumerate() {
-            let prediction = i32::try_from((sum + (1 << 15)) >> 16).ok()?;
-            out[n + j] = x[n + j].wrapping_add(clip23(prediction));
+            let prediction = (sum + (1 << 15)) >> 16;
+            // Keep the sign check out of the vector loop's control flow.
+            // A rejected trial's scratch output is never used.
+            overflow[j] |= (prediction ^ (prediction >> 63)) as u64;
+            out[n + j] = x[n + j].wrapping_add(clip23(prediction as i32));
         }
         n += LANES;
+    }
+    if overflow.iter().any(|&v| v > i32::MAX as u64) {
+        return None;
     }
     for n in n..x.len() {
         let mut sum = 0i64;
@@ -1886,6 +1915,8 @@ fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     Some(())
 }
 
+type Prediction = (u64, (u8, u8), [i8; MAX_ORDER]);
+
 /// The cheapest predictor for `x`, fixed or adaptive: its bits — the
 /// samples' codes and the predictor's own fields — its adaptive and fixed
 /// orders, and its reflection coefficient indices. Its residual is left in
@@ -1895,7 +1926,7 @@ fn search_prediction(
     parameter_bits: u32,
     segment_samples: usize,
     search: &mut Search,
-) -> (u64, (u8, u8), [i8; MAX_ORDER]) {
+) -> Prediction {
     let mut best_bits = u64::MAX;
     let mut best = (0u8, 0u8);
     for order in 0..=3u8 {
@@ -1915,9 +1946,10 @@ fn search_prediction(
     for (index, &k) in indices.iter_mut().zip(&k[..fitted]) {
         *index = quantise_reflection(k);
     }
+    // Every order extends the same reflection sequence by one step.
+    let mut coeff = [0i32; MAX_ORDER];
     for order in 1..=fitted {
-        let mut coeff = [0i32; MAX_ORDER];
-        if direct_form(&indices[..order], &mut coeff).is_none() {
+        if extend_direct_form(indices[order - 1], order - 1, &mut coeff).is_none() {
             break;
         }
         if adaptive_residual(x, &coeff[..order], &mut search.work).is_none() {
@@ -1944,14 +1976,34 @@ fn predict(
     segment_samples: usize,
     search: &mut Search,
 ) {
-    let (_, (adaptive, fixed), indices) =
-        search_prediction(&set.coded[ch], parameter_bits, segment_samples, search);
+    let original = set
+        .band
+        .decorrelation
+        .as_ref()
+        .map_or(ch, |d| usize::from(d.order[ch]));
+    let cached = set.cached[original].filter(|_| set.coded[ch] == set.samples[original]);
+    let (choice, residual) = if let Some(choice) = cached {
+        (choice, &set.residual[original])
+    } else {
+        (
+            search_prediction(&set.coded[ch], parameter_bits, segment_samples, search),
+            &search.best,
+        )
+    };
+    zigzag_all(residual, &mut set.codes[ch]);
+    #[cfg(test)]
+    if cached.is_some() {
+        assert_eq!(
+            choice,
+            search_prediction(&set.coded[ch], parameter_bits, segment_samples, search)
+        );
+        assert_eq!(set.residual[original], search.best);
+    }
+    let (_, (adaptive, fixed), indices) = choice;
     set.band.adaptive_orders[ch] = adaptive;
     set.band.fixed_orders[ch] = fixed;
     set.band.reflection[ch].clear();
     set.band.reflection[ch].extend_from_slice(&indices[..usize::from(adaptive)]);
-    set.residual[ch].copy_from_slice(&search.best);
-    zigzag_all(&set.residual[ch], &mut set.codes[ch]);
 }
 
 #[cfg(test)]

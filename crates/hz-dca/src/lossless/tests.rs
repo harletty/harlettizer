@@ -648,9 +648,11 @@ fn rice_costs_are_what_is_written() {
         .collect();
     for k in 0..16 {
         let mut w = BitWriter::new();
-        for &u in &codes {
-            put_rice(&mut w, u, k);
-        }
+        w.pack(|w| {
+            for &u in &codes {
+                w.rice(u64::from(u), k);
+            }
+        });
         assert_eq!(w.bit_position() as u64, rice_bits(&codes, k));
     }
     let (k, bits) = best_rice(&codes, 31).unwrap();
@@ -807,9 +809,12 @@ fn grouped_prediction_matches_each_scalar_sum() {
                 };
                 expected[n] = x[n].wrapping_add(clip23(prediction));
             }
+            let mut portable = vec![0; x.len()];
+            assert_eq!(adaptive_batch(&x, &coeff, &mut portable), valid);
             assert_eq!(result, valid);
             if valid.is_some() {
                 assert_eq!(got, expected);
+                assert_eq!(portable, expected);
             }
         }
     }

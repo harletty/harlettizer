@@ -123,17 +123,15 @@ pub fn decode(bytes: &[u8], format: &PcmFormat, out: &mut [i32]) {
             }
         }
         (SampleFormat::Integer, 24) => {
-            for (i, sample) in out.iter_mut().enumerate() {
-                let b = &bytes[i * 3..i * 3 + 3];
-                let (hi, mid, lo) = if big {
-                    (b[0], b[1], b[2])
-                } else {
-                    (b[2], b[1], b[0])
-                };
-                // Sign-extend from 24 bits by landing the value in the top
-                // three bytes and shifting back down arithmetically.
-                let raw = ((hi as i32) << 24) | ((mid as i32) << 16) | ((lo as i32) << 8);
-                *sample = raw >> 8;
+            let samples = bytes[..3 * out.len()].chunks_exact(3);
+            if big {
+                for (dst, b) in out.iter_mut().zip(samples) {
+                    *dst = i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8;
+                }
+            } else {
+                for (dst, b) in out.iter_mut().zip(samples) {
+                    *dst = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+                }
             }
         }
         (SampleFormat::Integer, _) => {
