@@ -188,30 +188,57 @@ impl Meter {
             return;
         }
 
-        for frame in interleaved.chunks_exact(channels) {
-            // Zipped rather than indexed: three vectors of the same length
-            // walked together, which is what they are, and no bounds check a
-            // sample.
-            let walk = frame
-                .iter()
-                .zip(&self.weights)
-                .zip(self.states.iter_mut())
-                .zip(self.sums.iter_mut());
-            for (((sample, weight), state), sum) in walk {
-                // An excluded channel is not filtered either: it contributes
-                // nothing, and running it would only cost time.
-                if *weight == 0.0 {
+        let mut left = interleaved.len() / channels;
+        let mut input = interleaved;
+        while left > 0 {
+            let take = left.min(
+                self.subblock_frames
+                    .saturating_sub(self.frames_in_subblock)
+                    .max(1),
+            );
+            let (block, tail) = input.split_at(take * channels);
+            input = tail;
+            left -= take;
+            // Group active channels without ever evaluating an excluded
+            // channel. Each filter's recurrence and energy stay in order.
+            let mut first = 0;
+            while first < channels {
+                if self.weights[first] == 0.0 {
+                    first += 1;
                     continue;
                 }
-                let y = self.filter.step(state, f64::from(*sample));
-                *sum += y * y;
+                let active = self.weights[first..]
+                    .iter()
+                    .take(4)
+                    .take_while(|&&w| w != 0.0)
+                    .count();
+                match active {
+                    4 => self.accumulate::<4>(block, first),
+                    3 => self.accumulate::<3>(block, first),
+                    2 => self.accumulate::<2>(block, first),
+                    _ => self.accumulate::<1>(block, first),
+                }
+                first += active;
             }
-
-            self.frames_in_subblock += 1;
+            self.frames_in_subblock += take;
             if self.frames_in_subblock == self.subblock_frames {
                 self.close_subblock();
             }
         }
+    }
+
+    fn accumulate<const N: usize>(&mut self, input: &[f32], first: usize) {
+        let mut states: [(State, State); N] = self.states[first..first + N].try_into().unwrap();
+        let mut sums: [f64; N] = self.sums[first..first + N].try_into().unwrap();
+        for frame in input.chunks_exact(self.weights.len()) {
+            let samples = &frame[first..first + N];
+            for i in 0..N {
+                let y = self.filter.step(&mut states[i], f64::from(samples[i]));
+                sums[i] += y * y;
+            }
+        }
+        self.states[first..first + N].copy_from_slice(&states);
+        self.sums[first..first + N].copy_from_slice(&sums);
     }
 
     /// Finish the sub-block in progress, so a final partial one is not lost.
@@ -386,6 +413,40 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_filters_keep_the_scalar_sums_across_splits() {
+        for channels in 1..=16 {
+            let mut weights = vec![ChannelWeight::Unity; channels];
+            if channels > 3 {
+                weights[3] = ChannelWeight::Excluded;
+            }
+            let mut batch = Meter::new(44100, &weights);
+            let mut scalar = Meter::new(44100, &weights);
+            let x: Vec<_> = (0..channels * 19001)
+                .map(|i| (i as f32 * 0.013).cos())
+                .collect();
+            for chunk in x.chunks(107 * channels) {
+                batch.push(chunk);
+            }
+            for frame in x.chunks_exact(channels) {
+                for (i, &sample) in frame.iter().enumerate() {
+                    if scalar.weights[i] == 0.0 {
+                        continue;
+                    }
+                    let y = scalar.filter.step(&mut scalar.states[i], f64::from(sample));
+                    scalar.sums[i] += y * y;
+                }
+                scalar.frames_in_subblock += 1;
+                if scalar.frames_in_subblock == scalar.subblock_frames {
+                    scalar.close_subblock();
+                }
+            }
+            assert_eq!(batch.sums, scalar.sums);
+            assert_eq!(batch.history, scalar.history);
+            assert_eq!(batch.blocks, scalar.blocks);
+        }
+    }
 
     fn sine(rate: u32, hz: f64, seconds: f64, amplitude: f64, channels: usize) -> Vec<f32> {
         let frames = (f64::from(rate) * seconds) as usize;
