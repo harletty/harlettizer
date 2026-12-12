@@ -629,13 +629,14 @@ impl Estimator {
     /// other's.
     fn requantise(&self, codes: &mut [[u16; BANDS]], lambda: f64) {
         let prices = Prices::new(lambda);
-        each_mut!(codes)
-            .zip(each!(self.trellises).zip(each!(self.live)))
-            .for_each(|(codes, (trellis, &live))| {
-                if live {
-                    *codes = trellis.trade(&prices);
-                }
-            });
+        let jobs = each_mut!(codes).zip(each!(self.trellises).zip(each!(self.live)));
+        #[cfg(feature = "parallel")]
+        let jobs = jobs.with_min_len(2);
+        jobs.for_each(|(codes, (trellis, &live))| {
+            if live {
+                *codes = trellis.trade(&prices);
+            }
+        });
     }
 
     fn install_codes(&self, joc: &mut Joc, codes: &[[u16; BANDS]]) {
@@ -1436,12 +1437,19 @@ const _: () = assert!(PRICES > 2 * SPREAD as usize);
 
 impl Prices {
     fn new(lambda: f64) -> Self {
-        let book = Codebook::get(Kind::Matrix { fine: true });
-        let bits = |code: i32| book.length(code.rem_euclid(LEVELS) as u16) as f64;
-        Self::from_steps(std::array::from_fn(|i| match i32::try_from(i) {
-            Ok(i) if i <= 2 * SPREAD => lambda * bits(i - SPREAD),
-            _ => f64::NAN,
-        }))
+        // A step's code length is independent of both the frame and the price.
+        static LENGTHS: std::sync::OnceLock<[f64; PRICES + RUN]> = std::sync::OnceLock::new();
+        let lengths = LENGTHS.get_or_init(|| {
+            let book = Codebook::get(Kind::Matrix { fine: true });
+            std::array::from_fn(|i| {
+                if i <= 2 * SPREAD as usize {
+                    book.length((i as i32 - SPREAD).rem_euclid(LEVELS) as u16) as f64
+                } else {
+                    f64::NAN
+                }
+            })
+        });
+        Self::from_steps(std::array::from_fn(|i| lambda * lengths[i]))
     }
 
     /// Prices as given, and whether every one in range is plain.
@@ -1477,7 +1485,7 @@ impl Prices {
 struct Trellis {
     levels: [[i32; MOST]; BANDS],
     counts: [usize; BANDS],
-    errors: [[f64; MOST]; BANDS],
+    errors: [[f64; MOST + RUN]; BANDS],
     /// By band and candidate, how many of the band's candidates from it on
     /// are each one level above the one before: the runs a trade costs at
     /// once.
@@ -1629,7 +1637,7 @@ impl Trellis {
     /// [`Self::trade_plain`] itself, inlined into each build of it.
     #[inline(always)]
     fn trade_plain_in_lanes(&self, prices: &Prices) -> [u16; BANDS] {
-        let mut cost = [[0f64; MOST]; BANDS];
+        let mut cost = [[0f64; MOST + RUN]; BANDS];
         let first = self.counts[0];
         for ((cost, &error), &level) in cost[0][..first]
             .iter_mut()
@@ -1655,12 +1663,12 @@ impl Trellis {
                         *least = if tried < *least { tried } else { *least };
                     }
                 }
-                for ((cost, least), &error) in rest[0][s..s + run]
-                    .iter_mut()
-                    .zip(least)
-                    .zip(&self.errors[band][s..s + run])
-                {
-                    *cost = least + error;
+                // Store whole runs. Lanes beyond the active run are
+                // overwritten by the next run or excluded by the count.
+                let out = &mut rest[0][s..s + RUN];
+                let errors = &self.errors[band][s..s + RUN];
+                for i in 0..RUN {
+                    out[i] = least[i] + errors[i];
                 }
                 s += run;
             }
