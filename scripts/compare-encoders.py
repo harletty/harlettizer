@@ -27,9 +27,19 @@ CASES = {
     "mlp": "encode --cluster 16",
 }
 
+# Additional immersive modes require a pre-clustered master or a specific
+# target width. Keep the default cross-codec comparison usable on either bed.
+EXTRA_CASES = {
+    "immersive": "encode",
+    "presentations": "encode --presentations",
+    "cluster12": "encode --cluster 12 --presentations",
+    "cluster16": "encode --cluster 16 --presentations",
+}
+
 
 def run(binary, args, case, out):
-    command = [binary, *CASES[case].split(), "--config", os.devnull, args.master, "--out", out]
+    mode = CASES.get(case) or EXTRA_CASES[case]
+    command = [binary, *mode.split(), "--config", os.devnull, args.master, "--out", out]
     if args.frames:
         command.extend(["--frames", str(args.frames)])
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -66,7 +76,9 @@ def main():
     parser.add_argument("reference", type=lambda p: Path(p).resolve())
     parser.add_argument("candidate", type=lambda p: Path(p).resolve())
     parser.add_argument("master", type=Path)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument(
+        "--cases", nargs="+", choices=[*CASES, *EXTRA_CASES], default=list(CASES)
+    )
     parser.add_argument("--pairs", type=int, default=5)
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--frames", type=int)

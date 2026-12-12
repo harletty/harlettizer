@@ -44,7 +44,57 @@ Speed factors use the unrounded medians.
 | DTS-HD MA 5.1, 16-bit | 0.833 → 0.602 | 5.144 → 3.172 | 1.383× | 0.374 → 0.271 | 1.381× |
 | DTS-HD MA 7.1, 24-bit | 0.999 → 0.698 | 6.223 → 3.792 | 1.433× | 0.442 → 0.317 | 1.394× |
 | DTS-HD MA + DTS:X 7.1.4 | 1.232 → 0.860 | 7.659 → 4.697 | 1.432× | 0.526 → 0.379 | 1.386× |
-| TrueHD, 16 elements, full effort | 3.161 → 2.778 | 17.245 → 15.026 | 1.138× | 1.363 → 1.233 | 1.106× |
+| TrueHD Atmos, 16 elements, full effort | 3.161 → 2.778 | 17.245 → 15.026 | 1.138× | 1.363 → 1.233 | 1.106× |
+
+## TrueHD Atmos follow-up
+
+The original `mlp` case was immersive. It used `encode --cluster 16`
+without `--presentations`. Rechecking A with Harletty 0.9.0 confirmed
+four substreams, 16 elements, Atmos signalling and 464 metadata payloads.
+A and B both had room for all their source tracks. This left two questions
+open, direct coding of existing elements and a fold with fewer output
+elements than input tracks.
+
+For the follow-up, C and D are the object presentations decoded from two
+native TrueHD Atmos excerpts, each with 11 objects plus LFE. C is 31.005 s
+with static positions and D is 60 s with 428 metadata events. E is a 30 s
+master excerpt with 18 objects plus LFE. All are 48 kHz. The comparison
+uses four alternating pairs per row on eight cores, full effort, default
+release target, `d3eceec` versus `e35761b`. Decoding and inspection are
+outside the timings. All 24 pairs produced byte-identical streams.
+
+| Master | Mode | Median wall seconds, reference → candidate | Speed | Intervals carrying requested folds |
+|---|---|---:|---:|---:|
+| C | Direct | 1.418 → 1.114 | 1.273× | — |
+| C | Direct with presentations | 1.685 → 1.351 | 1.247× | 291/291 |
+| D | Direct | 2.333 → 2.030 | 1.149× | — |
+| D | Direct with presentations | 2.678 → 2.335 | 1.147× | 433/563 |
+| E | 19 → 16 with presentations | 1.590 → 1.405 | 1.131× | 279/282 |
+| E | 19 → 12 with presentations | 1.336 → 1.142 | 1.170× | 277/282 |
+
+Harletty reported Atmos and four substreams for every row and decoded
+presentation 3 through the end. On C and D, the decoded audio files
+matched the input CAF files byte for byte in both modes. E uses the usual
+20-bit fold, so the quality check there compares each output to its own
+reference at the same width. The 16-element run had the most timing
+variation. E had many quiet objects, so the result may differ on a dense mix.
+
+Two existing limitations apply to both builds.
+
+- With `--presentations`, the first three substreams carry leading elements
+  where the matrix cascade cannot express the requested folds. On D this
+  affected 130 of 563 restart intervals, confirmed on the reference.
+  The fourth substream still carries the elements and their metadata.
+- Decoded metadata is identical across the two modes on C and D, but
+  differs from the original masters. The position vectors matched. On C,
+  all 12 initial events moved from sample 1088 to 0. The elevation flag
+  differed for seven events on C and 45 on D. These differences predate
+  the optimisation, as the entire streams match between builds.
+
+To repeat the direct cases, use the script below with
+`--pairs 4 --cases immersive presentations` on a pre-clustered master.
+For the wider source use `--pairs 4 --cases cluster16 cluster12`.
+The original `--cases mlp` comparison remains available.
 
 ## What changed
 
