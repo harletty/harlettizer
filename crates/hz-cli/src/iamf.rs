@@ -67,14 +67,9 @@ pub struct Config {
     pub mixing: Mixing,
 }
 
-/// Samples a channel per temporal unit, unless asked otherwise: a FLAC block
-/// size that compresses well and stays inside the streamable subset, about
-/// 85 ms at 48 kHz.
-pub const FRAME: usize = 4096;
-
-/// An Opus packet's samples unless asked otherwise: 20 ms, what libopus is
-/// tuned at and what YouTube's IAMF streams use.
-pub const OPUS_FRAME: usize = 960;
+/// Samples per channel in one temporal unit for all codecs. At 48 kHz
+/// this gives the 20 ms frame duration used by IAMF over HDMI.
+pub const DEFAULT_FRAME: usize = 960;
 
 /// Opus kilobits a second for each channel unless asked otherwise.
 ///
@@ -619,8 +614,8 @@ mod tests {
         ];
         if cfg!(feature = "opus") {
             let opus = Codec::Opus { bitrate: 64_000 };
-            cases.push(("bed-opus", opus, OPUS_FRAME, None, "mka"));
-            cases.push(("objects-opus", opus, OPUS_FRAME, Some(0), "iamf"));
+            cases.push(("bed-opus", opus, DEFAULT_FRAME, None, "mka"));
+            cases.push(("objects-opus", opus, DEFAULT_FRAME, Some(0), "iamf"));
         }
         cases
     }
@@ -751,7 +746,7 @@ mod tests {
     fn fold_codecs() -> Vec<(Codec, usize)> {
         let mut codecs = vec![(Codec::Flac, 1024), (Codec::Lpcm, 2048)];
         if cfg!(feature = "opus") {
-            codecs.push((Codec::Opus { bitrate: 64_000 }, OPUS_FRAME));
+            codecs.push((Codec::Opus { bitrate: 64_000 }, DEFAULT_FRAME));
         }
         codecs
     }
