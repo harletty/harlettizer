@@ -328,14 +328,7 @@ impl Encoder {
         {
             *out = s as f64 * w;
         }
-        let mut r = [0.0f64; MAX_LPC_ORDER + 1];
-        for (lag, r) in r.iter_mut().enumerate().take(max_order + 1) {
-            *r = self.windowed[lag..]
-                .iter()
-                .zip(&self.windowed)
-                .map(|(a, b)| a * b)
-                .sum();
-        }
+        let r = hz_core::autocorrelation::lags::<{ MAX_LPC_ORDER + 1 }>(&self.windowed);
         if r[0] <= 0.0 {
             return None;
         }
@@ -528,18 +521,22 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
     let mut best: Option<Plan> = None;
     for order in (0..=finest).rev() {
         let partitions = 1usize << order;
-        let merge = 1usize << (finest - order);
+        // Once the finer level has been priced, combine neighbours in
+        // place. Every parent uses exactly two children, even when the
+        // predictor shortened the first partition.
+        if order != finest {
+            for p in 0..partitions {
+                sums[p] = sums[2 * p].saturating_add(sums[2 * p + 1]);
+                widths[p] = widths[2 * p].max(widths[2 * p + 1]);
+                lengths[p] = lengths[2 * p] + lengths[2 * p + 1];
+            }
+        }
         let mut plan = empty_plan(0);
         plan.order = order;
         let mut bits = 2 + 4;
         let mut widest_k = 0;
         for p in 0..partitions {
-            let range = p * merge..(p + 1) * merge;
-            let sum: u64 = sums[range.clone()]
-                .iter()
-                .fold(0, |a, &b| a.saturating_add(b));
-            let n: u64 = lengths[range.clone()].iter().sum();
-            let width = widths[range].iter().copied().max().unwrap_or(1);
+            let (sum, n, width) = (sums[p], lengths[p], widths[p]);
             let (k, rice) = best_parameter(sum, n);
             // The escape states its width in five bits, so a 32-bit
             // partition has no escape.
@@ -573,18 +570,11 @@ fn best_parameter(sum: u64, n: u64) -> (u32, u64) {
     if n == 0 {
         return (0, 0);
     }
-    let mut best = (0, u64::MAX);
-    for k in 0..=MAX_RICE {
-        let bits = n * u64::from(k + 1) + (sum >> k);
-        if bits < best.1 {
-            best = (k, bits);
-        }
-        // The cost is convex in k: once it rises it does not come back.
-        if bits > best.1 {
-            break;
-        }
-    }
-    best
+    // Raising k costs n bits and saves ceil((sum >> k) / 2).
+    // The first minimum is therefore the smallest k with sum >> k
+    // below 2*n + 1. n is at most one block.
+    let k = (u64::BITS - (sum / (2 * n + 1)).leading_zeros()).min(MAX_RICE);
+    (k, n * u64::from(k + 1) + (sum >> k))
 }
 
 fn put_residual(w: &mut BitWriter, residual: &[i64], predictor: usize, block: usize, plan: &Plan) {
@@ -886,6 +876,22 @@ mod tests {
         (0..n)
             .map(|i| (amplitude * (std::f64::consts::TAU * i as f64 / period).sin()).round() as i32)
             .collect()
+    }
+
+    #[test]
+    fn closed_form_rice_price_keeps_the_first_minimum() {
+        for n in [1, 2, 15, 16, 31, 256, 4096, 4608] {
+            for shift in 0..=MAX_RICE + 1 {
+                let boundary = (2 * n + 1) << shift;
+                for sum in [0, boundary - 1, boundary, boundary + 1] {
+                    let expected = (0..=MAX_RICE)
+                        .map(|k| (k, n * u64::from(k + 1) + (sum >> k)))
+                        .min_by_key(|&(_, bits)| bits)
+                        .unwrap();
+                    assert_eq!(best_parameter(sum, n), expected);
+                }
+            }
+        }
     }
 
     #[test]
