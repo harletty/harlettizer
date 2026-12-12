@@ -567,19 +567,39 @@ impl Estimator {
                 }
             });
         let mut codes = std::mem::take(&mut self.codes);
-        let fits = |estimator: &Self, joc: &mut Joc, codes: &mut [[u16; BANDS]], lambda: f64| {
-            estimator.requantise(joc, codes, lambda);
-            joc.to_bytes().len() <= estimator.budget
+        // Every trial has the same header and one dense point per live
+        // object. Count the fine codewords directly, rounding only once.
+        let header = joc.info_bits();
+        let book = Codebook::get(Kind::Matrix { fine: true });
+        let fits = |codes: &mut [[u16; BANDS]], lambda: f64| {
+            self.requantise(codes, lambda);
+            let mut bits = header;
+            for (row, &live) in codes.iter().zip(&self.live) {
+                if live {
+                    bits += row.iter().map(|&code| book.length(code)).sum::<usize>();
+                }
+            }
+            let bytes = bits.div_ceil(8);
+            #[cfg(test)]
+            {
+                let mut trial = joc.clone();
+                self.install_codes(&mut trial, codes);
+                assert_eq!(bytes, trial.to_bytes().len());
+            }
+            bytes <= self.budget
         };
         // A λ that fits and a quarter of it that does not, each way from the
         // scale — at most to where every code is nought, beyond which nothing
         // gets smaller, or to where the least λ tried still fits — then the
         // least that fits between them, halving the ratio.
         let (mut low, mut high) = (scale / 4.0, scale);
+        let mut high_fits = false;
         for _ in 0..40 {
-            if !fits(self, joc, &mut codes, high) {
+            if !high_fits && !fits(&mut codes, high) {
                 (low, high) = (high, high * 4.0);
-            } else if fits(self, joc, &mut codes, low) {
+            } else if fits(&mut codes, low) {
+                // Next iteration's high is exactly the low just tested.
+                high_fits = true;
                 (low, high) = (low / 4.0, low);
             } else {
                 break;
@@ -587,13 +607,14 @@ impl Estimator {
         }
         for _ in 0..24 {
             let middle = (low * high).sqrt();
-            if fits(self, joc, &mut codes, middle) {
+            if fits(&mut codes, middle) {
                 high = middle;
             } else {
                 low = middle;
             }
         }
-        self.requantise(joc, &mut codes, high);
+        self.requantise(&mut codes, high);
+        self.install_codes(joc, &codes);
         self.codes = codes;
         self.squeezed += 1;
         for (held, object) in self.held.iter_mut().zip(&joc.objects) {
@@ -606,7 +627,7 @@ impl Estimator {
     /// Every present object's codes for the trade of error against bits at
     /// `lambda`, each of its channels traded in `codes` apart from every
     /// other's.
-    fn requantise(&self, joc: &mut Joc, codes: &mut [[u16; BANDS]], lambda: f64) {
+    fn requantise(&self, codes: &mut [[u16; BANDS]], lambda: f64) {
         let prices = Prices::new(lambda);
         each_mut!(codes)
             .zip(each!(self.trellises).zip(each!(self.live)))
@@ -615,6 +636,9 @@ impl Estimator {
                     *codes = trellis.trade(&prices);
                 }
             });
+    }
+
+    fn install_codes(&self, joc: &mut Joc, codes: &[[u16; BANDS]]) {
         let n = self.channels;
         for (object, codes) in joc.objects.iter_mut().zip(codes.chunks(n)) {
             let Some(object) = object else {
