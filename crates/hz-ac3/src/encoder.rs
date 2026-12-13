@@ -38,6 +38,7 @@ use crate::tables::{
     FRAME_WORDS, REMATRIX_BANDS, SAMPLE_RATES,
 };
 use hz_core::bits::BitWriter;
+use hz_core::crc::crc16;
 
 /// Blocks in a syncframe.
 pub const BLOCKS: usize = 6;
@@ -1944,23 +1945,6 @@ fn limit_steps(exp: &mut [u8; COEFS], base: usize, groups: usize) {
 
 /// x¹⁶ + x¹⁵ + x² + 1.
 const CRC16_POLY: u32 = (1 << 0) | (1 << 2) | (1 << 15) | (1 << 16);
-
-/// The CRC A/52 §7.10.1 states: that polynomial, most significant bit first,
-/// from nought.
-fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for byte in bytes {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
-}
 
 fn mul_poly(mut a: u32, mut b: u32) -> u32 {
     let mut c = 0;

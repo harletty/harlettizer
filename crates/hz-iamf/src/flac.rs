@@ -22,6 +22,7 @@
 //! made here.
 
 use hz_core::bits::BitWriter;
+use hz_core::crc::crc16;
 use std::fmt;
 
 /// Highest linear prediction order: the subset's limit at 48 kHz and below.
@@ -70,7 +71,7 @@ pub struct Encoder {
 }
 
 /// How one channel of a frame is coded, when it is not one constant value.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Model {
     Verbatim,
     Fixed(usize),
@@ -83,7 +84,7 @@ enum Model {
 
 /// How a residual is Rice-coded: the partitioning, and each partition's
 /// parameter or its escape width.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Plan {
     order: u32,
     /// Five-bit parameters rather than four.
@@ -271,6 +272,22 @@ impl Encoder {
     /// The cheapest model for the shifted samples, and its residual in
     /// `best_residual`.
     fn choose(&mut self, bits: u32) -> (Model, Plan) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the model search only needs AVX2 for wider integer lanes.
+            return unsafe { self.choose_avx2(bits) };
+        }
+        self.choose_inner(bits)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn choose_avx2(&mut self, bits: u32) -> (Model, Plan) {
+        self.choose_inner(bits)
+    }
+
+    #[inline(always)]
+    fn choose_inner(&mut self, bits: u32) -> (Model, Plan) {
         let n = self.block;
         let verbatim = n as u64 * u64::from(bits);
         let mut best = (Model::Verbatim, empty_plan(verbatim));
@@ -412,6 +429,7 @@ fn quantise(coefficients: &[f64]) -> Option<(u32, [i32; MAX_LPC_ORDER])> {
 /// The residual of a quantised linear predictor. False when a residual does
 /// not fit the 32 bits a decoder holds it in, which can only happen to a
 /// predictor that has diverged and is not worth having.
+#[inline(always)]
 fn lpc_residual(samples: &[i64], coefficients: &[i32], shift: u32, out: &mut [i64]) -> bool {
     let order = coefficients.len();
     // Adjacent predictions only read the original signal, so a group
@@ -452,6 +470,7 @@ fn lpc_residual(samples: &[i64], coefficients: &[i32], shift: u32, out: &mut [i6
 }
 
 /// The fixed predictor whose residual is smallest in total magnitude.
+#[inline(always)]
 fn best_fixed_order(samples: &[i64]) -> usize {
     let mut totals = [0u64; 5];
     for i in 4..samples.len() {
@@ -468,6 +487,7 @@ fn best_fixed_order(samples: &[i64]) -> usize {
 }
 
 /// The residual of fixed predictor `order`: the `order`-th difference.
+#[inline(always)]
 fn fixed_residual(samples: &[i64], order: usize, out: &mut [i64]) {
     for i in order..samples.len() {
         let s = |k: usize| samples[i - k];
@@ -767,13 +787,6 @@ fn crc8(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |crc, &b| CRC8[usize::from(crc ^ b)])
 }
 
-/// CRC-16 of the whole frame: polynomial x¹⁶ + x¹⁵ + x² + 1, from zero.
-fn crc16(bytes: &[u8]) -> u16 {
-    bytes.iter().fold(0u16, |crc, &b| {
-        (crc << 8) ^ CRC16[usize::from((crc >> 8) as u8 ^ b)]
-    })
-}
-
 static CRC8: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0;
@@ -783,26 +796,6 @@ static CRC8: [u8; 256] = {
         while bit < 8 {
             c = if c & 0x80 != 0 {
                 (c << 1) ^ 0x07
-            } else {
-                c << 1
-            };
-            bit += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
-static CRC16: [u16; 256] = {
-    let mut table = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = (i as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            c = if c & 0x8000 != 0 {
-                (c << 1) ^ 0x8005
             } else {
                 c << 1
             };
@@ -887,6 +880,27 @@ mod tests {
         (0..n)
             .map(|i| (amplitude * (std::f64::consts::TAU * i as f64 / period).sin()).round() as i32)
             .collect()
+    }
+
+    #[test]
+    fn dispatched_and_portable_search_choose_the_same_plan_and_residuals() {
+        for block in [16, 17, 127, 576, 960, 4096, 4608] {
+            for bits in [16, 24] {
+                let amplitude = (1 << (bits - 1)) - 1;
+                for input in [
+                    noise(19, block, amplitude),
+                    tone(block, f64::from(amplitude), 24.7),
+                ] {
+                    let mut encoder = Encoder::new(48000, bits, block).unwrap();
+                    for (dst, x) in encoder.shifted.iter_mut().zip(input) {
+                        *dst = i64::from(x);
+                    }
+                    let mut portable = encoder.clone();
+                    assert_eq!(encoder.choose(bits), portable.choose_inner(bits));
+                    assert_eq!(encoder.best_residual, portable.best_residual);
+                }
+            }
+        }
     }
 
     #[test]
