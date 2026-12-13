@@ -605,15 +605,20 @@ impl Estimator {
                 break;
             }
         }
+        let mut have_high = false;
         for _ in 0..24 {
             let middle = (low * high).sqrt();
-            if fits(&mut codes, middle) {
+            have_high = fits(&mut codes, middle);
+            if have_high {
                 high = middle;
             } else {
                 low = middle;
             }
         }
-        self.requantise(&mut codes, high);
+        // A successful last trial has already produced these codes.
+        if !have_high {
+            self.requantise(&mut codes, high);
+        }
         self.install_codes(joc, &codes);
         self.codes = codes;
         self.squeezed += 1;
@@ -631,7 +636,7 @@ impl Estimator {
         let prices = Prices::new(lambda);
         let jobs = each_mut!(codes).zip(each!(self.trellises).zip(each!(self.live)));
         #[cfg(feature = "parallel")]
-        let jobs = jobs.with_min_len(2);
+        let jobs = jobs.with_min_len(4);
         jobs.for_each(|(codes, (trellis, &live))| {
             if live {
                 *codes = trellis.trade(&prices);
