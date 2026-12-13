@@ -756,6 +756,63 @@ fn white_noise_is_refused_by_the_navigation_check() {
 }
 
 #[test]
+fn segment_prices_match_separate_binary_and_rice_searches() {
+    let mut seed = 41u32;
+    for len in [1, 15, 16, 31, 32, 127, 256, 512] {
+        let mut codes = vec![0u32; len];
+        for depth in [0, 1, 8, 15, 16, 24, 31, 32] {
+            for x in &mut codes {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = seed.checked_shr(32 - depth).unwrap_or(0);
+            }
+            for part in [0, 1, 7, 15] {
+                for segment in [16, 64, 256] {
+                    for bits in [4, 5] {
+                        let mut expected = 0;
+                        let mut fits = true;
+                        for (i, run) in codes.chunks(segment).enumerate() {
+                            let n = if i == 0 { part.min(run.len()) } else { 0 };
+                            let (a, b) = run.split_at(n);
+                            let least = [true, false]
+                                .into_iter()
+                                .filter_map(|rice| best_pair(a, b, bits, rice))
+                                .map(|(_, _, cost)| cost)
+                                .min();
+                            let Some(cost) = least else {
+                                fits = false;
+                                break;
+                            };
+                            expected += 2 + u64::from(bits) * (1 + u64::from(i == 0)) + cost;
+                        }
+                        if fits {
+                            assert_eq!(channel_bits_inner(&codes, part, segment, bits), expected);
+                            assert_eq!(channel_bits(&codes, part, segment, bits), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn successive_fixed_orders_match_independent_differences() {
+    let x = [i32::MIN, i32::MAX, 1, -2, 0, 1, 7, 4, 9];
+    let mut work = [0; 9];
+    for order in 0..=3 {
+        next_fixed(&x, order, &mut work);
+        let mut expected = x;
+        for _ in 0..order {
+            let previous = expected;
+            for i in 1..expected.len() {
+                expected[i] = previous[i].wrapping_sub(previous[i - 1]);
+            }
+        }
+        assert_eq!(work, expected);
+    }
+}
+
+#[test]
 fn rice_search_matches_every_legal_parameter_including_ties() {
     let mut seed = 42u32;
     for len in [0, 1, 2, 15, 16, 97, 512] {

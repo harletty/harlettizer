@@ -169,19 +169,22 @@ impl Measure {
     /// Interleaved 7.1.4 frames, full scale ±1.
     pub(crate) fn push(&mut self, bed: &[f32]) {
         let coded = hz_iamf::layout::SEVEN_ONE_FOUR;
-        let width = coded.channels();
-        self.stereo.clear();
-        for frame in bed.chunks_exact(width) {
+        const WIDTH: usize = hz_iamf::layout::SEVEN_ONE_FOUR.labels.len();
+        let mut peaks = [0.0f64; WIDTH];
+        self.stereo.resize((bed.len() / WIDTH) * 2, 0.0);
+        for (frame, stereo) in bed.chunks_exact(WIDTH).zip(self.stereo.chunks_exact_mut(2)) {
             let (mut left, mut right) = (0.0f64, 0.0f64);
-            for (&x, gains) in frame.iter().zip(coded.stereo) {
-                self.peak = self.peak.max(f64::from(x).abs());
+            // Independent maxima keep the twelve channels off a single
+            // dependency chain. The stereo sums still follow layout order.
+            for ((&x, gains), peak) in frame.iter().zip(coded.stereo).zip(&mut peaks) {
+                *peak = peak.max(f64::from(x).abs());
                 left += f64::from(x) * gains[0];
                 right += f64::from(x) * gains[1];
             }
             self.stereo_peak = self.stereo_peak.max(left.abs()).max(right.abs());
-            self.stereo.push(left as f32);
-            self.stereo.push(right as f32);
+            stereo.copy_from_slice(&[left as f32, right as f32]);
         }
+        self.peak = peaks.into_iter().fold(self.peak, f64::max);
         self.meter.push(bed);
         self.true_peak.push(bed);
         self.stereo_meter.push(&self.stereo);

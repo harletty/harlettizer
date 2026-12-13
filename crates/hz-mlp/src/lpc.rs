@@ -87,18 +87,9 @@ fn correlate(samples: &[f64], out: &mut [f64]) {
     }
     let centre = (n as f64 - 1.0) / 2.0;
 
-    // Every lag at once.
-    //
-    // Lag by lag, each sum is one chain of additions, and a chain runs at the
-    // speed of one addition's latency however wide the machine is. Walked
-    // position by position with an accumulator per lag, the nine chains run
-    // side by side. Each still takes **its own terms in its own order**:
-    // ascending position, and the terms a lag reaches before the signal
-    // starts are products with the zeroes in front of it, which add nothing —
-    // nought plus either nought is nought, and they all come before the first
-    // real term. So every sum is the one [`correlate_chunked`] makes, to the
-    // bit, and so is every predictor and every stream.
-    let mut buffer = [0.0f64; MAX_ORDER + AT_ONCE];
+    // Each lag is accumulated in ascending sample order, as in the
+    // chunked version. No leading zeroes are needed for missing partners.
+    let mut buffer = [0.0f64; AT_ONCE];
     // The window depends on the length and nothing else, and the filter
     // search fits over the same length block after block: worked out once
     // and kept, by the same arithmetic, so each weight is the one this loop
@@ -112,21 +103,11 @@ fn correlate(samples: &[f64], out: &mut [f64]) {
                 1.0 - offset * offset
             }));
         }
-        for ((slot, sample), weight) in buffer[MAX_ORDER..MAX_ORDER + n]
-            .iter_mut()
-            .zip(samples)
-            .zip(window.iter())
-        {
+        for ((slot, sample), weight) in buffer[..n].iter_mut().zip(samples).zip(window.iter()) {
             *slot = sample * weight;
         }
     });
-    let mut sums = [0.0f64; MAX_ORDER + 1];
-    for position in MAX_ORDER..MAX_ORDER + n {
-        let here = buffer[position];
-        for (lag, sum) in sums.iter_mut().enumerate() {
-            *sum += here * buffer[position - lag];
-        }
-    }
+    let sums = hz_core::autocorrelation::lags::<{ MAX_ORDER + 1 }>(&buffer[..n]);
     out.copy_from_slice(&sums[..out.len()]);
 }
 

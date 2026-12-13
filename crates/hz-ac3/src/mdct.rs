@@ -190,23 +190,32 @@ impl Mdct {
 
     /// An in-place radix-2 FFT over `re`/`im`, already in bit-reversed order.
     fn fft(&mut self) {
-        let mut half = 1;
-        while half < QUARTER {
-            let step = QUARTER / (2 * half);
-            for start in (0..QUARTER).step_by(2 * half) {
-                for j in 0..half {
-                    let (c, s) = self.twiddles[j * step];
-                    let a = start + j;
-                    let b = a + half;
-                    let tr = self.re[b] * c - self.im[b] * s;
-                    let ti = self.re[b] * s + self.im[b] * c;
-                    self.re[b] = self.re[a] - tr;
-                    self.im[b] = self.im[a] - ti;
-                    self.re[a] += tr;
-                    self.im[a] += ti;
-                }
+        // Fixed stage sizes make the butterfly addresses and twiddle
+        // strides constants. Keep the two rotations in their original order.
+        self.stage::<1>();
+        self.stage::<2>();
+        self.stage::<4>();
+        self.stage::<8>();
+        self.stage::<16>();
+        self.stage::<32>();
+        self.stage::<64>();
+    }
+
+    #[inline]
+    fn stage<const HALF: usize>(&mut self) {
+        let step = QUARTER / (2 * HALF);
+        for start in (0..QUARTER).step_by(2 * HALF) {
+            for j in 0..HALF {
+                let (c, s) = self.twiddles[j * step];
+                let a = start + j;
+                let b = a + HALF;
+                let tr = self.re[b] * c - self.im[b] * s;
+                let ti = self.re[b] * s + self.im[b] * c;
+                self.re[b] = self.re[a] - tr;
+                self.im[b] = self.im[a] - ti;
+                self.re[a] += tr;
+                self.im[a] += ti;
             }
-            half *= 2;
         }
     }
 }
@@ -214,6 +223,35 @@ impl Mdct {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_stages_match_the_radix_two_loop_bit_for_bit() {
+        let mut mdct = Mdct::new();
+        mdct.re = std::array::from_fn(|i| (i as f32 * 0.19).cos());
+        mdct.im = std::array::from_fn(|i| (i as f32 * 0.71).sin());
+        let (mut re, mut im) = (mdct.re, mdct.im);
+        let mut half = 1;
+        while half < QUARTER {
+            let step = QUARTER / (2 * half);
+            for start in (0..QUARTER).step_by(2 * half) {
+                for j in 0..half {
+                    let (c, s) = mdct.twiddles[j * step];
+                    let a = start + j;
+                    let b = a + half;
+                    let tr = re[b] * c - im[b] * s;
+                    let ti = re[b] * s + im[b] * c;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            half *= 2;
+        }
+        mdct.fft();
+        assert_eq!(mdct.re.map(f32::to_bits), re.map(f32::to_bits));
+        assert_eq!(mdct.im.map(f32::to_bits), im.map(f32::to_bits));
+    }
 
     /// The fast transform is the definition A/52 states.
     #[test]

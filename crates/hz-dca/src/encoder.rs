@@ -1048,6 +1048,23 @@ impl State {
     /// modulation, of products summed in wrapping arithmetic, which any
     /// order sums alike.
     fn subband_transform(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: this path only needs AVX2.
+            return unsafe { self.subband_avx2() };
+        }
+        self.subband_products(mul32_unsigned);
+    }
+
+    // AVX2 has signed widening products, so no sign correction is needed.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn subband_avx2(&mut self) {
+        self.subband_products(mul32);
+    }
+
+    #[inline(always)]
+    fn subband_products(&mut self, product: impl Fn(i32, i32) -> i32) {
         for ch in 0..self.fullband_channels {
             for subs in 0..SUBBAND_SAMPLES {
                 let taps = &self.window[ch][32 * subs..32 * subs + 512];
@@ -1058,7 +1075,7 @@ impl State {
                     .zip(self.band_interpolation.chunks_exact(64))
                 {
                     for ((a, &x), &c) in accum.iter_mut().zip(taps).zip(coeffs) {
-                        *a = a.wrapping_add(mul32_unsigned(x, c));
+                        *a = a.wrapping_add(product(x, c));
                     }
                 }
                 for k in 16..32 {
@@ -1070,7 +1087,7 @@ impl State {
                 let mut resp = [0i32; SUBBANDS];
                 for (&a, cos) in accum[16..48].iter().zip(&self.cos_mod) {
                     for (r, &c) in resp.iter_mut().zip(cos) {
-                        *r = r.wrapping_add(mul32_unsigned(a, c) >> 3);
+                        *r = r.wrapping_add(product(a, c) >> 3);
                     }
                 }
                 for (band, &resp) in resp.iter().enumerate() {
@@ -2710,6 +2727,11 @@ pub(crate) mod tests {
                     s.subband_transform();
                     before::subband_transform(&mut was, frame);
                     assert_eq!(s.subband, was.subband, "{sample_rate} Hz, frame {f}");
+                    s.subband_products(mul32_unsigned);
+                    assert_eq!(
+                        s.subband, was.subband,
+                        "portable, {sample_rate} Hz, frame {f}"
+                    );
                     if s.lfe_channel {
                         s.lfe_downsample();
                         before::lfe_downsample(&mut was, frame);
