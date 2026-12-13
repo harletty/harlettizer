@@ -199,7 +199,8 @@ fn levinson(autocorrelation: &[f64], out: &mut Predictors) {
         }
         error *= 1.0 - reflection * reflection;
 
-        out.coefficients[order][..=order].copy_from_slice(&current[..=order]);
+        // The unused suffix is still zero, so this is a fixed-size copy.
+        out.coefficients[order] = current;
     }
 }
 
@@ -262,14 +263,22 @@ pub fn quantise_within(coefficients: &[f64], order: usize, max_shift: u32) -> Op
 
     // How far the largest coefficient can be shifted left before it overflows
     // the field.
-    let headroom = (PRECISION - 1) as i32 - (largest.log2().floor() as i32) - 1;
-    if headroom < MIN_SHIFT as i32 {
-        return None;
-    }
-    let shift = headroom.min(max_shift as i32) as u32;
-
-    let scale = f64::from(1u32 << shift);
     let limit = 1i32 << (PRECISION - 1);
+    // When the cap already fits, extra headroom cannot change the
+    // selected shift. Leave a full coefficient unit below the boundary
+    // so the logarithm still decides values close to a power of two.
+    let shift = if max_shift <= MAX_SHIFT
+        && largest * f64::from(1u32 << max_shift) <= f64::from(limit - 1)
+    {
+        max_shift
+    } else {
+        let headroom = (PRECISION - 1) as i32 - (largest.log2().floor() as i32) - 1;
+        if headroom < MIN_SHIFT as i32 {
+            return None;
+        }
+        headroom.min(max_shift as i32) as u32
+    };
+    let scale = f64::from(1u32 << shift);
     let mut out = Quantised {
         order,
         shift,
@@ -409,6 +418,28 @@ mod tests {
                             a.to_bits(),
                             b.to_bits(),
                             "{n} samples at {scale}, lag {lag}: {a} against {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capped_shifts_match_the_logarithm_near_field_limits() {
+        for cap in MIN_SHIFT..=MAX_SHIFT {
+            for shift in MIN_SHIFT..=MAX_SHIFT {
+                let step = f64::from(1u32 << shift);
+                let limit = f64::from(1u32 << (PRECISION - 1));
+                for boundary in [limit - 1.0, limit] {
+                    for magnitude in [boundary.next_down(), boundary, boundary.next_up()] {
+                        let x = magnitude / step;
+                        let headroom = PRECISION as i32 - 2 - x.log2().floor() as i32;
+                        let expected =
+                            (headroom >= MIN_SHIFT as i32).then_some((headroom as u32).min(cap));
+                        assert_eq!(
+                            quantise_within(&[-x, x / 2.0], 2, cap).map(|q| q.shift),
+                            expected
                         );
                     }
                 }
