@@ -334,7 +334,7 @@ pub(crate) fn second_trials(
     effort: Effort,
     restart: u64,
 ) -> Result<&'static [usize], Option<usize>> {
-    if len < TRIAL_BLOCKS * crate::format::MAX_BLOCK.min(40) + FIT_CONTEXT {
+    if len < TRIAL_BLOCKS * TRIAL_SIZE + FIT_CONTEXT {
         return Err(None);
     }
     match effort {
@@ -370,25 +370,40 @@ pub(crate) fn cheapest_second(candidates: &[usize], costs: &[usize]) -> Option<u
 /// search codes them: each from the state the one before left, the filter
 /// kept between them.
 pub(crate) fn trial(history: &[i32], second: Option<usize>) -> usize {
-    let block = crate::format::MAX_BLOCK.min(40);
+    let block = TRIAL_SIZE;
     // Arrays rather than a vector per block: this runs over forty-odd blocks
     // per channel per restart, in every mode.
-    let mut residual_buffer = [0i32; crate::format::MAX_BLOCK];
-    let residuals = &mut residual_buffer[..block];
+    let residuals = &mut [0i32; TRIAL_SIZE];
     let mut carried = [0i32; MAX_IIR_ORDER];
     let mut carried_len = 0usize;
     let mut in_force = Filter::default();
     let mut total = 0usize;
     let mut at = history.len() - TRIAL_BLOCKS * block;
-    while at + block <= history.len() {
+    // A silent channel from rest always keeps the plain coding.
+    if history[at - FIT_CONTEXT..].iter().all(|&s| s == 0) {
+        return TRIAL_BLOCKS * Filter::default().cost_bits();
+    }
+    let mut windows = [[0.0; FIT_WINDOW]; GROUP];
+    for index in 0..TRIAL_BLOCKS {
+        let prepared = second.map(|design| {
+            if index % GROUP == 0 {
+                trial_windows(
+                    &history[at - FIT_CONTEXT..],
+                    SECOND_FILTERS[design],
+                    &mut windows,
+                );
+            }
+            &windows[index % GROUP][..]
+        });
         let state = state_from(&history[..at], &carried[..carried_len]);
-        let (coding, cost) = choose_with(
+        let (coding, cost) = choose_prepared(
             second,
             &history[..at],
             state,
             &history[at..at + block],
             residuals,
             &in_force,
+            prepared,
         );
         total = total.saturating_add(cost);
         in_force = Filter {
@@ -404,6 +419,37 @@ pub(crate) fn trial(history: &[i32], second: Option<usize>) -> usize {
         at += block;
     }
     total
+}
+
+pub(crate) const TRIAL_SIZE: usize = crate::format::BASE_FRAME_SIZE;
+const FIT_WINDOW: usize = FIT_CONTEXT + TRIAL_SIZE;
+const GROUP: usize = 4;
+const _: () = assert!(TRIAL_BLOCKS % GROUP == 0);
+
+/// Each trial window starts its prefilter from rest, independently of
+/// earlier decisions. Interleave four recurrences to hide the latency of
+/// the feedback, keeping the same subtraction order within each window.
+fn trial_windows(samples: &[i32], taps: &[f64], out: &mut [[f64; FIT_WINDOW]; GROUP]) {
+    let samples = &samples[..FIT_WINDOW + (GROUP - 1) * TRIAL_SIZE];
+    let mut prev = [0.0; GROUP];
+    let mut older = [0.0; GROUP];
+    let (a, b) = match *taps {
+        [a] => (a, None),
+        [a, b] => (a, Some(b)),
+        _ => unreachable!("trial designs have one or two feedback taps"),
+    };
+    for i in 0..FIT_WINDOW {
+        for j in 0..GROUP {
+            let x = f64::from(samples[i + j * TRIAL_SIZE]);
+            let mut y = x - a * prev[j];
+            if let Some(b) = b {
+                y -= b * older[j];
+            }
+            older[j] = prev[j];
+            prev[j] = y;
+            out[j][i] = y;
+        }
+    }
 }
 
 /// The widest residual the uncompressed coding can carry.
@@ -456,6 +502,18 @@ pub fn choose_with(
     samples: &[i32],
     residuals: &mut [i32],
     in_force: &Filter,
+) -> (Coding, usize) {
+    choose_prepared(second, context, state, samples, residuals, in_force, None)
+}
+
+fn choose_prepared(
+    second: Option<usize>,
+    context: &[i32],
+    state: State,
+    samples: &[i32],
+    residuals: &mut [i32],
+    in_force: &Filter,
+    prepared: Option<&[f64]>,
 ) -> (Coding, usize) {
     debug_assert_eq!(samples.len(), residuals.len());
     let past = context;
@@ -526,16 +584,17 @@ pub fn choose_with(
         fill_residuals(&best.filter, &state, samples, residuals);
         return (best, best_cost);
     }
-    for (slot, sample) in context[..carried]
-        .iter_mut()
-        .zip(&past[past.len() - carried..])
-    {
-        *slot = f64::from(*sample);
+    if prepared.is_none() {
+        for (slot, sample) in context[..carried]
+            .iter_mut()
+            .zip(&past[past.len() - carried..])
+        {
+            *slot = f64::from(*sample);
+        }
+        for (slot, sample) in context[carried..total].iter_mut().zip(samples) {
+            *slot = f64::from(*sample);
+        }
     }
-    for (slot, sample) in context[carried..total].iter_mut().zip(samples) {
-        *slot = f64::from(*sample);
-    }
-
     let mut scratch_buffer = [0i32; crate::format::MAX_BLOCK];
     let scratch = &mut scratch_buffer[..samples.len()];
     // Only when no second filter is in force: with one, every candidate is a
@@ -586,8 +645,11 @@ pub fn choose_with(
         } else {
             shift_that_fits(second)
         };
-        prefilter(&context[..total], second, &mut filtered[..total]);
-        let fitted = lpc::fit(&filtered[..total], MAX_ORDER - second.len());
+        let window = prepared.unwrap_or_else(|| {
+            prefilter(&context[..total], second, &mut filtered[..total]);
+            &filtered[..total]
+        });
+        let fitted = lpc::fit(window, MAX_ORDER - second.len());
         for order in 1..=fitted.orders {
             let Some(quantised) = lpc::quantise_within(&fitted.coefficients[order - 1], order, cap)
             else {
@@ -1133,12 +1195,12 @@ fn ring_residuals(filter: &Filter, start: &State, samples: &[i32], residuals: &m
 /// shift the quantiser chose — and the format lets those be factored out into
 /// `coeff_shift` so the field itself can be narrower.
 fn describe(coefficients: &[i32; MAX_ORDER], order: usize) -> Taps {
-    let mut widest = 1u32;
-    let mut union = 0u32;
-    for coefficient in &coefficients[..order] {
-        widest = widest.max(magnitude_width(*coefficient));
-        union |= coefficient.unsigned_abs();
-    }
+    // The highest set bit across all magnitudes also determines the
+    // widest signed field, including room for either sign. Zero uses one bit.
+    let union = coefficients[..order]
+        .iter()
+        .fold(0u32, |bits, c| bits | c.unsigned_abs());
+    let widest = 33 - union.leading_zeros();
     let common = if union == 0 {
         0
     } else {
@@ -1161,18 +1223,6 @@ fn describe(coefficients: &[i32; MAX_ORDER], order: usize) -> Taps {
 fn signed_width(value: i32) -> u32 {
     let magnitude = if value < 0 { !value } else { value };
     33 - magnitude.leading_zeros()
-}
-
-/// Bits needed to hold `value` and its negation, which is what a coefficient
-/// field has to do — the same value may appear with either sign in another
-/// block and the width is chosen once.
-#[inline]
-fn magnitude_width(value: i32) -> u32 {
-    if value == 0 {
-        1
-    } else {
-        33 - value.unsigned_abs().leading_zeros()
-    }
 }
 
 #[cfg(test)]
@@ -1707,6 +1757,38 @@ mod tests {
     }
 
     #[test]
+    fn grouped_trials_match_separate_fits_with_carried_state() {
+        let needed = TRIAL_BLOCKS * TRIAL_SIZE + FIT_CONTEXT;
+        let mut signal = tone(needed + 13, 17.3, 5_000_000.0);
+        signal[1000..1700].fill(0);
+        let mut silent = vec![0; needed + 1];
+        silent[0] = 1234; // outside even the first context
+        for history in [signal, silent] {
+            for mode in std::iter::once(None).chain((0..SECOND_FILTERS.len()).map(Some)) {
+                let mut filter = Filter::default();
+                let mut previous = [0; TRIAL_SIZE];
+                let mut total = 0;
+                let start = history.len() - TRIAL_BLOCKS * TRIAL_SIZE;
+                for at in (start..history.len()).step_by(TRIAL_SIZE) {
+                    let state = state_from(&history[..at], &previous);
+                    let (coding, cost) = choose_with(
+                        mode,
+                        &history[..at],
+                        state,
+                        &history[at..at + TRIAL_SIZE],
+                        &mut previous,
+                        &filter,
+                    );
+                    filter = coding.filter;
+                    filter.iir.state = None;
+                    total += cost;
+                }
+                assert_eq!(trial(&history, mode), total, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
     fn prefilter_matches_the_recurrence_from_rest() {
         let signal: Vec<_> = tone(552, 11.0, 2_000_000.0)
             .into_iter()
@@ -1818,7 +1900,7 @@ mod tests {
         effort: Effort,
         restart: u64,
     ) -> Option<usize> {
-        if history.len() < TRIAL_BLOCKS * crate::format::MAX_BLOCK.min(40) + FIT_CONTEXT {
+        if history.len() < TRIAL_BLOCKS * TRIAL_SIZE + FIT_CONTEXT {
             return None;
         }
         let candidates: &[usize] = match effort {
@@ -1857,7 +1939,7 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let needed = TRIAL_BLOCKS * crate::format::MAX_BLOCK.min(40) + FIT_CONTEXT;
+        let needed = TRIAL_BLOCKS * TRIAL_SIZE + FIT_CONTEXT;
         let poles = [
             (1.8, 0.85),
             (1.5, 0.6),

@@ -107,8 +107,16 @@ fn correlate(samples: &[f64], out: &mut [f64]) {
             *slot = sample * weight;
         }
     });
-    let sums = hz_core::autocorrelation::lags::<{ MAX_ORDER + 1 }>(&buffer[..n]);
-    out.copy_from_slice(&sums[..out.len()]);
+    // A second filter leaves at most seven FIR taps. Eight sums
+    // fill two AVX2 vectors without a ninth scalar recurrence.
+    if out.len() <= MAX_ORDER {
+        let sums = hz_core::autocorrelation::lags::<MAX_ORDER>(&buffer[..n]);
+        out.copy_from_slice(&sums[..out.len()]);
+    } else {
+        out.copy_from_slice(&hz_core::autocorrelation::lags::<{ MAX_ORDER + 1 }>(
+            &buffer[..n],
+        ));
+    }
 }
 
 thread_local! {
