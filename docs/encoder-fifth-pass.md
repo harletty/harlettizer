@@ -114,7 +114,21 @@ after timing. The tables use medians for each input, printed to six decimal
 places before aggregation. CPU time includes user and system time across
 all threads. Speed is the percentage change in throughput.
 
+Run these commands from the candidate checkout with `REFERENCE` and
+`CANDIDATE` set to the saved executables. The local copy prints both wall
+and CPU medians to six decimal places. The raw wall pairs retain four
+decimal places for the faster-run counts.
+
 ```sh
+export RAYON_NUM_THREADS=6 OMP_NUM_THREADS=1
+mkdir -p target/experiment
+sed 's/:7.3f/:10.6f/g' scripts/compare-encoders.py > target/experiment/compare.py
+compare_encoders() {
+    cores=$1
+    shift
+    nice -n 19 ionice -c3 taskset -c "$cores" python3 target/experiment/compare.py \
+        "$REFERENCE" "$CANDIDATE" "$@" --raw
+}
 compare_encoders 8-15 "$A" --pairs 6
 compare_encoders 8-15 "$B" --pairs 4
 compare_encoders 8-15 "$C" --cases immersive presentations --pairs 4
