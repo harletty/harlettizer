@@ -151,12 +151,13 @@ impl TruePeak {
 }
 
 /// Each phase's sum of absolute taps is below 1.6 (checked in tests).
-/// Twice the largest input magnitude bounds every interpolated point,
-/// with ample room for rounding: finite f32 inputs and the products
-/// with these taps are well within the normal f64 range unless zero.
+/// At 60% of the current peak the bound on every interpolated point
+/// is therefore 96% of that peak, with ample room for rounding.
+/// Nonzero products of finite f32 inputs with these taps are well
+/// within the normal f64 range.
 /// Stop at the first sample that needs a full scan.
 fn could_raise_peak(line: &[f64], peak: f64) -> bool {
-    let limit = peak * 0.5;
+    let limit = peak * 0.6;
     !line.iter().all(|x| x.abs() <= limit)
 }
 
@@ -351,7 +352,8 @@ mod tests {
         }
         assert!(could_raise_peak(&[0.0, f64::NAN], 1.0));
         assert!(could_raise_peak(&[f64::NEG_INFINITY], 1.0));
-        assert!(!could_raise_peak(&[-0.5, 0.1], 1.0));
+        assert!(!could_raise_peak(&[-0.6, 0.1], 1.0));
+        assert!(could_raise_peak(&[0.6f64.next_up()], 1.0));
         let mut meter = TruePeak::new(1);
         meter.push(&[1.0; 64]);
         meter.push(&[0.0; 64]);
