@@ -272,12 +272,19 @@ pub fn cost_fitting(codebook: u8, lsb_bits: u32, residuals: &[i32]) -> usize {
         1 => residuals.iter().map(|x| (distance(x) + 1).max(3)).sum(),
         2 => residuals.iter().map(|x| distance(x) + 2).sum(),
         3 => {
+            // With a positive width, both x and -1-x lie the same
+            // distance from the centre after rounding to the nearest
+            // bin. Fold the sign before adding half a bin. Even at
+            // width 31 the addition fits u32. At zero use |x| directly.
             let half = (1u32 << lsb_bits) >> 1;
             residuals
                 .iter()
                 .map(|&x| {
-                    let bin = (x >> lsb_bits) + i32::from((x as u32 & half) != 0);
-                    let m = bin.unsigned_abs();
+                    let m = if lsb_bits == 0 {
+                        x.unsigned_abs()
+                    } else {
+                        (((x ^ (x >> 31)) as u32) + half) >> lsb_bits
+                    };
                     1 + m + u32::from(m != 0)
                 })
                 .sum()
@@ -389,6 +396,22 @@ mod tests {
         };
         value += sign_offset(codebook, lsb_bits, huff_offset);
         value
+    }
+
+    #[test]
+    fn third_book_prices_both_sides_of_each_half_bin() {
+        for width in 0..=31 {
+            let step = 1i64 << width;
+            for bin in -8..=8 {
+                let boundary = bin * step + step / 2;
+                for x in [boundary - 1, boundary, boundary + 1] {
+                    let Ok(x) = i32::try_from(x) else { continue };
+                    if let Some(bits) = cost(3, width, 0, &[x]) {
+                        assert_eq!(cost_fitting(3, width, &[x]), bits, "width {width}, x {x}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
