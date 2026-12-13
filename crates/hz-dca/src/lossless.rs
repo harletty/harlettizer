@@ -1624,10 +1624,10 @@ fn channel_bits_inner(
         if wa <= max + 1 && wb <= max + 1 {
             best = a.len() as u64 * u64::from(wa) + b.len() as u64 * u64::from(wb);
         }
-        if let Some((_, ba)) = rice_for_max(a, max, pa)
-            && let Some((_, bb)) = rice_for_max(b, max, pb)
-        {
-            best = best.min(ba + bb);
+        if let Some((_, ba)) = rice_for_max(a, max, pa) {
+            if let Some((_, bb)) = rice_for_max(b, max, pb) {
+                best = best.min(ba + bb);
+            }
         }
         assert_ne!(best, u64::MAX, "a Rice code holds anything");
         total += header + best;
