@@ -109,7 +109,11 @@ impl TruePeak {
                 for (x, &sample) in line[KEEP..].iter_mut().zip(samples) {
                     *x = f64::from(sample);
                 }
-                *peak = loudest(&self.taps, line, *peak);
+                // Include the tail: an earlier transient may still ring into
+                // this chunk, even after take() reset the channel peak.
+                if could_raise_peak(line, *peak) {
+                    *peak = loudest(&self.taps, line, *peak);
+                }
                 tail.copy_from_slice(&line[frames..]);
             }
         }
@@ -144,6 +148,16 @@ impl TruePeak {
     pub fn channel_peak(&self, channel: usize) -> f64 {
         self.peaks.get(channel).copied().unwrap_or(0.0)
     }
+}
+
+/// Each phase's sum of absolute taps is below 1.6 (checked in tests).
+/// Twice the largest input magnitude bounds every interpolated point,
+/// with ample room for rounding: finite f32 inputs and the products
+/// with these taps are well within the normal f64 range unless zero.
+/// Stop at the first sample that needs a full scan.
+fn could_raise_peak(line: &[f64], peak: f64) -> bool {
+    let limit = peak * 0.5;
+    !line.iter().all(|x| x.abs() <= limit)
 }
 
 /// The largest of `peak` and the magnitude of every phase's point after
@@ -327,6 +341,29 @@ mod tests {
         let mut peak = TruePeak::new(channels);
         peak.push(samples);
         peak
+    }
+
+    #[test]
+    fn quiet_chunks_still_supply_the_next_tail() {
+        let taps = design();
+        for phase in taps.chunks_exact(TAPS_PER_PHASE) {
+            assert!(phase.iter().map(|x| x.abs()).sum::<f64>() < 1.6);
+        }
+        assert!(could_raise_peak(&[0.0, f64::NAN], 1.0));
+        assert!(could_raise_peak(&[f64::NEG_INFINITY], 1.0));
+        assert!(!could_raise_peak(&[-0.5, 0.1], 1.0));
+        let mut meter = TruePeak::new(1);
+        meter.push(&[1.0; 64]);
+        meter.push(&[0.0; 64]);
+        meter.push(&[0.25; 64]);
+        meter.take();
+        meter.push(&[0.0; LATENCY]);
+        let mut reference = TruePeak::new(1);
+        reference.push(&[0.25; 64]);
+        reference.take();
+        reference.push(&[0.0; LATENCY]);
+        assert_eq!(meter.peak(), reference.peak());
+        assert!(meter.peak() > 0.2);
     }
 
     /// A constant, once it has faded in, must read itself. If the phases are
