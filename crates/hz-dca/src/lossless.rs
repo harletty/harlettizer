@@ -1931,6 +1931,7 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     let mut n = order;
     let mut overflow = [0u64; LANES];
     while n + LANES <= x.len() {
+        let dest = &mut out[n..n + LANES];
         let mut sums = [0i64; LANES];
         for (k, &tap) in coeff.iter().rev().enumerate() {
             let at = n - order + k;
@@ -1939,15 +1940,21 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
             }
         }
         for (j, sum) in sums.into_iter().enumerate() {
-            let prediction = (sum + (1 << 15)) >> 16;
-            // Keep the sign check out of the vector loop's control flow.
-            // A rejected trial's scratch output is never used.
-            overflow[j] |= (prediction ^ (prediction >> 63)) as u64;
-            out[n + j] = x[n + j].wrapping_add(clip23(prediction as i32));
+            let rounded = sum + (1 << 15);
+            // After shifting by 16 the result fits i32 exactly when the
+            // rounded sum fits signed 48 bits. Bias to an unsigned range
+            // so the lanes need only an add and an OR to flag overflow.
+            overflow[j] |= (rounded as u64).wrapping_add(1 << 47);
+            dest[j] = x[n + j].wrapping_add(clip23((rounded >> 16) as i32));
         }
         n += LANES;
+        // The last full group may overlap its predecessor. Repeating
+        // a prediction leaves both the residual and the overflow OR intact.
+        if n < x.len() {
+            n = n.min(x.len() - LANES);
+        }
     }
-    if overflow.iter().any(|&v| v > i32::MAX as u64) {
+    if overflow.iter().any(|&v| v >= 1 << 48) {
         return None;
     }
     for n in n..x.len() {
@@ -1994,14 +2001,38 @@ fn search_prediction(
     }
     // Every order extends the same reflection sequence by one step.
     let mut coeff = [0i32; MAX_ORDER];
+    let mut previous_valid = false;
     for order in 1..=fitted {
         if extend_direct_form(indices[order - 1], order - 1, &mut coeff).is_none() {
             break;
         }
-        if adaptive_residual(x, &coeff[..order], &mut search.work).is_none() {
-            continue;
+        // A zero reflection leaves the previous coefficients untouched
+        // and appends a zero. Only the extra warm-up sample changes.
+        // Price the new split normally. After a rejected prediction its
+        // scratch can be incomplete, so compute the entire order again.
+        if previous_valid && indices[order - 1] == 0 {
+            search.work[order - 1] = x[order - 1];
+            search.codes[order - 1] = zigzag(x[order - 1]);
+            #[cfg(test)]
+            {
+                let mut fresh = vec![0; x.len()];
+                assert_eq!(adaptive_batch(x, &coeff[..order], &mut fresh), Some(()));
+                assert_eq!(search.work, fresh);
+                assert!(
+                    search
+                        .codes
+                        .iter()
+                        .copied()
+                        .eq(fresh.into_iter().map(zigzag))
+                );
+            }
+        } else {
+            previous_valid = adaptive_residual(x, &coeff[..order], &mut search.work).is_some();
+            if !previous_valid {
+                continue;
+            }
+            zigzag_all(&search.work, &mut search.codes);
         }
-        zigzag_all(&search.work, &mut search.codes);
         let bits =
             channel_bits(&search.codes, order, segment_samples, parameter_bits) + 8 * order as u64;
         if bits < best_bits {

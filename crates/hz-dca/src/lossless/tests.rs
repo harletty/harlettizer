@@ -840,6 +840,29 @@ fn rice_search_matches_every_legal_parameter_including_ties() {
 }
 
 #[test]
+fn prediction_limits_hold_across_partial_and_overlapping_groups() {
+    // At 2^22, a coefficient of 2^25 predicts 2^31 before clipping.
+    let edge = 1 << 25;
+    for len in [2, 16, 17, 18, 32, 33, 34, FRAME_SAMPLES] {
+        let mut x = vec![0; len];
+        for at in [0, len / 2 - 1, len - 2] {
+            x[at] = 1 << 22;
+            for (tap, fits) in [
+                (edge - 1, true),
+                (edge, false),
+                (-edge, true),
+                (-edge - 1, false),
+            ] {
+                let mut out = vec![0; len];
+                assert_eq!(adaptive_residual(&x, &[tap], &mut out).is_some(), fits);
+                assert_eq!(adaptive_batch(&x, &[tap], &mut out).is_some(), fits);
+            }
+            x[at] = 0;
+        }
+    }
+}
+
+#[test]
 fn grouped_prediction_matches_each_scalar_sum() {
     let mut state = 17u32;
     let mut next = || {
