@@ -393,21 +393,51 @@ pub fn best_weights(target: &[i32], sources: &[&[i32]], frac_bits: u32) -> Optio
     // Normal equations: (SᵀS) w = Sᵀt.
     let mut normal = [[0.0f64; MAX_FIT_SOURCES]; MAX_FIT_SOURCES];
     let mut cross = [0.0f64; MAX_FIT_SOURCES];
-    for (row, source) in sources.iter().enumerate() {
-        for (column, other) in sources.iter().enumerate().take(row + 1) {
-            let sum: f64 = source
-                .iter()
-                .zip(*other)
-                .map(|(a, b)| f64::from(*a) * f64::from(*b))
-                .sum();
-            normal[row][column] = sum;
-            normal[column][row] = sum;
+    // Walk equal-length channels together. Each dot product keeps its
+    // sample order, but the independent sums can advance in parallel.
+    fn accumulate<const N: usize>(
+        target: &[i32],
+        sources: [&[i32]; N],
+        normal: &mut [[f64; MAX_FIT_SOURCES]; MAX_FIT_SOURCES],
+        cross: &mut [f64; MAX_FIT_SOURCES],
+    ) {
+        for (i, &t) in target.iter().enumerate() {
+            let frame = sources.map(|s| f64::from(s[i]));
+            for row in 0..N {
+                for col in 0..=row {
+                    normal[row][col] += frame[row] * frame[col];
+                }
+                cross[row] += frame[row] * f64::from(t);
+            }
         }
-        cross[row] = source
-            .iter()
-            .zip(target)
-            .map(|(a, b)| f64::from(*a) * f64::from(*b))
-            .sum();
+        for row in 1..N {
+            let (above, rest) = normal.split_at_mut(row);
+            for (other, &sum) in above.iter_mut().zip(&rest[0]) {
+                other[row] = sum;
+            }
+        }
+    }
+    let full = sources.iter().all(|s| s.len() == target.len());
+    match *sources {
+        [a, b] if full => accumulate(target, [a, b], &mut normal, &mut cross),
+        [a, b, c] if full => accumulate(target, [a, b, c], &mut normal, &mut cross),
+        _ => {
+            // With unequal lengths each pair has its own common prefix.
+            let dot = |a: &[i32], b: &[i32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                    .sum::<f64>()
+            };
+            for (row, source) in sources.iter().enumerate() {
+                for (col, other) in sources.iter().enumerate().take(row + 1) {
+                    let sum = dot(source, other);
+                    normal[row][col] = sum;
+                    normal[col][row] = sum;
+                }
+                cross[row] = dot(source, target);
+            }
+        }
     }
 
     let weights = solve(&mut normal, &mut cross, n)?;
@@ -785,6 +815,31 @@ mod tests {
         // Correlated, but not identical.
         let right: Vec<i32> = left.iter().map(|l| l / 2 + next() / 8).collect();
         vec![left, right]
+    }
+
+    #[test]
+    fn grouped_fits_match_independent_dot_products() {
+        for frames in [0, 1, 2, 7, 40, 513, 2048] {
+            let [a, b]: [Vec<_>; 2] = pair(0x1234_5678, frames).try_into().unwrap();
+            let [c, d]: [Vec<_>; 2] = pair(0xabcd_5678, frames).try_into().unwrap();
+            let scale = |x: Vec<i32>| x.into_iter().map(|v| v * 4096).collect::<Vec<_>>();
+            let (a, b, c, mut target) = (scale(a), scale(b), scale(c), scale(d));
+            // An extra target sample selects the independent dot products.
+            // Every source still ends at the original common boundary.
+            target.push(i32::MAX);
+            for sources in [[&a[..], &b[..], &c[..]], [&c[..], &c[..], &a[..]]] {
+                for count in 2..=3 {
+                    for precision in [4, FRACTION] {
+                        let windows = &sources[..count];
+                        assert_eq!(
+                            best_weights(&target[..frames], windows, precision),
+                            best_weights(&target, windows, precision),
+                            "{frames}, {count}, {precision}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
