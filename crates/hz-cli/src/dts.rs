@@ -79,37 +79,64 @@ const SAMPLE_RATE: u32 = 48_000;
 const CORNERS: [usize; 4] = [0, 1, 4, 5];
 const FOLD: f64 = 23170.0 / 32768.0;
 
-/// The layout the render is made on, and what makes each channel the
-/// encoder takes, in WAV order, of the render's: a row of gains over the
-/// render's channels. The render's 7.1 has the sides before the rears (L R C
-/// LFE Lss Rss Lrs Rrs); WAV, and the encoder, the rears first. A 5.1 is
-/// the 7.1's fold.
-fn render_layout(path: &Path, layout: DcaLayout) -> Result<(Layout, Vec<Vec<f64>>)> {
-    let pick = |rendered: Layout, order: &[usize]| {
-        let width = rendered.channels();
-        let rows = order
-            .iter()
-            .map(|&from| (0..width).map(|r| f64::from(u8::from(r == from))).collect())
-            .collect();
-        (rendered, rows)
-    };
-    Ok(match layout {
-        DcaLayout::FivePointOne => {
-            let fold = presentation_matrix(&Layout::surround_5_1(), FoldMode::default())
-                .map_err(|e| Error::unsupported(path, e.to_string()))?
-                .expect("5.1 is not 7.1");
-            let rendered = Layout::surround_7_1();
-            let rows = (0..6)
-                .map(|to| fold.iter().map(|row| row[to]).collect())
-                .collect();
-            (rendered, rows)
+/// WAV orders the rears before the sides. The 5.1 fold already uses
+/// WAV order. In the wider layouts all the other channels stay in place.
+const WAV: [usize; 12] = [0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11];
+
+/// Render the limiter inputs, including the composite on a 7.1.4.
+fn prepare_planes(
+    mixed: &[f64],
+    fold: Option<&[[f64; 8]; 8]>,
+    planes: &mut [Vec<f32>],
+    width: usize,
+) {
+    debug_assert!(matches!(width, 6 | 8 | 12));
+    debug_assert_eq!(width == 6, fold.is_some());
+    if let Some(matrix) = fold {
+        for (n, frame) in mixed.chunks_exact(8).enumerate() {
+            // Accumulate all six outputs in source order, starting
+            // from the same signed zero as Iterator::sum.
+            let mut channels = [std::iter::empty::<f64>().sum::<f64>(); 6];
+            for (&x, row) in frame.iter().zip(matrix) {
+                for (y, &gain) in channels.iter_mut().zip(row) {
+                    *y += x * gain;
+                }
+            }
+            for (plane, y) in planes.iter_mut().zip(channels) {
+                plane[n] = y as f32;
+            }
         }
-        DcaLayout::SevenPointOne => pick(Layout::surround_7_1(), &[0, 1, 2, 3, 6, 7, 4, 5]),
-        DcaLayout::SevenPointOneFour => pick(
-            Layout::surround_7_1_4(),
-            &[0, 1, 2, 3, 6, 7, 4, 5, 8, 9, 10, 11],
-        ),
-    })
+        return;
+    }
+    for (n, frame) in mixed.chunks_exact(width).enumerate() {
+        let mut wav = [0.0; 12];
+        for (y, &src) in wav[..width].iter_mut().zip(&WAV) {
+            *y = frame[src];
+        }
+        // Keep the original matrix's propagation of non-finite inputs,
+        // including infinity multiplied by a zero gain.
+        if !frame.iter().all(|x| x.is_finite()) {
+            for (y, &src) in wav[..width].iter_mut().zip(&WAV) {
+                *y = frame
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| x * f64::from(u8::from(i == src)))
+                    .sum();
+            }
+        }
+        for (plane, &y) in planes.iter_mut().zip(&wav[..width]) {
+            plane[n] = y as f32;
+        }
+        if width == 12 {
+            // The composite must be formed before rounding to f32.
+            for (height, corner) in CORNERS.into_iter().enumerate() {
+                wav[corner] += FOLD * wav[8 + height];
+            }
+            for (plane, &y) in planes[12..].iter_mut().zip(&wav[..8]) {
+                plane[n] = y as f32;
+            }
+        }
+    }
 }
 
 /// Where the frames go.
@@ -229,10 +256,23 @@ fn encode_on(config: Config, threads: usize) -> Result<()> {
     let input_scale = 1.0 / f64::from(1u32 << (format.bits_per_channel - 1));
     let stride = source.channels();
 
-    let (layout, to_wav) = render_layout(path, config.layout)?;
-    let rendered = layout.channels();
     let width = config.layout.channels();
     let heights = config.layout == DcaLayout::SevenPointOneFour;
+    let layout = if heights {
+        Layout::surround_7_1_4()
+    } else {
+        Layout::surround_7_1()
+    };
+    let rendered = layout.channels();
+    let fold = if config.layout == DcaLayout::FivePointOne {
+        Some(
+            presentation_matrix(&Layout::surround_5_1(), FoldMode::default())
+                .map_err(|e| Error::unsupported(path, e.to_string()))?
+                .expect("5.1 is not 7.1"),
+        )
+    } else {
+        None
+    };
     let lfe = layout
         .index_of("LFE1")
         .expect("every layout here has an LFE");
@@ -354,29 +394,25 @@ fn encode_on(config: Config, threads: usize) -> Result<()> {
         for plane in planes.iter_mut() {
             plane.resize(samples, 0.0);
         }
-        for n in 0..samples {
-            let frame = &mixed[n * rendered..(n + 1) * rendered];
-            let channel =
-                |wav: usize| -> f64 { frame.iter().zip(&to_wav[wav]).map(|(x, g)| x * g).sum() };
-            for (wav, plane) in planes[..width].iter_mut().enumerate() {
-                plane[n] = channel(wav) as f32;
-            }
-            if heights {
-                for ch in 0..8 {
-                    let height = CORNERS.iter().position(|&c| c == ch);
-                    planes[12 + ch][n] = match height {
-                        Some(h) => (channel(ch) + FOLD * channel(8 + h)) as f32,
-                        None => channel(ch) as f32,
-                    };
-                }
+        prepare_planes(
+            &mixed[..samples * rendered],
+            fold.as_ref(),
+            &mut planes,
+            width,
+        );
+        limiter.apply(&mut planes, ceiling);
+        // Reuse the render buffer for the limited, interleaved samples.
+        // Every layout has at least as many rendered as coded channels.
+        let limited = &mut mixed[..samples * width];
+        for (n, frame) in limited.chunks_exact_mut(width).enumerate() {
+            for (dst, plane) in frame.iter_mut().zip(&planes) {
+                *dst = f64::from(plane[n]);
             }
         }
-        limiter.apply(&mut planes, ceiling);
-        for n in 0..samples {
-            for ch in 0..width {
-                pcm[n * width + ch] =
-                    quantiser.code(f64::from(planes[ch][n]), &mut levels) << shift;
-            }
+        let coded = &mut pcm[..samples * width];
+        quantiser.code_block(limited, coded, &mut levels);
+        for x in coded {
+            *x <<= shift;
         }
         for frame in pcm[..samples * width].chunks_exact(FRAME_SAMPLES * width) {
             stream.clear();
@@ -520,6 +556,59 @@ fn encode_on(config: Config, threads: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limiter_inputs_match_dense_routing_before_rounding() {
+        let fold = presentation_matrix(&Layout::surround_5_1(), FoldMode::default())
+            .unwrap()
+            .unwrap();
+        for width in [6, 8, 12] {
+            let rendered = width.max(8);
+            let mut mixed: Vec<_> = (0..64 * rendered)
+                .map(|i| (i as f64 * 0.123).sin())
+                .collect();
+            mixed[rendered] = f64::INFINITY;
+            mixed[2 * rendered + 4] = f64::NAN;
+            mixed[3 * rendered..4 * rendered].fill(0.0);
+            let count = if width == 12 { 20 } else { width };
+            let mut planes = vec![vec![0.0; 64]; count];
+            prepare_planes(&mixed, (width == 6).then_some(&fold), &mut planes, width);
+            for (n, frame) in mixed.chunks_exact(rendered).enumerate() {
+                let channel = |ch: usize| -> f64 {
+                    let source = match ch {
+                        4 | 5 => ch + 2,
+                        6 | 7 => ch - 2,
+                        _ => ch,
+                    };
+                    frame
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| {
+                            let gain = if width == 6 {
+                                fold[i][ch]
+                            } else {
+                                f64::from(u8::from(i == source))
+                            };
+                            x * gain
+                        })
+                        .sum()
+                };
+                for (i, plane) in planes.iter().enumerate() {
+                    let expected = match i {
+                        12 | 13 => channel(i - 12) + FOLD * channel(i - 4),
+                        16 | 17 => channel(i - 12) + FOLD * channel(i - 6),
+                        14 | 15 | 18 | 19 => channel(i - 12),
+                        _ => channel(i),
+                    } as f32;
+                    let actual = plane[n];
+                    assert!(
+                        actual == expected || (actual.is_nan() && expected.is_nan()),
+                        "width {width}, plane {i}, frame {n}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Forty frames and some.
     const SAMPLES: usize = 40 * FRAME_SAMPLES + 300;

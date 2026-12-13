@@ -11,8 +11,8 @@
 //! # The arithmetic is the contract
 //!
 //! A lossless predictor is only lossless if the encoder and the decoder make
-//! *exactly* the same guess, so the guess cannot be made in floating point and
-//! cannot be made in a different order. The decoder computes, per sample:
+//! *exactly* the same guess. The shift must follow the complete integer
+//! sum. The decoder computes, per sample:
 //!
 //! ```text
 //! accum    = Σ a[k]·signal[k] + Σ b[j]·residual[j]      (64-bit)
@@ -21,10 +21,11 @@
 //! ```
 //!
 //! and then pushes `sample` onto the signal history and `sample - accum` — the
-//! residual — onto the residual history. This module does the same operations
-//! in the same widths in the same order, and subtracts. [`lpc`](crate::lpc)
-//! may use all the floating point it likes to *decide* the coefficients; once
-//! they are integers, nothing here is approximate.
+//! residual — onto the residual history. This module subtracts that same
+//! prediction. With at most eight 16-bit taps and 32-bit history values,
+//! even the sum of absolute products fits in i64. The products can be
+//! added in any order before the shift. [`lpc`](crate::lpc) uses floating
+//! point to choose the coefficients. The prediction itself is exact.
 //!
 //! # Two filters, one shift
 //!
@@ -650,18 +651,26 @@ fn choose_prepared(
             &filtered[..total]
         });
         let fitted = lpc::fit(window, MAX_ORDER - second.len());
+        // Neighbouring FIR orders often use the same shift. Only
+        // that shift affects the quantisation of this fixed IIR design.
+        let mut iir = Taps::default();
+        let mut last_shift = None;
         for order in 1..=fitted.orders {
             let Some(quantised) = lpc::quantise_within(&fitted.coefficients[order - 1], order, cap)
             else {
                 continue;
             };
-            let mut taps = [0i32; MAX_ORDER];
-            for (slot, tap) in taps.iter_mut().zip(second) {
-                *slot = (tap * f64::from(1u32 << quantised.shift)).round() as i32;
+            if last_shift != Some(quantised.shift) {
+                let mut taps = [0i32; MAX_ORDER];
+                for (slot, tap) in taps.iter_mut().zip(second) {
+                    *slot = (tap * f64::from(1u32 << quantised.shift)).round() as i32;
+                }
+                iir = describe(&taps, second.len());
+                last_shift = Some(quantised.shift);
             }
             let filter = Filter {
                 fir: describe(&quantised.coefficients, order),
-                iir: describe(&taps, second.len()),
+                iir,
                 shift: quantised.shift,
             };
             // What would be written: the first filter, and the second only if
@@ -904,10 +913,14 @@ fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usi
     /// bits are pure loss.
     const SWEEP: u32 = 4;
 
-    let (&first, rest) = residuals.split_first()?;
-    let (lo, hi) = rest
+    if residuals.is_empty() {
+        return None;
+    }
+    // Include the first sample in the reduction so a normal block
+    // of forty samples needs no scalar tail.
+    let (lo, hi) = residuals
         .iter()
-        .fold((first, first), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+        .fold((i32::MAX, i32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
     let range = (i64::from(lo), i64::from(hi));
     let mut best = None;
     let mut bound = budget;
@@ -1083,7 +1096,13 @@ fn short_histories<const K: usize>(
                 sum += i64::from(filter.fir.coefficients[k]) * i64::from(window[MAX_ORDER - 1 - k]);
             }
             for lane in 0..K {
-                let prediction = (sum + a * prev[lane] + b * older[lane]) >> filter.shift;
+                // Add the newest feedback last. The older product and
+                // the FIR sum can finish while the previous sample runs.
+                let prediction = if K == 1 && filter.iir.order == 0 {
+                    sum
+                } else {
+                    sum + b * older[lane] + a * prev[lane]
+                } >> filter.shift;
                 let value = i64::from(window[MAX_ORDER]) - prediction;
                 let r = value as i32;
                 // With a single history there is no other chain to

@@ -283,7 +283,7 @@ pub fn quantise_within(coefficients: &[f64], order: usize, max_shift: u32) -> Op
         let wanted = coefficient * scale + carried;
         let rounded = wanted.round();
         carried = wanted - rounded;
-        *slot = (rounded as i64).clamp(i64::from(-limit), i64::from(limit - 1)) as i32;
+        *slot = (rounded as i32).clamp(-limit, limit - 1);
     }
 
     if out.coefficients[..order].iter().all(|c| *c == 0) {
