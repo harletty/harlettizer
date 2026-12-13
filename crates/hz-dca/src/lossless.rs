@@ -1927,7 +1927,7 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     out[..order].copy_from_slice(&x[..order]);
     // Adjacent predictions are independent. Accumulate a group in tap
     // order, so the inner loop can use packed integer products.
-    const LANES: usize = 16;
+    const LANES: usize = 32;
     let mut n = order;
     let mut overflow = [0u64; LANES];
     while n + LANES <= x.len() {

@@ -843,7 +843,7 @@ fn rice_search_matches_every_legal_parameter_including_ties() {
 fn prediction_limits_hold_across_partial_and_overlapping_groups() {
     // At 2^22, a coefficient of 2^25 predicts 2^31 before clipping.
     let edge = 1 << 25;
-    for len in [2, 16, 17, 18, 32, 33, 34, FRAME_SAMPLES] {
+    for len in [2, 16, 17, 18, 32, 33, 34, 64, 65, 66, FRAME_SAMPLES] {
         let mut x = vec![0; len];
         for at in [0, len / 2 - 1, len - 2] {
             x[at] = 1 << 22;
