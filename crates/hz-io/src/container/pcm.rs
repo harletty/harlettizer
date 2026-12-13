@@ -106,6 +106,49 @@ impl PcmFormat {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+fn decode_24_ssse3(bytes: &[u8], out: &mut [i32], big: bool) {
+    use std::arch::x86_64::*;
+    // Expand four three-byte samples to four left-aligned words, then
+    // shift in the sign. Bit 7 in a shuffle index selects a zero byte.
+    let order = if big {
+        _mm_setr_epi8(-1, 2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9)
+    } else {
+        _mm_setr_epi8(-1, 0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11)
+    };
+    let mut used = 0;
+    for dst in out.chunks_exact_mut(4) {
+        let Some(src) = bytes[3 * used..].first_chunk::<16>() else {
+            break;
+        };
+        // SAFETY: src contains 16 bytes and dst four i32s. Both
+        // operations accept unaligned addresses. Advance just 12 bytes
+        // so the last four input bytes remain for the next group.
+        unsafe {
+            let input = _mm_loadu_si128(src.as_ptr().cast());
+            let words = _mm_shuffle_epi8(input, order);
+            _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_srai_epi32::<8>(words));
+        }
+        used += 4;
+    }
+    decode_24(&bytes[3 * used..], &mut out[used..], big);
+}
+
+#[inline(always)]
+fn decode_24(bytes: &[u8], out: &mut [i32], big: bool) {
+    let samples = bytes.chunks_exact(3);
+    if big {
+        for (dst, b) in out.iter_mut().zip(samples) {
+            *dst = i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8;
+        }
+    } else {
+        for (dst, b) in out.iter_mut().zip(samples) {
+            *dst = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
+        }
+    }
+}
+
 /// Turn `bytes` into interleaved samples, sign-extended at their native width.
 pub fn decode(bytes: &[u8], format: &PcmFormat, out: &mut [i32]) {
     let big = format.endianness == Endianness::Big;
@@ -123,16 +166,13 @@ pub fn decode(bytes: &[u8], format: &PcmFormat, out: &mut [i32]) {
             }
         }
         (SampleFormat::Integer, 24) => {
-            let samples = bytes[..3 * out.len()].chunks_exact(3);
-            if big {
-                for (dst, b) in out.iter_mut().zip(samples) {
-                    *dst = i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8;
-                }
-            } else {
-                for (dst, b) in out.iter_mut().zip(samples) {
-                    *dst = i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8;
-                }
+            let bytes = &bytes[..3 * out.len()];
+            #[cfg(target_arch = "x86_64")]
+            if out.len() >= 16 && std::is_x86_feature_detected!("ssse3") {
+                // SAFETY: the CPU supports byte shuffles.
+                return unsafe { decode_24_ssse3(bytes, out, big) };
             }
+            decode_24(bytes, out, big);
         }
         (SampleFormat::Integer, _) => {
             for (i, sample) in out.iter_mut().enumerate() {
@@ -233,6 +273,28 @@ mod tests {
         let mut out = vec![0i32; samples.len()];
         decode(&bytes, &format, &mut out);
         out
+    }
+
+    #[test]
+    fn grouped_24_bit_reads_match_scalar_for_unaligned_starts_and_tails() {
+        let bytes: Vec<_> = (0..256).map(|i| (i * 73 + 29) as u8).collect();
+        for endianness in [Endianness::Big, Endianness::Little] {
+            let format = PcmFormat {
+                endianness,
+                ..PcmFormat::master(48000.0, 1)
+            };
+            for offset in 0..16 {
+                for n in 0..=64 {
+                    let input = &bytes[offset..offset + 3 * n];
+                    let mut expected = vec![0; n];
+                    decode_24(input, &mut expected, endianness == Endianness::Big);
+                    let mut out = vec![i32::MAX; n + 2];
+                    decode(input, &format, &mut out[1..=n]);
+                    assert_eq!(&out[1..=n], &expected, "{endianness:?}, {offset}, {n}");
+                    assert_eq!((out[0], out[n + 1]), (i32::MAX, i32::MAX));
+                }
+            }
+        }
     }
 
     #[test]
