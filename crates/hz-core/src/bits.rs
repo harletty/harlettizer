@@ -160,7 +160,14 @@ impl Packed<'_> {
     #[inline]
     pub fn put(&mut self, bits: u32, value: u32) {
         assert!(bits <= 32);
-        self.word = (self.word << bits) | (u64::from(value) & ((1u64 << bits) - 1));
+        self.append(bits, u64::from(value) & ((1u64 << bits) - 1));
+    }
+
+    /// The caller has already confined the value to its field.
+    #[inline]
+    fn append(&mut self, bits: u32, value: u64) {
+        debug_assert!(bits <= 32 && value < (1u64 << bits));
+        self.word = (self.word << bits) | value;
         self.held += bits;
         if self.held >= 32 {
             self.held -= 32;
@@ -176,11 +183,14 @@ impl Packed<'_> {
         let mut zeros = value >> k;
         while zeros > u64::from(31 - k) {
             let take = zeros.min(32);
-            self.put(take as u32, 0);
+            self.append(take as u32, 0);
             zeros -= take;
         }
         let stop = 1u32 << k;
-        self.put(zeros as u32 + 1 + k, stop | (value as u32 & (stop - 1)));
+        self.append(
+            zeros as u32 + 1 + k,
+            u64::from(stop | (value as u32 & (stop - 1))),
+        );
     }
 }
 
