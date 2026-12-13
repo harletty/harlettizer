@@ -1609,10 +1609,9 @@ impl Trellis {
     /// [`Self::trade_in_order`] finds, from the same sums in the same
     /// order, whichever of the tied candidates before gave it. These are
     /// found alone, the candidates of a run of consecutive levels [`RUN`]
-    /// at a time, a lane each. Which candidate before gave a candidate its
-    /// cost is needed only on the path the codes take, and is found there
-    /// again, by the same sums and comparisons in the same order: the first
-    /// that costs the least.
+    /// at a time, a lane each. Keep the minimum before adding the band's
+    /// error. Only the chosen path needs predecessors. On that path the
+    /// first sum equal to the saved minimum wins, including ties at +∞.
     ///
     /// Where the CPU has AVX2, [`Self::trade_plain_in_lanes`] built for it:
     /// a vector holds four lanes where the baseline build's hold two, each
@@ -1638,6 +1637,7 @@ impl Trellis {
     #[inline(always)]
     fn trade_plain_in_lanes(&self, prices: &Prices) -> [u16; BANDS] {
         let mut cost = [[0f64; MOST + RUN]; BANDS];
+        let mut incoming = [[0f64; MOST + RUN]; BANDS];
         let first = self.counts[0];
         for ((cost, &error), &level) in cost[0][..first]
             .iter_mut()
@@ -1665,6 +1665,7 @@ impl Trellis {
                 }
                 // Store whole runs. Lanes beyond the active run are
                 // overwritten by the next run or excluded by the count.
+                incoming[band][s..s + RUN].copy_from_slice(&least);
                 let out = &mut rest[0][s..s + RUN];
                 let errors = &self.errors[band][s..s + RUN];
                 for i in 0..RUN {
@@ -1686,15 +1687,12 @@ impl Trellis {
             levels[band] = q;
             let count = self.counts[band - 1];
             let (before, costs) = (&self.levels[band - 1][..count], &cost[band - 1][..count]);
-            let mut best = costs[0] + prices.of(q - before[0]);
-            s = 0;
-            for p in 1..count {
-                let tried = costs[p] + prices.of(q - before[p]);
-                if tried < best {
-                    best = tried;
-                    s = p;
-                }
-            }
+            // Compare before adding this band's error. Distinct incoming
+            // costs may round to the same value after that addition.
+            let target = incoming[band][s];
+            s = (0..count)
+                .find(|&p| costs[p] + prices.of(q - before[p]) == target)
+                .expect("a plain minimum has a first predecessor");
         }
         levels[0] = self.levels[0][s];
         fine_codes(&levels)
