@@ -6,35 +6,12 @@
 //! protected range *including* its two checksum bytes is zero, which is how a
 //! decoder checks it and how [`check`] does.
 
-/// The table, built at compile time: a header is checked every frame, and a
-/// bit-at-a-time loop over it is eight times the work for no gain.
-const TABLE: [u16; 256] = {
-    let mut table = [0u16; 256];
-    let mut byte = 0;
-    while byte < 256 {
-        let mut crc = (byte as u16) << 8;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-            bit += 1;
-        }
-        table[byte] = crc;
-        byte += 1;
-    }
-    table
-};
+use hz_core::crc::Crc16;
 
 /// The checksum of `bytes`, to be stored big-endian after them.
 pub fn crc16(bytes: &[u8]) -> u16 {
-    let mut crc = 0xffffu16;
-    for &byte in bytes {
-        crc = (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)];
-    }
-    crc
+    static TABLE: Crc16 = Crc16::new(0x1021);
+    TABLE.checksum(0xffff, bytes)
 }
 
 /// Whether `protected` — data followed by its two checksum bytes — is intact.

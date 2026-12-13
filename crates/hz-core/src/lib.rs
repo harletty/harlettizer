@@ -14,6 +14,7 @@ pub mod autocorrelation;
 pub mod bits;
 pub mod bits_read;
 pub mod coords;
+pub mod crc;
 pub mod hmac;
 pub mod speakers;
 

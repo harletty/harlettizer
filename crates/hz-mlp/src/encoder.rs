@@ -2095,7 +2095,7 @@ impl Encoder {
             return;
         }
         let width = self.coded.frame_size;
-        let block = crate::format::MAX_BLOCK.min(40);
+        let block = filter::TRIAL_SIZE;
         let ahead = (units * width).min(filter::TRIAL_BLOCKS * block);
         let restart = self.intervals_decided;
         let effort = self.effort;
@@ -4892,7 +4892,7 @@ mod front_tests {
             encoder.effort = if case < 3 { Effort::Full } else { Effort::Fast };
             encoder.intervals_decided = case;
 
-            let block = crate::format::MAX_BLOCK.min(40);
+            let block = filter::TRIAL_SIZE;
             let ahead = (units * frame).min(filter::TRIAL_BLOCKS * block);
             let expected: Vec<Option<usize>> = (0..channels)
                 .map(|channel| {

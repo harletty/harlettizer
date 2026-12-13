@@ -48,7 +48,7 @@ pub const fn is_immersive(channels: usize) -> bool {
 }
 
 /// Samples per access unit at the base rate. Doubles with each rate factor.
-const BASE_FRAME_SIZE: usize = 40;
+pub(crate) const BASE_FRAME_SIZE: usize = 40;
 
 /// The largest access unit the format carries, at four times the base rate.
 pub const MAX_BLOCK: usize = BASE_FRAME_SIZE << 2;
