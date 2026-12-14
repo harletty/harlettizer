@@ -232,6 +232,8 @@ pub struct Estimator {
     trellises: Vec<Trellis>,
     live: Vec<bool>,
     codes: Vec<[u16; BANDS]>,
+    /// Spare rows for the last successful step of the budget bisection.
+    accepted: Vec<[u16; BANDS]>,
     sequence: u16,
     pub fit: Fit,
     /// The ridge on the normal equations, relative to their mean diagonal:
@@ -290,6 +292,7 @@ impl Estimator {
             trellises: vec![Trellis::default(); objects * channels],
             live: vec![false; objects * channels],
             codes: vec![[0; BANDS]; objects * channels],
+            accepted: vec![[0; BANDS]; objects * channels],
             sequence: 0,
             fit: Fit::default(),
             ridge: 1e-5,
@@ -579,6 +582,7 @@ impl Estimator {
                 }
             });
         let mut codes = std::mem::take(&mut self.codes);
+        let mut accepted = std::mem::take(&mut self.accepted);
         // Every trial has the same header and one dense point per live
         // object. Count the fine codewords directly, rounding only once.
         let header = joc.info_bits();
@@ -620,17 +624,30 @@ impl Estimator {
         let mut have_high = false;
         for _ in 0..24 {
             let middle = (low * high).sqrt();
-            have_high = fits(&mut codes, middle);
-            if have_high {
+            if fits(&mut codes, middle) {
+                std::mem::swap(&mut codes, &mut accepted);
+                have_high = true;
                 high = middle;
             } else {
                 low = middle;
             }
         }
-        // A successful last trial has already produced these codes.
-        if !have_high {
+        // A failed trial changes only low. Retain the last accepted
+        // codes unless high still comes from the bracketing search.
+        if have_high {
+            std::mem::swap(&mut codes, &mut accepted);
+        } else {
             self.requantise(&mut codes, high);
         }
+        #[cfg(test)]
+        {
+            // Recompute the final price from scratch, including when
+            // the last trial failed and an earlier success was kept.
+            let mut reference = codes.clone();
+            self.requantise(&mut reference, high);
+            assert_eq!(codes, reference);
+        }
+        self.accepted = accepted;
         self.install_codes(joc, &codes);
         self.codes = codes;
         self.squeezed += 1;
