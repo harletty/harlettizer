@@ -71,91 +71,164 @@ fn twiddle(i: usize) -> Complex {
     Complex(TWIDDLE[2 * i], TWIDDLE[2 * i + 1])
 }
 
-pub(super) fn factors(n: usize) -> &'static [usize] {
+const fn factors(n: usize) -> &'static [usize] {
     match n {
         60 => &[5, 3, 4],
         120 => &[5, 3, 2, 4],
         240 => &[5, 3, 4, 4],
         480 => &[5, 3, 4, 2, 4],
-        _ => unreachable!("validated MDCT size"),
+        _ => panic!("validated MDCT size"),
     }
 }
 
-pub(super) fn reverse(mut index: usize, factors: &[usize]) -> usize {
-    let mut dst = 0;
-    for &radix in factors {
-        dst = dst * radix + index % radix;
-        index /= radix;
+// Permutation for the four supported transforms, computed once at build time.
+const fn permutation<const N: usize>() -> [u16; N] {
+    let radices = factors(N);
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < N {
+        let mut src = i;
+        let mut dst = 0;
+        let mut j = 0;
+        while j < radices.len() {
+            let radix = radices[j];
+            dst = dst * radix + src % radix;
+            src /= radix;
+            j += 1;
+        }
+        table[i] = dst as u16;
+        i += 1;
     }
-    dst
+    table
+}
+
+pub(super) fn order(n: usize) -> &'static [u16] {
+    match n {
+        60 => &const { permutation::<60>() },
+        120 => &const { permutation::<120>() },
+        240 => &const { permutation::<240>() },
+        480 => &const { permutation::<480>() },
+        _ => panic!("validated MDCT size"),
+    }
 }
 
 /// Input is already permuted and scaled by the MDCT pre-rotation.
 /// Keep the reference's grouping, including the radix-2 rotations.
-pub(super) fn forward(x: &mut [Complex], factors: &[usize]) {
-    let mut m = 1;
-    for &radix in factors.iter().rev() {
-        let size = m * radix;
-        for group in x.chunks_exact_mut(size) {
-            for j in 0..m {
-                let t = j * (480 / size);
-                let a = group[j];
-                let b = group[j + m];
-                match radix {
-                    2 => {
-                        debug_assert_eq!(m, 4);
-                        let q = std::f32::consts::FRAC_1_SQRT_2;
-                        let z = match j {
-                            0 => b,
-                            1 => Complex(b.0 + b.1, b.1 - b.0) * q,
-                            2 => b.minus_i(),
-                            _ => Complex(b.1 - b.0, -(b.1 + b.0)) * q,
-                        };
-                        group[j] = a + z;
-                        group[j + m] = a - z;
-                    }
-                    3 => {
-                        let b = b * twiddle(t);
-                        let c = group[j + 2 * m] * twiddle(2 * t);
-                        let mid = a - (b + c) * 0.5;
-                        let delta = ((b - c) * twiddle(160).1).minus_i();
-                        group[j] = a + (b + c);
-                        group[j + m] = mid - delta;
-                        group[j + 2 * m] = mid + delta;
-                    }
-                    4 => {
-                        let rotate = |z: Complex, k| if m == 1 { z } else { z * twiddle(k) };
-                        let b = rotate(b, t);
-                        let c = rotate(group[j + 2 * m], 2 * t);
-                        let d = rotate(group[j + 3 * m], 3 * t);
-                        group[j] = (a + c) + (b + d);
-                        group[j + m] = (a - c) + (b - d).minus_i();
-                        group[j + 2 * m] = (a + c) - (b + d);
-                        group[j + 3 * m] = (a - c) - (b - d).minus_i();
-                    }
-                    5 => {
-                        let b = b * twiddle(t);
-                        let c = group[j + 2 * m] * twiddle(2 * t);
-                        let d = group[j + 3 * m] * twiddle(3 * t);
-                        let e = group[j + 4 * m] * twiddle(4 * t);
-                        let p = twiddle(96);
-                        let q = twiddle(192);
-                        let mid1 = a + ((b + e) * p.0 + (c + d) * q.0);
-                        let side1 = ((b - e) * p.1 + (c - d) * q.1).minus_i();
-                        let mid2 = a + ((b + e) * q.0 + (c + d) * p.0);
-                        let u = (c - d) * p.1;
-                        let v = (b - e) * q.1;
-                        let side2 = Complex(u.1 - v.1, v.0 - u.0);
-                        group[j] = a + ((b + e) + (c + d));
-                        group[j + m] = mid1 - side1;
-                        group[j + 2 * m] = mid2 + side2;
-                        group[j + 3 * m] = mid2 - side2;
-                        group[j + 4 * m] = mid1 + side1;
-                    }
-                    _ => unreachable!("standard mode radix"),
+pub(super) fn forward(x: &mut [Complex]) {
+    // All lengths begin with four-point butterflies. Specialise the remaining
+    // stages so the twiddle stride and radix are constant in each loop.
+    stage::<4, 1>(x);
+    match x.len() {
+        60 => finish::<4, 12>(x),
+        120 => {
+            stage::<2, 4>(x);
+            finish::<8, 24>(x);
+        }
+        240 => {
+            stage::<4, 4>(x);
+            finish::<16, 48>(x);
+        }
+        480 => {
+            stage::<2, 4>(x);
+            stage::<4, 8>(x);
+            finish::<32, 96>(x);
+        }
+        _ => unreachable!("validated MDCT size"),
+    }
+}
+
+fn finish<const M: usize, const TRIPLE: usize>(x: &mut [Complex]) {
+    debug_assert_eq!(TRIPLE, M * 3);
+    stage::<3, M>(x);
+    stage::<5, TRIPLE>(x);
+}
+
+fn stage<const RADIX: usize, const M: usize>(x: &mut [Complex]) {
+    let radix = RADIX;
+    let m = M;
+    let size = m * radix;
+    for group in x.chunks_exact_mut(size) {
+        for j in 0..m {
+            let t = j * (480 / size);
+            let a = group[j];
+            let b = group[j + m];
+            match radix {
+                2 => {
+                    debug_assert_eq!(m, 4);
+                    let q = std::f32::consts::FRAC_1_SQRT_2;
+                    let z = match j {
+                        0 => b,
+                        1 => Complex(b.0 + b.1, b.1 - b.0) * q,
+                        2 => b.minus_i(),
+                        _ => Complex(b.1 - b.0, -(b.1 + b.0)) * q,
+                    };
+                    group[j] = a + z;
+                    group[j + m] = a - z;
+                }
+                3 => {
+                    let b = b * twiddle(t);
+                    let c = group[j + 2 * m] * twiddle(2 * t);
+                    let mid = a - (b + c) * 0.5;
+                    let delta = ((b - c) * twiddle(160).1).minus_i();
+                    group[j] = a + (b + c);
+                    group[j + m] = mid - delta;
+                    group[j + 2 * m] = mid + delta;
+                }
+                4 => {
+                    let rotate = |z: Complex, k| if m == 1 { z } else { z * twiddle(k) };
+                    let b = rotate(b, t);
+                    let c = rotate(group[j + 2 * m], 2 * t);
+                    let d = rotate(group[j + 3 * m], 3 * t);
+                    group[j] = (a + c) + (b + d);
+                    group[j + m] = (a - c) + (b - d).minus_i();
+                    group[j + 2 * m] = (a + c) - (b + d);
+                    group[j + 3 * m] = (a - c) - (b - d).minus_i();
+                }
+                5 => {
+                    let b = b * twiddle(t);
+                    let c = group[j + 2 * m] * twiddle(2 * t);
+                    let d = group[j + 3 * m] * twiddle(3 * t);
+                    let e = group[j + 4 * m] * twiddle(4 * t);
+                    let p = twiddle(96);
+                    let q = twiddle(192);
+                    let mid1 = a + ((b + e) * p.0 + (c + d) * q.0);
+                    let side1 = ((b - e) * p.1 + (c - d) * q.1).minus_i();
+                    let mid2 = a + ((b + e) * q.0 + (c + d) * p.0);
+                    let u = (c - d) * p.1;
+                    let v = (b - e) * q.1;
+                    let side2 = Complex(u.1 - v.1, v.0 - u.0);
+                    group[j] = a + ((b + e) + (c + d));
+                    group[j + m] = mid1 - side1;
+                    group[j + 2 * m] = mid2 + side2;
+                    group[j + 3 * m] = mid2 - side2;
+                    group[j + 4 * m] = mid1 + side1;
+                }
+                _ => unreachable!("standard mode radix"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_permuted_impulse_has_the_expected_phase() {
+        // Check the permutation and specialised stages together for
+        // every input index, independently of the factor tables.
+        for n in [60, 120, 240, 480] {
+            let mut work = vec![Complex::default(); n];
+            for (i, &slot) in order(n).iter().enumerate() {
+                work.fill(Complex::default());
+                work[usize::from(slot)] = Complex(1., 0.);
+                forward(&mut work);
+                for (j, &Complex(re, im)) in work.iter().enumerate() {
+                    let phase = -std::f64::consts::TAU * (i * j % n) as f64 / n as f64;
+                    assert!((f64::from(re) - phase.cos()).abs() < 1e-6);
+                    assert!((f64::from(im) - phase.sin()).abs() < 1e-6);
                 }
             }
         }
-        m = size;
     }
 }
