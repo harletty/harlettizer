@@ -92,7 +92,12 @@ impl Quantiser {
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        if input.len() >= 8 && std::is_x86_feature_detected!("avx2") {
+        if input.len() >= 8
+            && self.floor <= self.top
+            && self.floor >= f64::from(i32::MIN)
+            && self.top <= f64::from(i32::MAX)
+            && std::is_x86_feature_detected!("avx2")
+        {
             // SAFETY: the CPU supports the vector build of the unit grid.
             return unsafe { self.unit_avx2(input, output, levels) };
         }
@@ -102,35 +107,47 @@ impl Quantiser {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn unit_avx2(&self, input: &[f64], output: &mut [i32], levels: &mut Levels) {
-        const N: usize = 8;
-        let mut peaks = [0.0f64; N];
-        let mut clipped = [0u64; N];
+        use std::arch::x86_64::*;
+        const N: usize = 4;
+        let scale = _mm256_set1_pd(self.full_scale);
+        let lo = _mm256_set1_pd(self.floor);
+        let hi = _mm256_set1_pd(self.ceiling);
+        let top = _mm256_set1_pd(self.top);
+        let sign = _mm256_set1_pd(-0.0);
+        let mut peaks = _mm256_setzero_pd();
+        let mut clips = 0u64;
         let whole = input.len() / N * N;
         for (src, dst) in input.chunks_exact(N).zip(output.chunks_exact_mut(N)) {
-            for i in 0..N {
-                // Vector truncation plus an exact test of the fractional
-                // part gives round-to-nearest with ties away from zero.
-                // Adding 0.5 before truncating would move just-under-half
-                // values to the wrong side of a tie.
-                let v = src[i] * self.full_scale;
-                let t = v.trunc();
-                let raw = if (v - t).abs() >= 0.5 {
-                    t + 1.0f64.copysign(v)
-                } else {
-                    t
-                };
-                let mag = raw.abs();
-                if mag > peaks[i] {
-                    peaks[i] = mag;
-                }
-                clipped[i] += u64::from(!(self.floor..=self.ceiling).contains(&raw));
-                dst[i] = raw.clamp(self.floor, self.top) as i32;
-            }
+            // SAFETY: each input chunk contains four f64 values.
+            let x = unsafe { _mm256_loadu_pd(src.as_ptr()) };
+            let v = _mm256_mul_pd(x, scale);
+            // Truncate first. Testing the exact remainder avoids
+            // rounding a neighbour just below a half up to the tie.
+            let t = _mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(v);
+            let frac = _mm256_andnot_pd(sign, _mm256_sub_pd(v, t));
+            let up = _mm256_cmp_pd::<_CMP_GE_OQ>(frac, _mm256_set1_pd(0.5));
+            let one = _mm256_or_pd(_mm256_and_pd(v, sign), _mm256_set1_pd(1.0));
+            let raw = _mm256_add_pd(t, _mm256_and_pd(up, one));
+            // Keep the previous peak for NaN. Ordered comparisons count
+            // NaN as clipped, and its integer value is zero as in Rust.
+            peaks = _mm256_max_pd(_mm256_andnot_pd(sign, raw), peaks);
+            let valid = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(raw, lo),
+                _mm256_cmp_pd::<_CMP_LE_OQ>(raw, hi),
+            );
+            clips += u64::from(N as u32 - _mm256_movemask_pd(valid).count_ones());
+            let bounded = _mm256_min_pd(_mm256_max_pd(lo, raw), top);
+            let values = _mm256_and_pd(_mm256_cmp_pd::<_CMP_ORD_Q>(raw, raw), bounded);
+            // SAFETY: the four outputs fit the unaligned destination.
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm256_cvttpd_epi32(values)) };
         }
+        let mut lanes = [0.0; N];
+        // SAFETY: the array holds one complete vector.
+        unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), peaks) };
         levels.peak = levels
             .peak
-            .max(peaks.into_iter().fold(0.0, f64::max) / self.full_scale);
-        levels.clipped += clipped.into_iter().sum::<u64>();
+            .max(lanes.into_iter().fold(0.0, f64::max) / self.full_scale);
+        levels.clipped += clips;
         self.unit(&input[whole..], &mut output[whole..], levels);
     }
 
@@ -184,6 +201,31 @@ mod tests {
                 assert_eq!(out, scalar);
                 assert_eq!(actual, expected);
             }
+        }
+    }
+
+    #[test]
+    fn unit_grid_matches_saturating_cast_for_custom_scales() {
+        let mut state = 23u64;
+        let mut input: Vec<f64> = (0..4099)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                f64::from_bits(state)
+            })
+            .collect();
+        input.extend([f64::NAN, -1.0, 1.0, f64::INFINITY, f64::NEG_INFINITY]);
+        for scale in [1.0, 4095.25, 8388608.0, 2147483648.0, 4294967296.0] {
+            let q = Quantiser::new(scale, 1.0);
+            let mut expected = Levels {
+                peak: 0.1,
+                clipped: 2,
+            };
+            let mut actual = expected;
+            let reference: Vec<_> = input.iter().map(|&x| q.code(x, &mut expected)).collect();
+            let mut out = vec![0; input.len()];
+            q.code_block(&input, &mut out, &mut actual);
+            assert_eq!(out, reference);
+            assert_eq!(actual, expected);
         }
     }
 

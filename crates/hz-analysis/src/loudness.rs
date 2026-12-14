@@ -213,6 +213,11 @@ impl Meter {
                     .take_while(|&&w| w != 0.0)
                     .count();
                 match active {
+                    #[cfg(target_arch = "x86_64")]
+                    4 if std::is_x86_feature_detected!("avx2") => {
+                        // SAFETY: the CPU supports the four-channel build.
+                        unsafe { self.accumulate_avx2(block, first) }
+                    }
                     4 => self.accumulate::<4>(block, first),
                     3 => self.accumulate::<3>(block, first),
                     2 => self.accumulate::<2>(block, first),
@@ -227,6 +232,13 @@ impl Meter {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn accumulate_avx2(&mut self, input: &[f32], first: usize) {
+        self.accumulate::<4>(input, first);
+    }
+
+    #[inline(always)]
     fn accumulate<const N: usize>(&mut self, input: &[f32], first: usize) {
         let mut states: [(State, State); N] = self.states[first..first + N].try_into().unwrap();
         let mut sums: [f64; N] = self.sums[first..first + N].try_into().unwrap();

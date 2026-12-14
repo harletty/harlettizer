@@ -513,6 +513,39 @@ impl Rendered {
     }
 }
 
+/// The channels share each input sample but have independent sums
+/// and peaks. Keep the matrix's source order for each of them.
+fn fold_block<const N: usize>(
+    mixed: &[f64],
+    fold: &[[f64; 8]; 8],
+    output: &mut [f32],
+) -> (f64, u64) {
+    debug_assert_eq!(mixed.len() / 8 * N, output.len());
+    let mut peaks = [0.0; N];
+    let mut clips = [0u64; N];
+    for (mixed, out) in mixed.chunks_exact(8).zip(output.chunks_exact_mut(N)) {
+        let mut channels = [std::iter::empty::<f64>().sum::<f64>(); N];
+        for (&x, row) in mixed.iter().zip(fold) {
+            for (y, &gain) in channels.iter_mut().zip(row) {
+                *y += x * gain;
+            }
+        }
+        for i in 0..N {
+            let v = channels[i];
+            let mag = v.abs();
+            if mag > peaks[i] {
+                peaks[i] = mag;
+            }
+            clips[i] += u64::from(mag > 1.0);
+            out[i] = v.clamp(-1.0, 1.0) as f32;
+        }
+    }
+    (
+        peaks.into_iter().fold(0.0, f64::max),
+        clips.into_iter().sum(),
+    )
+}
+
 impl Stage for Render {
     type In = Rendered;
     type Out = Result<Rendered>;
@@ -549,24 +582,13 @@ impl Stage for Render {
                 &mut self.mixed[..got * rendered_width],
             );
         }
-        for (mixed, out) in self
-            .mixed
-            .chunks_exact(rendered_width)
-            .zip(self.interleaved.chunks_exact_mut(width))
-        {
-            for (target, f) in out.iter_mut().enumerate() {
-                let m: f64 = mixed
-                    .iter()
-                    .zip(&self.fold)
-                    .map(|(x, row)| x * row[target])
-                    .sum();
-                self.peak = self.peak.max(m.abs());
-                if m.abs() > 1.0 {
-                    self.clipped += 1;
-                }
-                *f = m.clamp(-1.0, 1.0) as f32;
-            }
-        }
+        let (peak, clipped) = match width {
+            2 => fold_block::<2>(&self.mixed, &self.fold, &mut self.interleaved),
+            6 => fold_block::<6>(&self.mixed, &self.fold, &mut self.interleaved),
+            _ => unreachable!("only stereo and 5.1 are accepted"),
+        };
+        self.peak = self.peak.max(peak);
+        self.clipped += clipped;
         self.meter.push(&self.interleaved[..got * width]);
         for (ch, plane) in frame.planar.iter_mut().enumerate() {
             for (n, v) in plane.iter_mut().enumerate() {
@@ -582,6 +604,39 @@ impl Stage for Render {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_folds_keep_samples_and_pre_clip_levels() {
+        fn check<const N: usize>(layout: Layout) {
+            let fold = presentation_matrix(&layout, FoldMode::default())
+                .unwrap()
+                .unwrap();
+            let mut input: Vec<f64> = (0..259 * 8)
+                .map(|i| (i as f64 * 0.19).sin() * 1.7)
+                .collect();
+            input[17] = f64::NAN;
+            input[256 * 8..].fill(0.0);
+            let mut out = vec![0.0; 259 * N];
+            let result = fold_block::<N>(&input, &fold, &mut out);
+            let (mut peak, mut clips) = (0.0f64, 0u64);
+            for (frame, got) in input.chunks_exact(8).zip(out.chunks_exact(N)) {
+                for (i, &sample) in got.iter().enumerate() {
+                    let v: f64 = frame.iter().zip(&fold).map(|(x, row)| x * row[i]).sum();
+                    peak = peak.max(v.abs());
+                    clips += u64::from(v.abs() > 1.0);
+                    let expected = v.clamp(-1.0, 1.0) as f32;
+                    assert!(
+                        sample.to_bits() == expected.to_bits()
+                            || sample.is_nan() && expected.is_nan()
+                    );
+                }
+            }
+            assert!(clips > 0);
+            assert_eq!(result, (peak, clips));
+        }
+        check::<2>(Layout::stereo());
+        check::<6>(Layout::surround_5_1());
+    }
 
     /// A frame's padding that carries the core's delay out need not carry the
     /// objects' too: 1280 samples fit one syncframe with the core's 256
