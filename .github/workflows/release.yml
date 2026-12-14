@@ -6,7 +6,7 @@
 # other terms, whose notices have to travel with a binary as much as with the
 # source.
 #
-# The binary is built with the `opus` feature and libopus linked statically,
+# The binary is built with the `libopus` fallback linked statically,
 # so `iamf --codec opus` works with nothing installed beside it: the library
 # comes from apt on Linux, Homebrew on macOS and vcpkg on Windows, each one's
 # static build, and the binary is checked to depend on no libopus before it
@@ -45,7 +45,7 @@ jobs:
           - os: windows-latest
             platform: windows-x86_64
             binary: harlettizer.exe
-          - os: macos-14
+          - os: macos-15
             platform: macos-arm64
             binary: harlettizer
     runs-on: ${{ matrix.os }}
@@ -85,7 +85,7 @@ jobs:
           "OPUS_STATIC=1" >> $env:GITHUB_ENV
 
       - name: Build (release)
-        run: cargo build --release --locked -p hz-cli --features opus
+        run: cargo build --release --locked -p hz-cli --features libopus
         env:
           RUSTFLAGS: -D warnings
 
@@ -110,9 +110,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p smoke
-          cargo run --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
+          cargo run --release --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
           "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/smoke.iamf --codec opus
           test -s smoke/smoke.iamf
+          # 32 kbit/s per channel exercises the fallback in the shipped binary.
+          "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/fallback.iamf --codec opus --bitrate 32
+          test -s smoke/fallback.iamf
 
       # The tag when there is one; the commit otherwise, since a branch name
       # can hold a slash and a file name cannot.

@@ -29,6 +29,23 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  # Some x86 pulse decisions vary with the CPU. Compare both encoders on
+  # the same host, including the changing-duration noise sequence. The
+  # script verifies the archive SHA-256 before extracting or building it.
+  opus-reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check portable packet fingerprints
+        run: cargo test --locked -p hz-opus --features scalar --test packets
+      - name: Compare native packets and IAMF files with libopus 1.6.1
+        run: |
+          archive="$RUNNER_TEMP/opus-1.6.1.tar.gz"
+          curl -fsSL --retry 3 https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz -o "$archive"
+          bash scripts/opus-packets.sh "$archive"
+
   test-linux:
     runs-on: ubuntu-latest
     # Long enough for a cold cache and short enough that a hang is reported as
@@ -96,16 +113,22 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
-      # IAMF's Opus substreams are coded by the system's libopus, behind a
-      # feature the default build leaves off; this is the one job that has
-      # the library and so the one place that code is built and tested.
-      - name: Opus
+      - name: Native Opus without libopus
+        run: |
+          cargo test --locked -p hz-iamf --features opus
+          cargo test --locked -p hz-cli --features opus iamf
+          cargo build --locked -p hz-cli --features opus
+          if ldd target/debug/harlettizer | grep -qi libopus; then exit 1; fi
+        env:
+          OPUS_NO_PKG_CONFIG: "1"
+          RUSTFLAGS: -D warnings
+
+      - name: Optional libopus fallback and decoder
         run: |
           sudo apt-get update
           sudo apt-get install -y libopus-dev
-          cargo test -p hz-iamf --features opus
-          cargo build -p hz-cli --features opus
-          cargo test -p hz-cli --features opus iamf
+          cargo test --locked -p hz-iamf --features libopus
+          cargo test --locked -p hz-cli --features libopus iamf
         env:
           RUSTFLAGS: -D warnings
 

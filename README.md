@@ -107,10 +107,11 @@ cargo build --release -p hz-cli
 ```
 
 Rust 1.87 or later. The default build is pure Rust, with no C toolchain,
-vendor SDK or git dependency. Two features are optional.
+vendor SDK or git dependency. Three features are optional.
 
-- `--features opus` links the system's libopus for `iamf --codec opus`.
-  See [Opus](docs/iamf.md#opus).
+- `--features opus` adds the [Rust CELT encoder](docs/opus.md) for
+  48 kHz Opus at the default 96 kbit/s per channel.
+- `--features libopus` adds the [optional fallback](docs/iamf.md#opus).
 - `--features hip` adds experimental Linux GPU acceleration for TrueHD,
   DTS and JOC. Encoding stays on CPU unless the command includes `--gpu hip`.
   See [GPU setup and verification](docs/gpu.md).
@@ -121,7 +122,8 @@ For a copy other tools can rely on, on Linux or macOS:
 scripts/install-local.sh   # build main with Opus, install ~/.local/bin/harlettizer
 ```
 
-It builds what `--features opus` builds, in release, and puts it in
+It builds with `--features opus` by default. Set `HZ_LIBOPUS=1` for the
+fallback. The script puts the release binary in
 `$PREFIX/bin` (`PREFIX` is `~/.local` unless set), replacing the old copy only
 once the new one starts. Something that names that copy keeps working when a
 checkout's `target/` is cleaned or rebuilt. It installs `main` and nothing else
@@ -286,7 +288,10 @@ Either way the mix presentation states the loudness measured on 7.1.4 and on
 the stereo pair a decoder folds to. FLAC (default) and LPCM are lossless, at
 16 or 24 bits (32 for LPCM); Opus (`--codec opus`, `--bitrate`, in kbit/s a
 channel, 96 by default) needs a build with the `opus` feature, which the
-release binaries have. An `--out` ending in `.mka` or `.mkv` writes the
+release binaries have. At 48 kHz, Rust covers 45–192 kbit/s per channel
+with 20, 40 or 60 ms frames and 52–192 with 10 ms frames and an LFE.
+Releases use libopus for substreams outside the native range.
+An `--out` ending in `.mka` or `.mkv` writes the
 sequence as the one `A_IAMF` track of a Matroska file, following the draft
 mapping proposed to the CELLAR working group; anything else is a standalone
 IAMF stream, which FFmpeg puts in MP4 with the line in
@@ -411,9 +416,9 @@ rendering table of iamf-rs and libiamf and the v2.0 object syntax read from
 libiamf's test vectors (BSD-3-Clause-Clear), and the Matroska mapping drafted
 in Omniphony (GPL-3.0) — is recorded file by file in
 [docs/provenance.md](docs/provenance.md), and [LEGAL.md](LEGAL.md) says which
-sources are open to this project and which are closed. libopus (BSD-3-Clause)
-is linked, not ported, and only in a build with the `opus` feature; the
-release binaries carry its licence beside the others.
+sources are open to this project and which are closed. `hz-opus` includes
+code adapted from libopus and opus1 (both BSD-3-Clause). Builds with the
+`libopus` feature also link libopus. Releases include both notices.
 
 **Patents.** The formats implemented here are covered by patents held by their
 format owners. Writing and distributing an independent implementation is

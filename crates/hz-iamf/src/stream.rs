@@ -268,7 +268,7 @@ impl From<flac::Unsupported> for Error {
     }
 }
 
-#[cfg(feature = "opus")]
+#[cfg(feature = "libopus")]
 impl From<opus::OpusError> for Error {
     fn from(e: opus::OpusError) -> Self {
         Self::Unsupported(e.to_string())
@@ -282,7 +282,7 @@ pub(crate) enum Coder {
     #[cfg(feature = "opus")]
     Opus {
         /// One per substream: Opus is stateful.
-        encoders: Vec<opus::Encoder>,
+        encoders: Vec<opus::StreamEncoder>,
         /// One substream's samples, interleaved and scaled to ±1.
         scratch: Vec<f32>,
     },
@@ -365,16 +365,23 @@ pub struct Writer<W: Write + Seek> {
 impl<W: Write + Seek> Writer<W> {
     /// Check `config` and write the descriptors: a standalone IA sequence.
     pub fn new(out: W, config: Config) -> Result<Self, Error> {
-        Self::open(out, config, None)
+        Self::open_with(config, None, || Ok(out))
     }
 
     /// Check `config` and start a Matroska file whose one track, `A_IAMF`,
     /// is the sequence; `writing_app` names what wrote it.
     pub fn matroska(out: W, config: Config, writing_app: &str) -> Result<Self, Error> {
-        Self::open(out, config, Some(writing_app))
+        Self::open_with(config, Some(writing_app), || Ok(out))
     }
 
-    fn open(mut out: W, config: Config, matroska: Option<&str>) -> Result<Self, Error> {
+    /// Validate the layout and initialise all encoders before opening the
+    /// output. Pass the writing application for Matroska or None for IAMF.
+    /// A rejected configuration never calls `create`.
+    pub fn open_with(
+        config: Config,
+        matroska: Option<&str>,
+        create: impl FnOnce() -> io::Result<W>,
+    ) -> Result<Self, Error> {
         let profile = profile(
             &config.elements,
             !config.presentation.gain_offsets.is_empty(),
@@ -423,6 +430,7 @@ impl<W: Write + Seek> Writer<W> {
         }
 
         let (descriptors, offsets) = descriptors(&config, profile, &coder, delay);
+        let mut out = create()?;
         let (framing, start) = match matroska {
             None => {
                 let start = out.stream_position()?;
@@ -879,7 +887,7 @@ pub(crate) fn code(
         #[cfg(feature = "opus")]
         Coder::Opus { encoders, scratch } => {
             opus_samples(scratch, carried, bits);
-            let packet = encoders[index].encode(scratch).map_err(io::Error::other)?;
+            let packet = encoders[index].encode(scratch)?;
             out.extend_from_slice(packet);
         }
     }
@@ -906,9 +914,9 @@ fn opus_coder(config: &Config, substreams: &[Substream], bitrate: u32) -> Result
             config.sample_rate
         )));
     }
-    if !opus::is_frame_size(config.frame) {
+    if !matches!(config.frame, 480 | 960 | 1920 | 2880) {
         return Err(Error::Unsupported(format!(
-            "{}-sample Opus frames; a packet is 120, 240, 480, 960, 1920 or 2880 samples",
+            "{}-sample Opus frames; IAMF needs 480, 960, 1920 or 2880 samples to cover the pre-skip",
             config.frame
         )));
     }
@@ -924,16 +932,21 @@ fn opus_coder(config: &Config, substreams: &[Substream], bitrate: u32) -> Result
         let rate = if lfe {
             bitrate / LFE_SHARE
         } else {
-            bitrate * substream.channels.len() as u32
+            bitrate
+                .checked_mul(substream.channels.len() as u32)
+                .ok_or_else(|| Error::Unsupported("Opus substream bitrate overflow".into()))?
         };
-        encoders.push(opus::Encoder::new(opus::Settings {
-            channels: substream.channels.len(),
-            bitrate: rate.max(MIN_SUBSTREAM_BITRATE),
-            lfe,
-        })?);
+        encoders.push(opus::StreamEncoder::new(
+            opus::Settings {
+                channels: substream.channels.len(),
+                bitrate: rate.max(MIN_SUBSTREAM_BITRATE),
+                lfe,
+            },
+            config.frame,
+        )?);
     }
     // Every substream trims the same pre-skip, so every encoder has to have
-    // the same delay; libopus's depends only on the rate and application.
+    // the same delay, regardless of which encoder handles it.
     let delay = encoders[0].lookahead();
     if encoders.iter().any(|e| e.lookahead() != delay) {
         return Err(Error::Unsupported(
@@ -949,9 +962,7 @@ fn opus_coder(config: &Config, substreams: &[Substream], bitrate: u32) -> Result
 #[cfg(not(feature = "opus"))]
 fn opus_coder(_: &Config, _: &[Substream], _: u32) -> Result<Coder, Error> {
     Err(Error::Unsupported(
-        "Opus; this build has no Opus encoder — build with the `opus` feature, which links \
-         libopus"
-            .into(),
+        "Opus; this build has no Opus encoder — build with the `opus` feature".into(),
     ))
 }
 
@@ -1423,6 +1434,116 @@ mod tests {
         assert_eq!(q(&tail[10..]), -23 * 256);
     }
 
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_selects_native_profiles_across_music_bitrates() {
+        for bitrate in [45_000, 48_000, 64_000, 95_000, 96_000, 97_000, 192_000] {
+            let config = Config {
+                frame: 960,
+                ..config(Codec::Opus { bitrate })
+            };
+            let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+            let Coding::Here(Coder::Opus { encoders, .. }) = writer.coding else {
+                panic!("expected Opus substreams");
+            };
+            assert_eq!(encoders.len(), 7);
+            assert!(
+                encoders
+                    .iter()
+                    .all(|e| matches!(e, opus::StreamEncoder::Native(_))),
+                "{bitrate}"
+            );
+        }
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn short_low_rate_lfe_requires_libopus() {
+        let config = Config {
+            frame: 480,
+            ..config(Codec::Opus { bitrate: 48_000 })
+        };
+        let mut opened = false;
+        let writer = Writer::open_with(config, None, || {
+            opened = true;
+            Ok(Cursor::new(Vec::new()))
+        });
+        assert_eq!(opened, cfg!(feature = "libopus"));
+        #[cfg(feature = "libopus")]
+        {
+            let writer = writer.unwrap();
+            let Coding::Here(Coder::Opus { encoders, .. }) = writer.coding else {
+                panic!("expected Opus substreams");
+            };
+            for (stream, encoder) in writer.substreams.iter().zip(encoders) {
+                assert_eq!(
+                    stream.lfe,
+                    matches!(encoder, opus::StreamEncoder::Libopus(_))
+                );
+            }
+        }
+        #[cfg(not(feature = "libopus"))]
+        {
+            let Err(Error::Unsupported(message)) = writer else {
+                panic!("expected an unsupported LFE allocation");
+            };
+            assert!(message.contains("LFE") && message.contains("--features libopus"));
+        }
+    }
+
+    /// Check complete 7.1.4 streams, including both trims and the flush unit.
+    #[cfg(feature = "libopus")]
+    #[test]
+    #[ignore = "requires the matching libopus 1.6.1 build (scripts/opus-packets.sh)"]
+    fn native_iamf_matches_libopus() {
+        for bitrate in [
+            32_000, 45_000, 48_000, 52_000, 64_000, 95_000, 96_000, 128_000, 192_000, 224_000,
+        ] {
+            for frame in [480, 960, 1920, 2880] {
+                let config = Config {
+                    frame,
+                    ..config(Codec::Opus { bitrate })
+                };
+                let native = Writer::new(Cursor::new(Vec::new()), config.clone()).unwrap();
+                let mut reference = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+                let Coding::Here(Coder::Opus { encoders, .. }) = &mut reference.coding else {
+                    panic!("expected Opus substreams");
+                };
+                for (slot, stream) in encoders.iter_mut().zip(&reference.substreams) {
+                    let channels = stream.channels.len();
+                    let encoder = opus::Encoder::new(opus::Settings {
+                        channels,
+                        bitrate: if stream.lfe {
+                            (bitrate / 4).max(12_000)
+                        } else {
+                            bitrate * channels as u32
+                        },
+                        lfe: stream.lfe,
+                    })
+                    .unwrap();
+                    assert_eq!(encoder.lookahead(), reference.delay);
+                    *slot = opus::StreamEncoder::Libopus(encoder);
+                }
+                let samples = programme(12, frame * 6 - 100);
+                let write = |mut writer: Writer<Cursor<Vec<u8>>>| {
+                    for unit in samples.chunks(frame * 12) {
+                        writer.push(unit, &[]).unwrap();
+                    }
+                    let levels = Loudness {
+                        integrated: -20.,
+                        digital_peak: -1.,
+                        true_peak: -1.,
+                    };
+                    writer.finish([levels; 2]).unwrap().into_inner()
+                };
+                assert!(
+                    write(native) == write(reference),
+                    "rate {bitrate}, frame size {frame}"
+                );
+            }
+        }
+    }
+
     /// Opus's timeline: the first unit trims the pre-skip off its start, the
     /// last trims whatever overhangs the programme off its end, and what is
     /// left is exactly the programme — whether it ends with room in its last
@@ -1747,7 +1868,12 @@ mod tests {
         #[allow(unused_mut)]
         let mut codecs = vec![Codec::Flac, Codec::Lpcm];
         #[cfg(feature = "opus")]
-        codecs.push(Codec::Opus { bitrate: 64_000 });
+        codecs.extend([
+            Codec::Opus { bitrate: 64_000 },
+            Codec::Opus { bitrate: 96_000 },
+        ]);
+        #[cfg(feature = "libopus")]
+        codecs.push(Codec::Opus { bitrate: 32_000 });
         let mut objects = vec![Element::Channels(LFE)];
         objects.extend(vec![object(PositionKind::Cart16); 19]);
         let loudness = Loudness {

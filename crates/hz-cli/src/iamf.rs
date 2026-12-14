@@ -114,7 +114,6 @@ pub(crate) fn open_presenting(
     elements: Vec<Element>,
     presentation: hz_iamf::Presentation,
 ) -> Result<Output> {
-    let out_file = File::create(&config.out).map_err(|e| Error::io(&config.out, e))?;
     let iamf_config = hz_iamf::Config {
         elements,
         codec: config.codec,
@@ -124,12 +123,10 @@ pub(crate) fn open_presenting(
         headphones: config.headphones,
         presentation,
     };
-    let out = BufWriter::new(out_file);
-    let writer = if crate::is_matroska(&config.out) {
-        Writer::matroska(out, iamf_config, "harlettizer")
-    } else {
-        Writer::new(out, iamf_config)
-    };
+    let matroska = crate::is_matroska(&config.out).then_some("harlettizer");
+    let writer = Writer::open_with(iamf_config, matroska, || {
+        File::create(&config.out).map(BufWriter::new)
+    });
     writer.map_err(|e| match e {
         hz_iamf::Error::Io(e) => Error::io(&config.out, e),
         hz_iamf::Error::Unsupported(what) => Error::unsupported(&config.out, what),
@@ -704,7 +701,24 @@ mod tests {
             ("voices-flac", Codec::Flac, 4096, Some(1), "iamf"),
         ];
         if cfg!(feature = "opus") {
-            let opus = Codec::Opus { bitrate: 64_000 };
+            let opus = Codec::Opus {
+                bitrate: OPUS_BITRATE * 1000,
+            };
+            cases.push((
+                "bed-opus-64",
+                Codec::Opus { bitrate: 64_000 },
+                DEFAULT_FRAME,
+                None,
+                "iamf",
+            ));
+            #[cfg(feature = "libopus")]
+            cases.push((
+                "bed-libopus",
+                Codec::Opus { bitrate: 32_000 },
+                DEFAULT_FRAME,
+                None,
+                "iamf",
+            ));
             cases.push(("bed-opus", opus, DEFAULT_FRAME, None, "mka"));
             cases.push(("objects-opus", opus, DEFAULT_FRAME, Some(0), "iamf"));
         }

@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "hz-core",
  "hz-matroska",
+ "hz-opus",
  "pkg-config",
  "symphonia-bundle-flac",
  "symphonia-core",
@@ -326,6 +327,10 @@ dependencies = [
  "hz-meta",
  "rayon",
 ]
+
+[[package]]
+name = "hz-opus"
+version = "0.1.0"
 
 [[package]]
 name = "hz-programme"
