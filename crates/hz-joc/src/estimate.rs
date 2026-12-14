@@ -397,12 +397,24 @@ impl Estimator {
         // neighbours' mixes too, and a short flat one chases transients.
         let start = FRAME + DELAY / 2 - FRAME / 2;
         let (window_root, basis_out) = (&self.window_root, &self.basis_out);
-        chunks_mut!(self.weighted, wide(n * BANDS))
-            .zip(each!(window_root))
+        // Transpose a few samples at a time so that each input slice
+        // is visited once per group. Leave the padding columns untouched.
+        const ROWS: usize = 8;
+        const _: () = assert!(FRAME.is_multiple_of(ROWS) && BANDS.is_multiple_of(4));
+        let stride = wide(n * BANDS);
+        chunks_mut!(self.weighted, ROWS * stride)
+            .zip(chunks!(window_root, ROWS))
             .enumerate()
-            .for_each(|(t, (row, &root))| {
-                for (w, basis) in row.iter_mut().zip(basis_out) {
-                    *w = root * f64::from(basis[start + t]);
+            .for_each(|(group, (rows, roots))| {
+                let t = start + group * ROWS;
+                for (col, columns) in basis_out.chunks_exact(4).enumerate() {
+                    let [a, b, c, d] = std::array::from_fn(|i| &columns[i][t..t + ROWS]);
+                    for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
+                        let root = roots[i];
+                        row[4 * col..4 * col + 4].copy_from_slice(
+                            &[a[i], b[i], c[i], d[i]].map(|x| root * f64::from(x)),
+                        );
+                    }
                 }
             });
         synthesis_system(
@@ -2186,6 +2198,28 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_rows_match_the_individual_basis_samples() {
+        let start = FRAME + DELAY / 2 - FRAME / 2;
+        for config in [0, 1] {
+            let mut estimator = Estimator::new(1, config);
+            for (col, basis) in estimator.basis_out.iter_mut().enumerate() {
+                for (i, x) in basis.iter_mut().enumerate() {
+                    *x = ((col * FRAME + i) as f32 * 0.0001).sin();
+                }
+            }
+            estimator.estimate_by_synthesis(&[false]);
+            let columns = estimator.channels * BANDS;
+            for (t, row) in estimator.weighted.chunks_exact(wide(columns)).enumerate() {
+                for (value, basis) in row.iter().zip(&estimator.basis_out) {
+                    let expected = estimator.window_root[t] * f64::from(basis[start + t]);
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+                assert!(row[columns..].iter().all(|&x| x == 0.0));
             }
         }
     }
