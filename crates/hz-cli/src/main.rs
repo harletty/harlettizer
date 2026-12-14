@@ -468,8 +468,10 @@ enum Command {
         bitrate: Option<u32>,
 
         /// Opus only. Group 1 to 16 temporal units per worker dispatch.
-        /// Values above 1 buffer up to two groups before writing.
-        #[arg(long, value_name = "UNITS", value_parser = clap::value_parser!(u8).range(1..=16))]
+        /// The default of 2 buffers up to four units. Use 1 to wait for
+        /// each unit to be written before submitting the next.
+        #[arg(long, value_name = "UNITS", value_parser = clap::value_parser!(u8).range(1..=16),
+              default_value_if("codec", "opus", "2"))]
         opus_batch: Option<u8>,
 
         /// Samples per channel in one temporal unit. The default gives
@@ -1096,6 +1098,34 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iamf_batches_only_opus_by_default() {
+        let batch = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["harlettizer", "iamf", "input.wav", "--out", "output.iamf"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )?;
+            let Command::Iamf { opus_batch, .. } = cli.command else {
+                unreachable!()
+            };
+            Ok::<_, clap::Error>(opus_batch)
+        };
+        assert_eq!(batch(&[]).unwrap(), None);
+        assert_eq!(batch(&["--codec", "lpcm"]).unwrap(), None);
+        assert_eq!(batch(&["--codec", "opus"]).unwrap(), Some(2));
+        assert_eq!(batch(&["--objects", "--codec", "opus"]).unwrap(), Some(2));
+        for n in ["1", "16"] {
+            assert_eq!(
+                batch(&["--codec", "opus", "--opus-batch", n]).unwrap(),
+                Some(n.parse().unwrap())
+            );
+        }
+        for n in ["0", "17"] {
+            assert!(batch(&["--codec", "opus", "--opus-batch", n]).is_err());
+        }
+    }
 
     #[test]
     fn iamf_frame_size_defaults_to_960_and_respects_overrides() {
