@@ -1,5 +1,9 @@
 # Encoder performance, eighth pass
 
+> **Follow-up.** These figures describe the initial build. See the
+> [stereo regression investigation](encoder-eighth-regression.md) for
+> the cause, the fix and updated measurements across all 14 modes.
+
 Candidate `dc1fc0d` saved **3.2%** and **3.1%** of total CPU time across
 14 CLI modes compared with the [seventh pass](encoder-seventh-pass.md)
 at `1a4a885`. Throughput rose by **0.9%** and **0.7%**. The seven modes
