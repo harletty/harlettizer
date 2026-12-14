@@ -106,7 +106,7 @@ pub(crate) fn predict(vq: usize, input: &[i32]) -> i32 {
 pub struct Adpcm {
     /// `premultiplied_coeffs`: `a_j · a_k` for `j ≤ k`, doubled off the
     /// diagonal.
-    premultiplied: Box<[[i32; 10]; 4096]>,
+    pub(crate) premultiplied: Box<[[i32; 10]; 4096]>,
 }
 
 impl Default for Adpcm {
@@ -156,16 +156,7 @@ impl Adpcm {
             input_buffer2[i] = norm(i64::from(x), shift_bits);
         }
         let vq = self.find_best_filter(&input_buffer2);
-        // FFmpeg's gain is unsigned there, so a prediction without error —
-        // a silent subband — reads as an infinite gain and is taken.
-        let gain = prediction_gain(vq, &input_buffer, diff) as u64;
-        if gain < 10 {
-            return None;
-        }
-        for d in diff.iter_mut() {
-            *d <<= 7;
-        }
-        Some(vq as u16)
+        evaluate(vq, &input_buffer, diff)
     }
 
     /// `find_best_filter`: the codebook entry with the least prediction
@@ -432,4 +423,21 @@ mod tests {
             .expect("the search ends");
         assert!(panicked, "the search panics");
     }
+}
+
+pub(crate) fn evaluate(
+    vq: usize,
+    input_buffer: &[i32; LEN + ADPCM_COEFFS],
+    diff: &mut [i32; LEN],
+) -> Option<u16> {
+    // FFmpeg's gain is unsigned there, so a prediction without error —
+    // a silent subband — reads as an infinite gain and is taken.
+    let gain = prediction_gain(vq, input_buffer, diff) as u64;
+    if gain < 10 {
+        return None;
+    }
+    for d in diff.iter_mut() {
+        *d <<= 7;
+    }
+    Some(vq as u16)
 }

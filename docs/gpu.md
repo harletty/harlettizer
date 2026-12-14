@@ -81,7 +81,12 @@ features. The CLI enables the selected backend for all three together.
   reconstruct the choice from the saved training samples in that case.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
-* DTS batches core masking calculations. The CPU still encodes frames.
+* DTS batches core masking calculations. With `dts --adpcm` the device also
+  evaluates 4096 predictors per band on a separate stream and returns 160
+  indices per 5.1 core frame (640 bytes). Equal scores favour the lower
+  index. The CPU tests the prediction gain, allocates bits and reconstructs
+  the history for the next frame. That dependency requires one completion
+  per frame on the ADPCM path. XLL stays on the CPU.
 * JOC overlaps QMF and fitting calculations with the CPU. Stepped fits
   can fetch the synthesis basis on demand. Plain AC-3 and E-AC-3 without
   JOC do not accept this option.

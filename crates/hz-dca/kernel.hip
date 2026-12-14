@@ -229,3 +229,98 @@ extern "C" bool hz_start(Context *c, const int *p, int n) {
 extern "C" bool hz_wait(Context *c, int *o, int n) {
   return n > 0 && n <= c->cap && c->io.finish(o, n * 128);
 }
+
+// Port of src/adpcm.rs, libavcodec/dcaadpcm.c, dcaadpcm.h
+// Copyright (C) 2017 Daniil Cherednik, LGPL-2.1-or-later.
+// Applied under GPL-3.0-or-later, see docs/provenance.md.
+namespace {
+struct PredictorSearch {
+  Transfer io;
+  int *coeff{}, *input{}, *index{};
+};
+// One block per band. The 15 distinct autocorrelations are shared by all
+// 4096 candidates. The 12 low bits preserve the first index on a tie.
+__global__ void predictors(const int *coeff, const int *input, int *index) {
+  const int b = blockIdx.x, id = threadIdx.x;
+  __shared__ long long corr[15];
+  __shared__ int x[20], shift;
+  __shared__ unsigned long long scores[256];
+  input += 20 * b;
+  if (!id) {
+    unsigned used = 1;
+    for (int i = 0; i < 20; i++)
+      used |= input[i] < 0 ? 0u - unsigned(input[i]) : unsigned(input[i]);
+    shift = max(0, 20 - __clz(used));
+  }
+  __syncthreads();
+  if (id < 20)
+    x[id] = shift ? int(((long long)input[id] + (1LL << (shift - 1))) >> shift)
+                  : input[id];
+  __syncthreads();
+  if (id < 15) {
+    int i = 0, j = id;
+    while (j >= 5 - i) {
+      j -= 5 - i;
+      i++;
+    }
+    j += i;
+    long long v = 0;
+#pragma unroll
+    for (int n = 0; n < 16; n++)
+      v += (long long)x[4 + n - i] * x[4 + n - j];
+    corr[id] = v;
+  }
+  __syncthreads();
+  unsigned long long best = ~0ULL;
+  for (int k = id; k < 4096; k += 256) {
+    long long p = 0, q = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+      p += corr[1 + i] * coeff[i * 4096 + k];
+#pragma unroll
+    for (int i = 0; i < 10; i++)
+      q += corr[5 + i] * coeff[(i + 4) * 4096 + k];
+    long long e =
+        corr[0] - 2LL * int((p + 4096) >> 13) + int((q + (1LL << 25)) >> 26);
+    unsigned long long key = ((unsigned long long)(e < 0 ? -e : e) << 12) | k;
+    best = best < key ? best : key;
+  }
+  scores[id] = best;
+  for (int w = 128; w; w >>= 1) {
+    __syncthreads();
+    if (id < w && scores[id + w] < scores[id])
+      scores[id] = scores[id + w];
+  }
+  if (!id)
+    index[b] = scores[0] & 4095;
+}
+} // namespace
+extern "C" bool pred_new(PredictorSearch **out, const int *coeff) {
+  auto p = new (std::nothrow) PredictorSearch;
+  *out = p;
+  if (!p || !p->io.init(160 * 20 * 4, 160 * 4))
+    return false;
+  CHECK(hipMalloc(&p->input, 160 * 20 * 4));
+  CHECK(hipMalloc(&p->index, 160 * 4));
+  CHECK(hipMalloc(&p->coeff, 14 * 4096 * 4));
+  return upload_table(p->coeff, coeff, 14 * 4096 * 4, p->io.stream);
+}
+extern "C" bool pred_run(PredictorSearch *p, const int *x, int *index) {
+  if (!p->io.send(p->input, x, 160 * 20 * 4))
+    return false;
+  predictors<<<160, 256, 0, p->io.stream>>>(p->coeff, p->input, p->index);
+  CHECK(hipGetLastError());
+  return p->io.receive(p->index, 160 * 4) && p->io.finish(index, 160 * 4);
+}
+extern "C" void pred_free(PredictorSearch *p) {
+  if (!p)
+    return;
+  p->io.close();
+  if (p->input)
+    (void)hipFree(p->input);
+  if (p->index)
+    (void)hipFree(p->index);
+  if (p->coeff)
+    (void)hipFree(p->coeff);
+  delete p;
+}

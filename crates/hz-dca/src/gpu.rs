@@ -117,3 +117,76 @@ impl Drop for Gpu {
         );
     }
 }
+
+unsafe extern "C" {
+    fn pred_new(p: *mut *mut c_void, table: *const i32) -> bool;
+    fn pred_run(p: *mut c_void, input: *const i32, index: *mut i32) -> bool;
+    fn pred_free(p: *mut c_void);
+}
+// This stream overlaps the independent mask analysis. Search one
+// frame at a time: the next frame needs the four reconstructed samples
+// that the CPU will produce after allocating and quantising this frame.
+pub(super) struct Predictors {
+    p: *mut c_void,
+    verify: bool,
+}
+// SAFETY: the core thread owns and synchronously drains this private stream.
+unsafe impl Send for Predictors {}
+impl Drop for Predictors {
+    fn drop(&mut self) {
+        unsafe { pred_free(self.p) }
+    }
+}
+impl Encoder {
+    pub(crate) fn enable_predictors(&mut self, verify: bool) -> Option<()> {
+        let Some(adpcm) = &self.adpcm else {
+            return Some(());
+        };
+        if self.state.fullband_channels != 5 {
+            return None;
+        }
+        let mut table = vec![0i32; 4096 * 14];
+        for (i, row) in crate::tables::ADPCM_VB.iter().enumerate() {
+            for j in 0..4 {
+                table[j * 4096 + i] = i32::from(row[j]);
+            }
+            for j in 0..10 {
+                table[(4 + j) * 4096 + i] = adpcm.premultiplied[i][j];
+            }
+        }
+        let mut search = Predictors {
+            p: std::ptr::null_mut(),
+            verify,
+        };
+        // SAFETY: the 14 coefficient planes are uploaded synchronously.
+        if !unsafe { pred_new(&mut search.p, table.as_ptr()) } {
+            return None;
+        }
+        self.predictors = Some(search);
+        Some(())
+    }
+}
+impl Predictors {
+    pub(super) fn search(
+        &mut self,
+        inputs: &[[[i32; 20]; 32]],
+        found: &mut [crate::adpcm::Found],
+        adpcm: &crate::adpcm::Adpcm,
+    ) {
+        let mut index = [0i32; 160];
+        assert_eq!(found.len(), 160);
+        assert!(inputs.len() >= 5);
+        // SAFETY: contiguous arrays of 160 bands. Both copies complete here.
+        assert!(unsafe { pred_run(self.p, inputs.as_ptr().cast(), index.as_mut_ptr()) });
+        for ((band, slot), i) in inputs.iter().flatten().zip(found).zip(index) {
+            assert!((0..4096).contains(&i));
+            let scaled = band.map(|v| crate::adpcm::norm(i64::from(v), 7));
+            slot.0 = crate::adpcm::evaluate(i as usize, &scaled, &mut slot.1);
+            if self.verify {
+                let mut diff = [0; 16];
+                assert_eq!(slot.0, adpcm.subband_analysis(band, &mut diff));
+                assert_eq!(slot.1, diff);
+            }
+        }
+    }
+}
