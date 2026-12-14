@@ -832,6 +832,27 @@ fn opus_samples(scratch: &mut Vec<f32>, carried: &[&[i32]], bits: u32) {
     }
 }
 
+/// Append a mono or coupled frame with a fixed number of bytes per sample.
+fn lpcm_samples<const N: usize>(
+    out: &mut Vec<u8>,
+    carried: &[&[i32]],
+    bytes: impl Fn(i32) -> [u8; N],
+) {
+    match carried {
+        [mono] => out.extend(mono.iter().flat_map(|&x| bytes(x))),
+        [left, right] => {
+            assert_eq!(left.len(), right.len());
+            out.extend(
+                left.iter()
+                    .zip(*right)
+                    .flat_map(|(&l, &r)| [bytes(l), bytes(r)])
+                    .flatten(),
+            );
+        }
+        _ => unreachable!("a substream carries one channel or a pair"),
+    }
+}
+
 /// Code one substream's frame, `number`, appending it to `out`. `carried`
 /// is its channels, a frame each; `index` is its encoder among `coder`'s
 /// for a codec that keeps one a substream.
@@ -844,17 +865,16 @@ pub(crate) fn code(
     bits: u32,
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let frame = carried[0].len();
     match coder {
-        Coder::Lpcm => {
-            let width = bits as usize / 8;
-            for i in 0..frame {
-                for channel in carried {
-                    let bytes = channel[i].to_le_bytes();
-                    out.extend_from_slice(&bytes[..width]);
-                }
-            }
-        }
+        Coder::Lpcm => match bits {
+            16 => lpcm_samples(out, carried, |x| (x as i16).to_le_bytes()),
+            24 => lpcm_samples(out, carried, |x| {
+                let [a, b, c, _] = x.to_le_bytes();
+                [a, b, c]
+            }),
+            32 => lpcm_samples(out, carried, i32::to_le_bytes),
+            _ => unreachable!("LPCM depth checked when opening the stream"),
+        },
         Coder::Flac(encoder) => out.extend_from_slice(encoder.encode(number, carried)),
         #[cfg(feature = "opus")]
         Coder::Opus { encoders, scratch } => {
@@ -1231,6 +1251,37 @@ mod tests {
             frame: 256,
             headphones: Headphones::Stereo,
             presentation: Presentation::default(),
+        }
+    }
+
+    #[test]
+    fn lpcm_appends_interleaved_low_bytes_at_every_depth() {
+        let left = [
+            i32::MIN,
+            -8388608,
+            -32768,
+            -1,
+            0,
+            1,
+            32767,
+            8388607,
+            i32::MAX,
+        ];
+        let right = left.map(|x| !x);
+        let channels = [&left[..], &right[..]];
+        for count in [1, 2] {
+            let carried = &channels[..count];
+            for bits in [16, 24, 32] {
+                let mut expected = vec![0x42];
+                for i in 0..left.len() {
+                    for channel in carried {
+                        expected.extend_from_slice(&channel[i].to_le_bytes()[..bits as usize / 8]);
+                    }
+                }
+                let mut out = vec![0x42];
+                code(&mut Coder::Lpcm, 0, carried, 0, bits, &mut out).unwrap();
+                assert_eq!(out, expected);
+            }
         }
     }
 
