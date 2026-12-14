@@ -52,7 +52,7 @@ It checks the archive SHA-256, builds temporary shared libraries under
 the Cargo target directory and runs the live tests against each build.
 
 ```sh
-cargo test --locked -p hz-opus
+cargo test --locked -p hz-opus --features scalar
 bash scripts/opus-packets.sh /path/to/opus-1.6.1.tar.gz
 ```
 
@@ -63,9 +63,11 @@ fused operations in AVX2 correlation. The Rust and C encoders use the same
 CPU for each comparison. Other builds can produce different bytes even at
 the same version. In particular, the CachyOS znver4 package differs on this
 corpus. The live comparison runs in a separate CI job.
-It includes the changing-duration mono noise sequence with seed 17, whose
-960-sample packet differed between hosts. The fixed mono fingerprint uses
-seed 13. Local live tests are opt-in so an arbitrary system library cannot
+The changing-duration noise test uses seed 17. We pin exact fingerprints
+for the scalar encoder. The dispatched x86 build also checks lengths and
+final ranges against the fixture, but its mono and stereo payloads can
+vary across hosts. The live test checks every byte against the reference
+running on the same CPU. Local live tests are opt-in so an arbitrary system library cannot
 be mistaken for either reference. To check a local library explicitly, run
 
 ```sh

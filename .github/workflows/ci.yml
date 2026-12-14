@@ -38,6 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check portable packet fingerprints
+        run: cargo test --locked -p hz-opus --features scalar --test packets
       - name: Compare native packets and IAMF files with libopus 1.6.1
         run: |
           archive="$RUNNER_TEMP/opus-1.6.1.tar.gz"
