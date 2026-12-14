@@ -885,6 +885,46 @@ fn rice_search_matches_every_legal_parameter_including_ties() {
 }
 
 #[test]
+fn rice_prices_agree_at_the_narrow_sum_limit() {
+    let limit = (u32::MAX / MAX_QUOTIENT) as usize;
+    for len in [limit, limit + 1] {
+        let mut run = vec![3; len];
+        for peak in [3, MAX_QUOTIENT, MAX_QUOTIENT + 1] {
+            run[0] = peak;
+            let expected = (0..=15)
+                .filter(|&k| rice_fits(&run, k))
+                .map(|k| (k, rice_bits(&run, k)))
+                .min_by_key(|&(_, bits)| bits);
+            assert_eq!(best_rice(&run, 15), expected);
+        }
+    }
+}
+
+#[test]
+fn adaptive_codes_keep_the_sign_at_both_limits() {
+    let x = [i32::MIN, i32::MAX, -1, 0, 1].repeat(15);
+    let mut codes = vec![0; x.len()];
+    for tap in [0, 1 << 16, -(1 << 15)] {
+        let mut expected = x.clone();
+        for n in 1..x.len() {
+            let sum = i64::from(tap) * i64::from(x[n - 1]);
+            let prediction = ((sum + (1 << 15)) >> 16) as i32;
+            expected[n] = x[n].wrapping_add(clip23(prediction));
+        }
+        adaptive_codes(&x, &[tap], &mut codes).unwrap();
+        assert!(
+            codes
+                .iter()
+                .copied()
+                .map(unzigzag)
+                .eq(expected.iter().copied())
+        );
+        adaptive_batch(&x, &[tap], &mut codes).unwrap();
+        assert!(codes.iter().copied().map(unzigzag).eq(expected));
+    }
+}
+
+#[test]
 fn prediction_limits_hold_across_partial_and_overlapping_groups() {
     // At 2^22, a coefficient of 2^25 predicts 2^31 before clipping.
     let edge = 1 << 25;
@@ -899,7 +939,7 @@ fn prediction_limits_hold_across_partial_and_overlapping_groups() {
                 (-edge - 1, false),
             ] {
                 let mut out = vec![0; len];
-                assert_eq!(adaptive_residual(&x, &[tap], &mut out).is_some(), fits);
+                assert_eq!(adaptive_codes(&x, &[tap], &mut out).is_some(), fits);
                 assert_eq!(adaptive_batch(&x, &[tap], &mut out).is_some(), fits);
             }
             x[at] = 0;
@@ -916,7 +956,7 @@ fn paired_predictions_keep_lane_order_and_overflow() {
         for i in 0..len - 1 {
             for tap in [1 << 25, -(1 << 25) - 1] {
                 x[i] = 1 << 22;
-                assert_eq!(adaptive_residual(&x, &[tap], &mut output), None);
+                assert_eq!(adaptive_codes(&x, &[tap], &mut output), None);
             }
             x[i] = 0;
         }
@@ -925,13 +965,10 @@ fn paired_predictions_keep_lane_order_and_overflow() {
             *sample = 2 * i as i32 - 51;
         }
         let mut got = vec![0; len + 2];
-        assert_eq!(
-            adaptive_residual(&x, &[1 << 15], &mut got[1..=len]),
-            Some(())
-        );
-        assert_eq!((got[0], got[1], got[len + 1]), (0, x[0], 0));
+        assert_eq!(adaptive_codes(&x, &[1 << 15], &mut got[1..=len]), Some(()));
+        assert_eq!((got[0], got[1], got[len + 1]), (0, zigzag(x[0]), 0));
         for i in 1..len {
-            assert_eq!(got[i + 1], x[i] + ((x[i - 1] + 1) >> 1));
+            assert_eq!(unzigzag(got[i + 1]), x[i] + ((x[i - 1] + 1) >> 1));
         }
     }
 }
@@ -948,7 +985,7 @@ fn grouped_prediction_matches_each_scalar_sum() {
         for scale in [1, 128] {
             let coeff: Vec<_> = (0..order).map(|_| next() / scale).collect();
             let mut got = vec![0; x.len()];
-            let result = adaptive_residual(&x, &coeff, &mut got);
+            let result = adaptive_codes(&x, &coeff, &mut got);
             let mut expected = x.clone();
             let mut valid = Some(());
             for n in order..x.len() {
@@ -967,8 +1004,8 @@ fn grouped_prediction_matches_each_scalar_sum() {
             assert_eq!(adaptive_batch(&x, &coeff, &mut portable), valid);
             assert_eq!(result, valid);
             if valid.is_some() {
-                assert_eq!(got, expected);
-                assert_eq!(portable, expected);
+                assert!(got.into_iter().map(unzigzag).eq(expected.iter().copied()));
+                assert!(portable.into_iter().map(unzigzag).eq(expected));
             }
         }
     }
