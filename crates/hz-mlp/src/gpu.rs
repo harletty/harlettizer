@@ -101,7 +101,8 @@ impl Drop for Slot {
             return;
         }
         eprintln!(
-            "HIP MLP units={} trials={} submissions={} blocked={} wait={:?} paths={} retries={} peak={} returned={} entropy={} packed={} misses={}",
+            "{} MLP units={} trials={} submissions={} blocked={} wait={:?} paths={} retries={} peak={} returned={} entropy={} packed={} misses={}",
+            env!("HZ_BACKEND"),
             self.count,
             self.trials,
             self.submissions,
@@ -285,7 +286,7 @@ impl Pool {
                     *mode = filter::pick_second(&plane, None, filter::Effort::Full, 0);
                 }
             }
-            eprintln!("HIP MLP fragmented batch, CPU fallback");
+            eprintln!("GPU MLP fragmented batch, CPU fallback");
             return None;
         }
         let selected = &self.slots[self.next];

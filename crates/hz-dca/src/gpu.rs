@@ -81,7 +81,7 @@ impl Gpu {
         // SAFETY: n complete input frames, synchronously staged in pinned memory.
         assert!(
             unsafe { hz_start(self.ptr, self.input.as_ptr(), n as i32) },
-            "HIP DTS submit"
+            "GPU DTS submit"
         );
         self.n = n;
     }
@@ -89,7 +89,7 @@ impl Gpu {
         let t = Instant::now();
         assert!(
             unsafe { hz_wait(self.ptr, self.output.as_mut_ptr().cast(), self.n as i32) },
-            "HIP DTS readback"
+            "GPU DTS readback"
         );
         self.waited += t.elapsed();
         self.frames += self.n;
@@ -109,8 +109,11 @@ impl Drop for Gpu {
             return;
         }
         eprintln!(
-            "HIP DTS frames={} wait={:?} verify={}",
-            self.frames, self.waited, self.verify
+            "{} DTS frames={} wait={:?} verify={}",
+            env!("HZ_BACKEND"),
+            self.frames,
+            self.waited,
+            self.verify
         );
     }
 }

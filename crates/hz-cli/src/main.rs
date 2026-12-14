@@ -50,7 +50,7 @@ struct Cli {
 // Keep the parser present on CPU-only builds for an actionable error.
 #[derive(Debug, Clone, Copy, Default, clap::Args)]
 struct Acceleration {
-    /// Explicit GPU backend for this encode (hip). AC-3 requires --eac3 --joc.
+    /// Explicit GPU backend for this encode (hip or cuda). AC-3 requires --eac3 --joc.
     #[arg(long, value_name="BACKEND", value_parser=parse_backend)]
     gpu: Option<Backend>,
     /// Compare intermediate GPU results with the CPU (slow).
@@ -62,6 +62,8 @@ struct Acceleration {
 enum Backend {
     #[cfg(feature = "hip")]
     Hip,
+    #[cfg(feature = "cuda")]
+    Cuda,
 }
 
 fn parse_backend(name: &str) -> Result<Backend, String> {
@@ -70,9 +72,11 @@ fn parse_backend(name: &str) -> Result<Backend, String> {
         "hip" => Ok(Backend::Hip),
         #[cfg(not(feature = "hip"))]
         "hip" => Err("HIP was not compiled in. Rebuild hz-cli with --features hip".into()),
-        _ => Err(format!(
-            "unknown GPU backend '{name}' (supported option: hip)"
-        )),
+        #[cfg(feature = "cuda")]
+        "cuda" => Ok(Backend::Cuda),
+        #[cfg(not(feature = "cuda"))]
+        "cuda" => Err("CUDA was not compiled in. Rebuild hz-cli with --features cuda".into()),
+        _ => Err(format!("unknown GPU backend '{name}' (choose hip or cuda)")),
     }
 }
 
@@ -1118,15 +1122,18 @@ mod gpu_args {
         assert_eq!(request(parse(&[]).unwrap()), None);
         assert!(parse(&["--gpu-verify"]).is_err());
         assert!(parse(&["--gpu", "unsupported"]).is_err());
-        #[cfg(hz_gpu)]
-        {
-            assert_eq!(request(parse(&["--gpu", "hip"]).unwrap()), Some(false));
-            assert_eq!(
-                request(parse(&["--gpu", "hip", "--gpu-verify"]).unwrap()),
-                Some(true)
-            );
+        for (backend, enabled) in [
+            ("cuda", cfg!(feature = "cuda")),
+            ("hip", cfg!(feature = "hip")),
+        ] {
+            let normal = parse(&["--gpu", backend]);
+            let checked = parse(&["--gpu", backend, "--gpu-verify"]);
+            if enabled {
+                assert_eq!(request(normal.unwrap()), Some(false));
+                assert_eq!(request(checked.unwrap()), Some(true));
+            } else {
+                assert!(normal.is_err() && checked.is_err());
+            }
         }
-        #[cfg(not(hz_gpu))]
-        assert!(parse(&["--gpu", "hip"]).is_err());
     }
 }

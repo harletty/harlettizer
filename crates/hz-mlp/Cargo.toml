@@ -26,3 +26,4 @@ parallel = ["dep:rayon"]
 
 # Optional offline acceleration. The default build needs no GPU SDK.
 hip = []
+cuda = []

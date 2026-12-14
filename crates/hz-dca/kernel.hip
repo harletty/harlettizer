@@ -197,9 +197,10 @@ extern "C" bool hz_new(Context **ptr, const int *auf, const int *add,
   if (!c->io.init(cap * 12288, cap * 128))
     return false;
   CHECK(hipMalloc(&c->pcm, (1 + cap) * 12288));
-  CHECK(hipMemset(c->pcm, 0, 12288));
+  CHECK(hipMemsetAsync(c->pcm, 0, 12288, c->io.stream));
   CHECK(hipMalloc(&c->t, sizeof tables));
-  CHECK(hipMemcpy(c->t, &tables, sizeof tables, hipMemcpyHostToDevice));
+  if (!upload_table(c->t, &tables, sizeof tables, c->io.stream))
+    return false;
   CHECK(hipMalloc(&c->power, cap * 10240));
   CHECK(hipMalloc(&c->den, cap * 1000));
   CHECK(hipMalloc(&c->u, cap * 10240));

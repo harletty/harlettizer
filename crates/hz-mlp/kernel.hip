@@ -355,7 +355,7 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
   int cap = 0;
 
   // A failed path leaves its counter zero. Never read partially written
-  // results. The optional prefix limit exercises the host recovery path.
+  // results.
 
   const int end = trial ? 44 : units;
   unsigned total = 0;
@@ -783,7 +783,7 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
       b = channels * capacity_per_channel * sizeof(Fit);
   if (!layout || !books || layout[0] <= 0 || channels % layout[0] ||
       layout[1] < 1 || layout[1] > 4 ||
-      !c->io.init(a, channels * 128 * capacity_words * sizeof(unsigned)))
+      !c->io.init(a, channels * 128 * capacity_words * sizeof(unsigned), true))
     return false;
   CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
   c->layout.channels = layout[0];
@@ -793,8 +793,8 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipHostGetDevicePointer((void **)&c->mapped, c->io.host_out, 0));
   CHECK(hipMalloc(&c->codes, channels * 128 * 43 * sizeof(unsigned)));
   CHECK(hipMalloc(&c->books, 54 * sizeof(unsigned)));
-  CHECK(
-      hipMemcpy(c->books, books, 54 * sizeof(unsigned), hipMemcpyHostToDevice));
+  if (!upload_table(c->books, books, 54 * sizeof(unsigned), c->io.stream))
+    return false;
   CHECK(hipMalloc(&c->data, a));
   CHECK(hipMalloc(&c->dest, b));
   CHECK(hipMalloc(&c->picks, channels * 128 * sizeof(Pick)));
@@ -804,8 +804,9 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipMalloc(&c->seed, channels * sizeof(Fit)));
   CHECK(hipMalloc(&c->costs, channels * 5 * 2 * sizeof(unsigned)));
   CHECK(hipMalloc(&c->win, (1104 + 14 * 552) * sizeof(double)));
-  CHECK(hipMemcpy(c->win, w, (1104 + 14 * 552) * sizeof(double),
-                  hipMemcpyHostToDevice));
+  if (!upload_table(c->win, w, (1104 + 14 * 552) * sizeof(double),
+                    c->io.stream))
+    return false;
   return true;
 }
 extern "C" bool lpc_start(Lpc *c, int units, const int *data, int channels) {
