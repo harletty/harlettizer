@@ -617,16 +617,18 @@ than cores: a 7.1.4 bed's seven substreams take seven on seven cores or
 more. A coupled pair counts for two mono substreams when they are shared
 out. LPCM stays on one thread: copying samples is no work to share.
 
-For offline Opus encoding, `--opus-batch 2` sends two consecutive units to
-each worker together. The writer can fill a second group while the workers
-encode the first. Each encoder sees its own samples in order and the writer
-keeps the trim and position blocks with their original unit. Neither the
-packet duration nor the pre-skip changes.
+The CLI defaults to `--opus-batch 2` for Opus, both for a 7.1.4 bed and with
+`--objects`. Each worker receives two consecutive units together. The writer
+can fill a second group while the workers encode the first. Each encoder
+sees its own samples in order and the writer keeps the trim and position
+blocks with their original unit. Neither the packet duration nor the
+pre-skip changes.
 
-The option takes 1 to 16 units per group. The default is 1, which waits for
-each unit to be written. With larger groups the writer can buffer up to two
-groups before emitting the first packets, so an output failure can surface
-later. The last group may be short. The writer drains queued units before
+The option takes 1 to 16 units per group. Use `--opus-batch 1` to wait for
+each unit to be written, as the library’s `Writer::with_threads` still does.
+Above 1, the writer can buffer two groups (four units by default) before
+emitting the first packets, so an output failure can surface later. The
+last group may be short. The writer drains queued units before
 finalising the sequence or reporting an input failure. With a single
 substream or one coding thread the writer stays synchronous.
 
