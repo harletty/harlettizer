@@ -470,15 +470,6 @@ mod tests {
         assert_eq!(fitted.orders, 0, "there is nothing to predict");
     }
 
-    /// The quantiser has to spend the precision it is given: a predictor
-    /// rounded into a field it barely uses has lost the detail the field was
-    /// there to carry.
-    ///
-    /// Stated as "no larger shift would have been legal", which is the actual
-    /// property. Asking instead that the field always come out nearly full is
-    /// asking for something the format cannot always give: the shift has four
-    /// bits, so a coefficient far below one runs out of shift before it runs
-    /// out of field, and there is nothing to be done about that.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn hardware_rounding_matches_portable_with_carried_error() {
@@ -505,6 +496,15 @@ mod tests {
         }
     }
 
+    /// The quantiser has to spend the precision it is given: a predictor
+    /// rounded into a field it barely uses has lost the detail the field was
+    /// there to carry.
+    ///
+    /// Stated as "no larger shift would have been legal", which is the actual
+    /// property. Asking instead that the field always come out nearly full is
+    /// asking for something the format cannot always give: the shift has four
+    /// bits, so a coefficient far below one runs out of shift before it runs
+    /// out of field, and there is nothing to be done about that.
     #[test]
     fn quantising_spends_the_precision_it_is_given() {
         for scale in [0.002, 0.02, 0.2, 1.0, 1.8] {
