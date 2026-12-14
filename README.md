@@ -10,7 +10,7 @@ master rendered to a 7.1.4 bed that today's IAMF players decode, or carried as
 IAMF v2.0 objects, coded as FLAC, LPCM or Opus, as a standalone stream or in
 Matroska.
 
-Pure Rust, headless, GPL-3.0-or-later.
+Pure Rust by default, headless, GPL-3.0-or-later.
 
 ```bash
 harlettizer convert programme.atmos programme_adm.wav                  # master set -> ADM BW64
@@ -106,11 +106,16 @@ cargo build --release -p hz-cli
 ./target/release/harlettizer --help
 ```
 
-Rust 1.87 or later. Pure Rust: no C toolchain, no vendor SDK, no git
-dependency. Add `--features opus` for the [Rust CELT encoder](docs/opus.md).
-This includes 48 kHz Opus at the default 96 kbit/s per channel without a
-system codec library. Use `--features libopus` to add the
-[optional fallback](docs/iamf.md#opus).
+Rust 1.87 or later. The default build is pure Rust, with no C toolchain,
+vendor SDK or git dependency. Three features are optional.
+
+- `--features opus` enables `iamf --codec opus` with the
+  [Rust CELT encoder](docs/opus.md) at 48 kHz, without a system codec library.
+- `--features libopus` includes `opus` and adds the
+  [libopus fallback](docs/iamf.md#opus) for other configurations.
+- `--features hip` adds experimental Linux GPU acceleration for TrueHD,
+  DTS and JOC. Encoding stays on CPU unless the command includes `--gpu hip`.
+  See [GPU setup and verification](docs/gpu.md).
 
 For a copy other tools can rely on, on Linux or macOS:
 

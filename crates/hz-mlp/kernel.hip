@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Carries material ported from FFmpeg, which is licensed under the GNU Lesser
+// General Public License, version 2.1 or later, and is used here under the
+// GPL-3.0-or-later of this project as that licence permits:
+//   libavcodec/mlp.c — Copyright (c) 2007-2008 Ian Caulfield
+//   libavcodec/mlpdec.c — Copyright (c) 2007-2008 Ian Caulfield
+// What was taken and what was changed is recorded in docs/provenance.md.
+
+#include "../gpu/runtime.hpp"
+namespace {
+struct Fit {
+  double r[9];
+  unsigned order[8], plain;
+};
+static_assert(sizeof(Fit) == 112);
+// Full mode: five 44-block trials followed by one tail of at most
+// 84 blocks. Single mode stores a single contiguous plane per channel.
+constexpr int train = 44, capacity_per_channel = 5 * train + (128 - train);
+__device__ inline int fit_index(int ch, int k, int channels, int units,
+                                int mode, bool full) {
+  if (!full)
+    return ch * units + k;
+  return k < train ? (mode * channels + ch) * train + k
+                   : 5 * train * channels + ch * (units - train) + k - train;
+}
+struct Plan {
+  int q[8], shift, p, o;
+};
+// Exact per-block decision. Only the winning plane crosses PCIe.
+struct Pick {
+  short q[8];
+  int prev, older;
+  unsigned token, trial;
+};
+static_assert(sizeof(Pick) == 32);
+constexpr unsigned capacity_words = 48;
+struct Layout {
+  int channels, streams, ends[4];
+};
+struct Lpc {
+  Pick *picks{}, *output{};
+  Plan *plans{};
+  unsigned *codes{}, *books{}, *mapped{};
+  Layout layout{};
+  hipEvent_t done{};
+  Fit *seed{};
+  unsigned *costs{};
+  Transfer io;
+
+  int *data{}, channels{}, capacity{};
+  double *win{};
+  Fit *dest{};
+};
+// One independent sliding fit per thread. Keep all nine sums and the last
+// eight windowed samples in registers. Feedback starts from rest per fit.
+template <bool restart = false>
+__global__ void lags(const int *data, const double *win, Fit *dest, int units,
+                     int start, int length) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x, ch = blockIdx.y;
+  if (k >= length)
+    return;
+  const int *base = data + ch * (513 + units * 40);
+  int mode = gridDim.z == 1 ? (*base & 7) : int(blockIdx.z);
+  double a = mode ? win[552 + 2 * (mode - 1)] : 0,
+         b = mode ? win[553 + 2 * (mode - 1)] : 0;
+  double prev = 0, older = 0, h[8] = {}, r[9] = {};
+  // At stream start, the prefix is storage padding only. The CPU
+  // fits a shorter Welch window over the real context.
+  int skip = (*base & 8) ? max(0, 512 - 40 * (k + start)) : 0;
+  int weights = skip ? 1104 + 552 * (restart ? 0 : k + 1) : (restart ? 560 : 0);
+  for (int i = skip; i < (restart ? 544 : 552); i++) {
+    double y = base[1 + (k + start) * 40 + i + (restart && i >= 512 ? 8 : 0)];
+    if (mode)
+      y -= prev * a;
+    if (mode > 1)
+      y -= older * b;
+    older = prev;
+    prev = y;
+    double v = y * win[weights + i - skip];
+    r[0] += v * v;
+#pragma unroll
+    for (int j = 7; j >= 0; j--) {
+      r[j + 1] += v * h[j];
+      h[j] = j ? h[j - 1] : v;
+    }
+  }
+  // Keep the autocorrelations on device. Return only the reflection
+  // coefficients, not the triangular set of predictors. The leading word
+  // records silence (-1) or the number of completed recursions.
+  auto &entry = dest[restart ? ch
+                             : fit_index(ch, start + k, gridDim.y, units, mode,
+                                         start != 0 || gridDim.z == 5)];
+  double *out = entry.r;
+
+  double error = r[0], cur[8] = {};
+  int n = mode == 0 ? 8 : mode == 1 ? 7 : 6;
+  int valid = error > 0 ? 0 : -1;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    double a = r[i + 1];
+#pragma unroll
+    for (int j = 0; j < i; j++)
+      a -= cur[j] * r[i - j];
+    bool active = i < n && valid == i && fabs(error) >= 0x1p-52;
+    double reflection = active ? a / error : 0;
+    valid += active;
+    out[i + 1] = reflection;
+    double prev[8];
+#pragma unroll
+    for (int j = 0; j < i; j++)
+      prev[j] = cur[j];
+#pragma unroll
+    for (int j = 0; j < i; j++)
+      cur[j] = prev[j] - reflection * prev[i - 1 - j];
+    cur[i] = reflection;
+    error *= 1.0 - reflection * reflection;
+  }
+  out[0] = valid;
+}
+// The same price and tie order as filter::best_entropy_within. No codebook
+// can cost more than the valid 24-bit raw encoding. Width 25 is rejected.
+// Encoding: [9:0] bits, [14:10] low bits, [16:15] book, [20:17] FIR shift,
+// [24:21] installed history bits. Zero shift means no usable speculation.
+constexpr unsigned rejected = 1023;
+__device__ inline unsigned nbits(unsigned v) { return v ? 32 - __clz(v) : 0; }
+__device__ inline unsigned fold(int v) { return unsigned(v ^ (v >> 31)); }
+template <int book, int N, int stride>
+__device__ inline void sweep(const int *row, unsigned w, unsigned &best) {
+  const unsigned shortest = book == 1 ? 3 : book == 2 ? 2 : 1;
+  for (unsigned i = 0; i < 5 && w <= 24 && (w + shortest) * N < (best & 1023);
+       ++i, ++w) {
+    unsigned cost = N * w;
+#pragma unroll 8
+    for (int k = 0; k < N; k++) {
+      int x = row[k * stride];
+      unsigned v = fold(x);
+      if (book == 1)
+        cost += max(3u, 1 + (v >> w));
+      if (book == 2)
+        cost += 2 + (v >> w);
+      if (book == 3) {
+        unsigned m = w ? (v + ((1u << w) >> 1)) >> w : unsigned(abs(x));
+        cost += 1 + m + (m != 0);
+      }
+    }
+    if (cost < (best & 1023))
+      best = cost | (w << 10) | (book << 15);
+  }
+}
+template <int N = 40, int stride = 64>
+__device__ inline unsigned price(const int *row, int lo, int hi) {
+  // The caller has already checked signed 24-bit range.
+  unsigned span = max(-lo, hi + 1) - 1;
+  unsigned width = (lo == 0 && hi == 0) ? 0 : nbits(span) + 1;
+  unsigned best = width * N | (width << 10);
+  sweep<1, N, stride>(row, nbits(span / 9), best);
+  sweep<2, N, stride>(row, nbits(span >> 3), best);
+  sweep<3, N, stride>(
+      row, (lo >= -7 && hi <= 7) ? 0 : nbits((2 * span + 1) / 15), best);
+  return best;
+}
+template <int N = 40, int stride = 64>
+__device__ inline unsigned run(const int *x, const int *q, int shift, int a,
+                               int b, int &prev, int &older, int *row) {
+  int lo = 8388607, hi = -8388608;
+  bool bad = false;
+#pragma unroll 4
+  for (int i = 0; i < N; i++) {
+    long long sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      sum += (long long)x[i - j - 1] * q[j];
+    long long y = (long long)x[i] -
+                  ((sum + (long long)b * older + (long long)a * prev) >> shift);
+    bad |= y < -8388608LL || y > 8388607LL;
+    older = prev;
+    prev = int(y);
+    lo = min(lo, prev);
+    hi = max(hi, prev);
+    row[i * stride] = prev;
+  }
+  unsigned bits = bad ? rejected : price<N, stride>(row, lo, hi);
+  return bits;
+}
+__device__ inline void warm_history(const int *warm, const int *q, int shift,
+                                    int a, int b, int &prev, int &older) {
+  prev = older = 0;
+// Reset at the start of the 64-sample warm-up, then saturate as in
+// history_after. Real PCM preceding the warm-up is not filter state.
+#pragma unroll 4
+  for (int i = -64; i < 0; i++) {
+    long long sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      if (i - j - 1 >= -64)
+        sum += (long long)warm[i - j - 1] * q[j];
+    long long y = (long long)warm[i] -
+                  ((sum + (long long)b * older + (long long)a * prev) >> shift);
+    older = prev;
+    prev = int(max(-2147483648LL, min(2147483647LL, y)));
+  }
+}
+template <int N = 40, int stride = 64>
+__device__ inline unsigned design(const Fit &fit, int mode, int taps, int id,
+                                  const double *win, const int *x, int cap,
+                                  Plan *plan, int *row) {
+  if (plan)
+    plan->shift = 0;
+  // Rebuild this order from the original double precision reflections.
+  double c[8] = {};
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    if (i <= id && i < int(fit.r[0])) {
+      double previous[8];
+#pragma unroll
+      for (int j = 0; j < i; j++)
+        previous[j] = c[j];
+      double v = fit.r[i + 1];
+#pragma unroll
+      for (int j = 0; j < i; j++)
+        c[j] = previous[j] - v * previous[i - 1 - j];
+      c[i] = v;
+    }
+  }
+  double peak = 0;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    if (!isfinite(c[j])) {
+      if (plan)
+        plan->shift = -1;
+      return 0;
+    }
+    peak = fmax(peak, fabs(c[j]));
+  }
+  if (!(peak > 0))
+    return 0;
+  int shift = cap;
+  while (shift >= 8 && peak * double(1u << shift) >= 16384.0)
+    --shift;
+  // Near a power of two the CPU log2 implementation can round up.
+  // Leave this path to the host, whose quantisation is authoritative.
+  if (plan && peak * double(1u << shift) > 16383.999999999) {
+    plan->shift = -1;
+    return 0;
+  }
+  if (shift < 8)
+    return 0;
+  double scale = double(1u << shift), carry = 0;
+  int q[8] = {};
+#pragma unroll
+  for (int j = 0; j < 8; j++)
+    if (j <= id) {
+      double want = c[j] * scale + carry, nearest = round(want);
+      carry = want - nearest;
+      q[j] = max(-16384, min(16383, int(nearest)));
+    }
+  int a = mode ? int(round(win[552 + 2 * (mode - 1)] * scale)) : 0;
+  int b = taps == 2 ? int(round(win[553 + 2 * (mode - 1)] * scale)) : 0;
+  int prev = 0, older = 0;
+  if (mode)
+    warm_history(x - (40 - N), q, shift, a, b, prev, older);
+  unsigned width = 1 + nbits(fold(prev) | (taps == 2 ? fold(older) : 0u));
+  unsigned state_bits = min(15u, width), skip = width - state_bits;
+  prev = int(unsigned(prev >> skip) << skip);
+  older = int(unsigned(older >> skip) << skip);
+  unsigned bits = run<N, stride>(x, q, shift, a, b, prev, older, row);
+  if (plan) {
+    int mask = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      plan->q[j] = q[j];
+      mask |= q[j];
+    }
+    plan->shift = mask ? shift : 0;
+    plan->p = prev;
+    plan->o = older;
+  }
+  return bits | (unsigned(shift) << 17) | (state_bits << 21);
+}
+// One thread per order. A block has 8 groups with one shared row of 40
+// samples per lane. Only the price and the required precision leave VRAM.
+__global__ void score(Plan *plans, const int *data, const double *win,
+                      Fit *fits, int units, int start, int length) {
+  __shared__ int rows[40 * 64];
+  int lane = threadIdx.x, k = blockIdx.x * 8 + (lane >> 3);
+  if (k >= length)
+    return;
+  int ch = blockIdx.y;
+  const int *base = data + ch * (513 + units * 40);
+  int mode = gridDim.z == 1 ? (*base & 7) : int(blockIdx.z);
+  const int *x = base + 1 + 512 + (start + k) * 40;
+  Fit &fit = fits[fit_index(ch, start + k, gridDim.y, units, mode,
+                            start != 0 || gridDim.z == 5)];
+  int *row = rows + lane;
+  int id = lane & 7;
+  if (id == 0) {
+    int lo = x[0], hi = x[0];
+#pragma unroll 8
+    for (int i = 0; i < 40; i++) {
+      int v = x[i];
+      row[i * 64] = v;
+      lo = min(lo, v);
+      hi = max(hi, v);
+    }
+    fit.plain = (lo < -8388608 || hi > 8388607) ? rejected : price(row, lo, hi);
+  }
+  fit.order[id] = 0;
+  if (plans)
+    plans[(&fit - fits) * 8 + id] = Plan{};
+  int taps = mode == 0 ? 0 : mode == 1 ? 1 : 2;
+  if (id + taps >= 8 || fit.r[0] < 0)
+    return;
+  fit.order[id] = design(fit, mode, taps, id, win, x,
+                         mode == 0   ? 15
+                         : mode == 1 ? 14
+                                     : 13,
+                         plans ? plans + (&fit - fits) * 8 + id : nullptr, row);
+}
+// Compare the five possible paths before the encoder knows which one wins.
+// Each 16-lane group propagates one exact history; no CPU decision between
+// the 44 blocks. Lanes 0..7 test new orders, lane 8 keeps the current
+// predictor and lane 9 supplies the raw alternative. Lower keys win ties.
+__device__ inline unsigned description(unsigned mask, unsigned order) {
+  unsigned common = mask ? min(7, __ffs(mask) - 1) : 0;
+  return 17 + order * (1 + nbits(mask) - common);
+}
+__device__ inline unsigned key(unsigned bits, unsigned rank) {
+  return bits * 32 + rank;
+}
+__device__ inline unsigned least(unsigned value) {
+#pragma unroll
+  for (int d = 8; d; d >>= 1)
+    value = min(value, lane_xor(value, d));
+  return value;
+}
+template <bool trial, bool full>
+__global__ void histories(const int *data, const double *win, Fit *fits,
+                          const Plan *plans, int units, const Fit *seed,
+                          unsigned *costs, Pick *picks) {
+  __shared__ int rows[40 * 16];
+  const int lane = threadIdx.x, id = lane & 15;
+  const int ch = blockIdx.x;
+
+  const int mode =
+      gridDim.y == 1 ? (data[ch * (513 + units * 40)] & 7) : int(blockIdx.y);
+  const int stream = (full ? mode : 0) * gridDim.x + ch;
+  int *row = rows + lane;
+  const int taps = mode == 0 ? 0 : mode == 1 ? 1 : 2;
+
+  const int *pcm = data + ch * (513 + units * 40) + 513;
+  int prev = 0, older = 0;
+  __shared__ Plan retained;
+  bool held = false;
+  int cap = 0;
+
+  // A failed path leaves its counter zero. Never read partially written
+  // results. The optional prefix limit exercises the host recovery path.
+
+  const int end = trial ? 44 : units;
+  unsigned total = 0;
+  for (int k = 0; k < end; ++k) {
+    const bool restart = !trial && k == 0;
+    int idx = fit_index(ch, k, gridDim.x, units, mode, full);
+    Fit &f = fits[idx];
+    const int *x = pcm + 40 * k + (restart ? 8 : 0);
+    if (f.plain == rejected)
+      return;
+    if (restart) {
+      prev = x[-1];
+      older = x[-2];
+    }
+    unsigned choice = ~0u, coding = 0;
+    Plan plan{};
+    int p = prev, o = older, shift = 0;
+    bool miss = false;
+    if (id == 9) {
+      unsigned plain = f.plain;
+      if (restart) {
+        int lo = x[0], hi = x[0];
+        for (int i = 0; i < 32; ++i) {
+          row[i * 16] = x[i];
+          lo = min(lo, x[i]);
+          hi = max(hi, x[i]);
+        }
+        plain = price<32, 16>(row, lo, hi);
+      }
+      choice = key((plain & 1023) + 8, 0);
+      coding = plain;
+      p = pcm[40 * k + 39];
+      o = pcm[40 * k + 38];
+    } else if (id < 8 - taps || (id == 8 && held)) {
+      unsigned fresh = 0;
+      if (id == 8)
+        plan = retained;
+      else if (restart) {
+        const Fit &entry = seed[ch];
+        if (entry.r[0] >= 0)
+          fresh = design<32, 16>(entry, mode, taps, id, win, x,
+                                 mode == 0   ? 15
+                                 : mode == 1 ? 14
+                                             : 13,
+                                 &plan, row);
+      } else {
+        plan = plans[idx * 8 + id];
+        fresh = f.order[id];
+        if (cap && plan.shift > cap)
+          fresh = design<40, 16>(f, mode, taps, id, win, x, cap, &plan, row);
+      }
+      shift = plan.shift;
+      if (shift < 0)
+        miss = true;
+      else if (shift) {
+        const int a =
+            mode ? int(round(win[552 + 2 * (mode - 1)] * double(1u << shift)))
+                 : 0;
+        const int b =
+            taps == 2
+                ? int(round(win[553 + 2 * (mode - 1)] * double(1u << shift)))
+                : 0;
+        unsigned mask = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          mask |= unsigned(abs(plan.q[j]));
+        const unsigned fir = description(mask, id + 1) / 4;
+        const unsigned iir =
+            taps ? description(unsigned(abs(a) | abs(b)), taps) : 0;
+
+        if (id == 8 || taps) {
+          unsigned bits = restart
+                              ? run<32, 16>(x, plan.q, shift, a, b, p, o, row)
+                              : run<40, 16>(x, plan.q, shift, a, b, p, o, row);
+          if (bits != rejected) {
+            unsigned desc = id == 8 ? 0 : fir + (shift == cap ? 0 : iir / 4);
+            choice = key((bits & 1023) + desc, id == 8 ? 1 : 2 + id * 2);
+            coding = bits;
+          }
+        }
+        if (id < 8 && (fresh & 1023) != rejected) {
+          unsigned desc =
+              fir + (taps ? (iir + 8 + taps * (fresh >> 21)) / 4 : 0);
+          unsigned candidate = key((fresh & 1023) + desc, 3 + id * 2);
+          if (candidate < choice) {
+            choice = candidate;
+            coding = fresh;
+            p = plan.p;
+            o = plan.o;
+          }
+        }
+      }
+    }
+    if (lane_any(miss))
+      return;
+    unsigned best = least(choice);
+    int rank = best & 31;
+    int winner = rank == 0 ? 9 : rank == 1 ? 8 : (rank - 2) / 2;
+    if (!trial && id == winner) {
+      Pick &out = picks[ch * units + k];
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        out.q[j] = short(plan.q[j]);
+      out.prev = prev;
+      out.older = older;
+      out.token = (best >> 5) | (unsigned(rank) << 10) |
+                  (((coding >> 10) & 127) << 15) | (unsigned(shift) << 22) |
+                  (unsigned(mode) << 26) | (1u << 29);
+      out.trial = 0;
+    }
+    prev = lane_read(p, winner);
+    older = lane_read(o, winner);
+    held = rank != 0;
+    __syncthreads();
+    if (id == winner && id < 8)
+      retained = plan;
+    __syncthreads();
+    cap = taps ? lane_read(shift, winner) : 0;
+    total += best >> 5;
+  }
+  if (!id)
+    costs[trial ? 2 * stream : 2 * ch + 1] = trial ? total + 1 : end;
+}
+
+// The original training margin is zero. Strict comparison preserves
+// the raw mode and then the first design in a tie. Missing training
+// scores invalidate the whole channel so the CPU can redo the search.
+__global__ void choose(int *data, const unsigned *costs, int units,
+                       int channels) {
+  int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ch >= channels)
+    return;
+  unsigned low = ~0u;
+  int chosen = 0;
+#pragma unroll
+  for (int m = 0; m < 5; ++m) {
+    unsigned v = costs[2 * (m * channels + ch)];
+    if (v < low) {
+      low = v;
+      chosen = m;
+    }
+  }
+  data[ch * (513 + units * 40)] = chosen;
+}
+__global__ void finish(const Pick *picks, const unsigned *costs, Pick *out,
+                       int units, int modes) {
+  int ch = blockIdx.x, k = threadIdx.x;
+  if (k >= units)
+    return;
+  bool valid = true;
+  if (modes == 5) {
+#pragma unroll
+    for (int m = 0; m < 5; ++m)
+      valid &= costs[2 * (m * gridDim.x + ch)] != 0;
+  }
+  Pick p = {};
+  if (valid && k < costs[ch * 2 + 1])
+    p = picks[ch * units + k];
+  if (modes == 5 && k < 5)
+    p.trial = costs[2 * (k * gridDim.x + ch)];
+  out[ch * units + k] = p;
+}
+static bool prepare(Lpc *c, int units, int start, int length, int modes) {
+  if (!length)
+    return true;
+  lags<false>
+      <<<dim3((length + 31) / 32, c->channels, modes), 32, 0, c->io.stream>>>(
+          c->data, c->win, c->dest, units, start, length);
+  CHECK(hipGetLastError());
+  score<<<dim3((length + 7) / 8, c->channels, modes), 64, 0, c->io.stream>>>(
+      c->plans, c->data, c->win, c->dest, units, start, length);
+  CHECK(hipGetLastError());
+  return true;
+}
+// Each symbol carries an implicit leading one to preserve its length,
+// including the empty (zero-width raw) symbol. The actual codebooks come
+// from Rust. For winning widths up to 22, at most 31 bits follow the one.
+__device__ unsigned symbol(int r, unsigned desc, const unsigned *books) {
+  unsigned w = desc & 31, book = (desc >> 5) & 3;
+  if (w > 24)
+    return 0;
+  unsigned one = 1u << w;
+  int bias = book ? 7 * one + ((one << 2) >> book) : one >> 1;
+  unsigned val = unsigned(r + bias), sym = val >> w;
+  if (!book)
+    return sym ? 0 : one | val;
+  if (sym >= 18 || w > 22)
+    return 0;
+  unsigned code = books[(book - 1) * 18 + sym];
+  return code ? (code << w) | (val & (one - 1)) : 0;
+}
+
+// A winning block can be replayed independently because histories saved
+// both incoming residues. An installed history instead starts at rest 64
+// samples back. Check the reconstructed boundary against the next winner.
+__global__ void encode_winners(const int *data, const double *win, Pick *picks,
+                               unsigned *codes, const unsigned *books,
+                               int units, int count) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= count)
+    return;
+  int k = idx % units, ch = idx / units;
+  const int *x = data + ch * (513 + units * 40) + 513 + 40 * k;
+  const Pick p = picks[idx];
+  unsigned t = p.token;
+  unsigned rank = (t >> 10) & 31, mode = (t >> 26) & 7, shift = (t >> 22) & 15;
+  if (!(t & (1u << 29))) {
+    for (int i = 0; i < 40; i++)
+      codes[i * count + idx] = 0;
+    return;
+  }
+  int a = mode && rank
+              ? int(round(win[552 + 2 * (mode - 1)] * double(1u << shift)))
+              : 0;
+  int b = mode > 1 && rank
+              ? int(round(win[553 + 2 * (mode - 1)] * double(1u << shift)))
+              : 0;
+  int prev = p.prev, older = p.older;
+  int q[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++)
+    q[j] = p.q[j];
+  if (rank > 1 && (rank & 1) && mode) {
+    warm_history(x, q, shift, a, b, prev, older);
+    // Side information for the writer, disjoint from the incoming
+    // histories read by neighbouring blocks.
+    codes[41 * count + idx] = unsigned(prev);
+    codes[42 * count + idx] = unsigned(older);
+    unsigned width = 1 + nbits(fold(prev) | (mode > 1 ? fold(older) : 0u));
+    unsigned skip = width - min(15u, width);
+    prev = int(unsigned(prev >> skip) << skip);
+    older = int(unsigned(older >> skip) << skip);
+  }
+  unsigned first = 0;
+  if (!k) {
+    int lo = x[0], hi = x[0];
+    for (int i = 1; i < 8; i++) {
+      lo = min(lo, x[i]);
+      hi = max(hi, x[i]);
+    }
+    first = price<8, 1>(x, lo, hi) >> 10;
+    codes[40 * count + idx] = first;
+  }
+  bool ok = true;
+#pragma unroll 4
+  for (int i = 0; i < 40; i++) {
+    bool start = !k && i < 8;
+    long long sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      sum += (long long)x[i - j - 1] * q[j];
+    int r = x[i];
+    if (rank && !start)
+      r -= int((sum + (long long)a * prev + (long long)b * older) >> shift);
+    // The restart's eight raw samples must not overwrite an installed
+    // history for the remaining 32 samples.
+    if (!start) {
+      older = prev;
+      prev = r;
+    }
+    unsigned s = symbol(r, start ? first : t >> 15, books);
+    codes[i * count + idx] = s;
+    ok &= s != 0;
+  }
+  if (k + 1 < units && picks[idx + 1].token && mode) {
+    ok &= prev == picks[idx + 1].prev &&
+          (mode == 1 || older == picks[idx + 1].older);
+  }
+  if (!ok)
+    codes[idx] = 0;
+}
+
+// One group emits one substream of an access unit. Reserve a fixed address
+// in mapped host memory, but write only the occupied words. No host read
+// of the size and no second queue submission are needed.
+
+__global__ void pack_stream(const Pick *picks, const unsigned *codes,
+                            unsigned *out, int units, int count, Layout layout,
+                            int modes) {
+  int i = threadIdx.x, k = blockIdx.x, s = blockIdx.y;
+  int first = s ? layout.ends[s - 1] : 0, n = layout.ends[s] - first;
+  int ch = blockIdx.z * layout.channels + first;
+  int base = ch * units + k;
+  // Channel ranges partition [0,channels). Each packet occupies n slots.
+  unsigned *dst = out + capacity_words * (ch * units + n * k);
+  __shared__ unsigned buf[capacity_words * 64], scan[64], bad, meta;
+  if (i == 0)
+    bad = 0;
+  for (int j = i; j < capacity_words * n; j += 64)
+    buf[j] = 0;
+  __syncthreads();
+  unsigned len = 0;
+  if (i < 40) {
+    for (int c = 0; c < n; c++) {
+      unsigned v = codes[i * count + base + c * units];
+      if (!v)
+        atomicOr(&bad, 1u);
+      len += nbits(v ? v : 1) - 1;
+    }
+  }
+  scan[i] = len;
+  __syncthreads();
+  if (bad) {
+    if (!i)
+      dst[0] = 0;
+    return;
+  }
+  // Inclusive scan of the lengths of 40 frames. The first eight frames
+  // of a restart are separated by a parameter header on the wire.
+  for (int step = 1; step < 40; step *= 2) {
+    unsigned d = i >= step ? scan[i - step] : 0;
+    __syncthreads();
+    scan[i] += d;
+    __syncthreads();
+  }
+  unsigned head = k ? 0 : scan[7], tail = scan[39] - head;
+  unsigned gap = (-head) & 31;
+  if (i == 0) {
+    // 16-bit packet length and 16-bit bit count, followed at restart
+    // by the first block length. Two 16-bit filter descriptors per word.
+    unsigned tokens = k ? 1 : 2;
+    unsigned pos = tokens + (n + 1) / 2;
+    for (int c = 0; c < n; c++) {
+      int j = base + c * units;
+      Pick p = picks[j];
+      unsigned t = p.token, rank = (t >> 10) & 31;
+      buf[tokens + c / 2] |= ((t >> 10) & 65535) << (16 * (c & 1));
+      if (!k)
+        buf[pos++] = codes[40 * count + j] | (((t >> 26) & 7) << 8);
+      if (rank >= 2) {
+        for (unsigned r = 0; r < rank / 2; r += 2)
+          buf[pos++] = unsigned((unsigned short)p.q[r]) |
+                       (unsigned((unsigned short)p.q[r + 1]) << 16);
+        if ((rank & 1) && ((t >> 26) & 7)) {
+          buf[pos++] = codes[41 * count + j];
+          buf[pos++] = codes[42 * count + j];
+        }
+      }
+      if (!k) {
+        if (modes == 5)
+          for (int m = 0; m < 5; m++)
+            buf[pos++] = picks[j + m].trial;
+      }
+    }
+    meta = pos;
+    buf[0] = (pos + (head + gap + tail + 31) / 32) | (tail << 16);
+    if (!k)
+      buf[1] = head;
+  }
+  __syncthreads();
+  if ((buf[0] & 65535) > capacity_words * n) {
+    if (!i)
+      dst[0] = 0;
+    return;
+  }
+  if (i < 40) {
+    unsigned bit = scan[i] - len + (i >= 8 ? gap : 0);
+    for (int c = 0; c < n; c++) {
+      unsigned v = codes[i * count + base + c * units], bits = nbits(v) - 1;
+      if (bits) {
+        v ^= 1u << bits;
+        unsigned at = meta + (bit >> 5), off = bit & 31;
+        unsigned left = v << (32 - bits);
+        atomicOr(buf + at, left >> off);
+        if (off + bits > 32)
+          atomicOr(buf + at + 1, left << (32 - off));
+        bit += bits;
+      }
+    }
+  }
+  __syncthreads();
+  for (unsigned j = i; j < (buf[0] & 65535); j += 64)
+    dst[j] = buf[j];
+}
+
+static bool launch(Lpc *c, int units, int modes) {
+  int n = c->channels;
+  auto stream = c->io.stream;
+  CHECK(hipMemsetAsync(c->costs, 0, n * modes * 2 * sizeof(unsigned), stream));
+  if (modes == 5) {
+    if (!prepare(c, units, 0, 44, 5))
+      return false;
+    histories<true, true><<<dim3(n, 5), 16, 0, stream>>>(
+        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
+    CHECK(hipGetLastError());
+    choose<<<(n + 63) / 64, 64, 0, stream>>>(c->data, c->costs, units, n);
+    CHECK(hipGetLastError());
+    if (!prepare(c, units, 44, units - 44, 1))
+      return false;
+  } else if (!prepare(c, units, 0, units, 1))
+    return false;
+  lags<true>
+      <<<dim3(1, n), 1, 0, stream>>>(c->data, c->win, c->seed, units, 0, 1);
+  CHECK(hipGetLastError());
+  if (modes == 5)
+    histories<false, true><<<n, 16, 0, stream>>>(
+        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
+  else
+    histories<false, false><<<n, 16, 0, stream>>>(
+        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
+  CHECK(hipGetLastError());
+  finish<<<n, 128, 0, stream>>>(c->picks, c->costs, c->output, units, modes);
+  CHECK(hipGetLastError());
+  int count = n * units;
+  encode_winners<<<(count + 63) / 64, 64, 0, stream>>>(
+      c->data, c->win, c->output, c->codes, c->books, units, count);
+  CHECK(hipGetLastError());
+  pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64, 0,
+                stream>>>(c->output, c->codes, c->mapped, units, count,
+                          c->layout, modes);
+  CHECK(hipGetLastError());
+  // Request visibility to the host before it first polls the batch.
+  CHECK(hipEventRecord(c->done, stream));
+  return true;
+}
+} // namespace
+extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
+                        const int *layout, const unsigned *books) {
+  auto c = new (std::nothrow) Lpc;
+  *ptr = c;
+  if (!c || channels < 1 || channels > 1024)
+    return false;
+  c->capacity = channels;
+  int a = channels * (513 + 128 * 40) * 4,
+      b = channels * capacity_per_channel * sizeof(Fit);
+  if (!layout || !books || layout[0] <= 0 || channels % layout[0] ||
+      layout[1] < 1 || layout[1] > 4 ||
+      !c->io.init(a, channels * 128 * capacity_words * sizeof(unsigned)))
+    return false;
+  CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
+  c->layout.channels = layout[0];
+  c->layout.streams = layout[1];
+  for (int i = 0; i < 4; i++)
+    c->layout.ends[i] = layout[2 + i];
+  CHECK(hipHostGetDevicePointer((void **)&c->mapped, c->io.host_out, 0));
+  CHECK(hipMalloc(&c->codes, channels * 128 * 43 * sizeof(unsigned)));
+  CHECK(hipMalloc(&c->books, 54 * sizeof(unsigned)));
+  CHECK(
+      hipMemcpy(c->books, books, 54 * sizeof(unsigned), hipMemcpyHostToDevice));
+  CHECK(hipMalloc(&c->data, a));
+  CHECK(hipMalloc(&c->dest, b));
+  CHECK(hipMalloc(&c->picks, channels * 128 * sizeof(Pick)));
+  CHECK(hipMalloc(&c->output, channels * 128 * sizeof(Pick)));
+  CHECK(
+      hipMalloc(&c->plans, channels * capacity_per_channel * 8 * sizeof(Plan)));
+  CHECK(hipMalloc(&c->seed, channels * sizeof(Fit)));
+  CHECK(hipMalloc(&c->costs, channels * 5 * 2 * sizeof(unsigned)));
+  CHECK(hipMalloc(&c->win, (1104 + 14 * 552) * sizeof(double)));
+  CHECK(hipMemcpy(c->win, w, (1104 + 14 * 552) * sizeof(double),
+                  hipMemcpyHostToDevice));
+  return true;
+}
+extern "C" bool lpc_start(Lpc *c, int units, const int *data, int channels) {
+  if (channels < 1 || channels > c->capacity)
+    return false;
+  c->channels = channels;
+  if (units < 1 || units > 128)
+    return false;
+  if (!c->io.send(c->data, data, c->channels * (513 + units * 40) * 4))
+    return false;
+  return launch(c, units, 1);
+}
+extern "C" void lpc_free(Lpc *c) {
+  if (!c)
+    return;
+  c->io.close();
+  if (c->done)
+    (void)hipEventDestroy(c->done);
+
+  if (c->codes)
+    (void)hipFree(c->codes);
+  if (c->books)
+    (void)hipFree(c->books);
+  if (c->data)
+    (void)hipFree(c->data);
+  if (c->seed)
+    (void)hipFree(c->seed);
+  if (c->costs)
+    (void)hipFree(c->costs);
+  if (c->plans)
+    (void)hipFree(c->plans);
+  if (c->picks)
+    (void)hipFree(c->picks);
+  if (c->output)
+    (void)hipFree(c->output);
+  if (c->dest)
+    (void)hipFree(c->dest);
+  if (c->win)
+    (void)hipFree(c->win);
+  delete c;
+}
+
+// All five mode trials share the same PCM. The tail runs only in the winning
+// mode.
+extern "C" bool lpc_trials(Lpc *c, int units, const int *data, int channels) {
+  if (channels < 1 || channels > c->capacity)
+    return false;
+  c->channels = channels;
+  if (units < 44 || units > 128)
+    return false;
+  if (!c->io.send(c->data, data, c->channels * (513 + units * 40) * 4))
+    return false;
+  return launch(c, units, 5);
+}
+extern "C" bool lpc_view(Lpc *c, const unsigned **ptr, bool *blocked,
+                         bool wait) {
+  auto state = hipEventQuery(c->done);
+  *blocked = state == hipErrorNotReady;
+  if (*blocked && !wait)
+    return true;
+  if (*blocked) {
+    CHECK(hipEventSynchronize(c->done));
+  } else {
+    CHECK(state);
+  }
+  *ptr = static_cast<const unsigned *>(c->io.host_out);
+  return true;
+}

@@ -404,9 +404,8 @@ struct State {
     /// The MDCT's window.
     mdct_window: [i32; 512],
     cb_to_add: [i32; 256],
-    /// `cb_to_add` by the signed difference of two levels, from −256 to
-    /// 256: nought at either end, where the difference is 256 or more.
-    add_by_difference: [i32; 513],
+    /// Increment of a running level for each possible signed gap.
+    increase: [u16; NO_RISE + 1],
     /// The least difference from which `cb_to_add` is nought: an `add_cb`
     /// of levels that far apart adds nothing to the louder.
     silent_gap: i32,
@@ -428,6 +427,15 @@ const DENOMINATOR_RUN: usize = 16;
 /// Bins whose unnormalised curve `adjust_jnd` takes along the filters
 /// together.
 const CURVE_LANES: usize = 8;
+
+// Levels at least 256 cB below the running value leave it unchanged.
+// The largest positive gap is in the final fold: the curve and the
+// accumulator start at −2047, and both only grow. The two inner folds
+// have smaller gaps: power ≤ 30, auditory response ≤ 68 (hom's only
+// positive term is 6.8 dB), and the denominator starts at CA_CB.
+const CB_OFFSET: usize = 256;
+const MAX_RISE: usize = (2 * 2047 - CA_CB - CS_CB) as usize;
+const NO_RISE: usize = CB_OFFSET + MAX_RISE + 1;
 
 /// The bits after its leading one that put a level in its bucket for
 /// `get_cb`: a bucket spans 1/64 of an octave, a fraction of a centibel.
@@ -580,7 +588,7 @@ impl Encoder {
             curve_filters: [(0, 0); 256 / CURVE_LANES],
             mdct_window: [0; 512],
             cb_to_add: [0; 256],
-            add_by_difference: [0; 513],
+            increase: [0; NO_RISE + 1],
             silent_gap: 256,
             cb_to_level: [0; 2048 + LEVEL_SPAN],
             level_buckets: [0; 32 << LEVEL_BUCKET_BITS],
@@ -665,7 +673,7 @@ impl Encoder {
     /// # Panics
     /// If `pcm` is not exactly one frame.
     pub fn encode(&mut self, pcm: &[i32], out: &mut Vec<u8>) {
-        self.analyse_here(pcm);
+        self.analyse_here(pcm, false);
         self.allocate_and_write(out);
     }
 
@@ -678,7 +686,11 @@ impl Encoder {
     /// # Panics
     /// If `pcm` is not exactly one frame.
     pub(crate) fn analyse(&mut self, pcm: &[i32], analysis: &mut Analysis) {
-        self.analyse_here(pcm);
+        self.analyse_into(pcm, analysis, false);
+    }
+
+    pub(crate) fn analyse_into(&mut self, pcm: &[i32], analysis: &mut Analysis, gpu_mask: bool) {
+        self.analyse_here(pcm, gpu_mask);
         let s = &*self.state;
         for (into, from) in analysis.subband.iter_mut().zip(&s.subband) {
             for (into, from) in into.iter_mut().zip(from) {
@@ -709,7 +721,7 @@ impl Encoder {
         self.allocate_and_write(out);
     }
 
-    fn analyse_here(&mut self, pcm: &[i32]) {
+    fn analyse_here(&mut self, pcm: &[i32], gpu_mask: bool) {
         assert_eq!(
             pcm.len(),
             FRAME_SAMPLES * self.state.channels,
@@ -721,7 +733,9 @@ impl Encoder {
         if s.lfe_channel {
             s.lfe_downsample();
         }
-        s.calc_masking(&mut self.mdct);
+        if !gpu_mask {
+            s.calc_masking(&mut self.mdct);
+        }
         s.find_peaks();
         s.shift_history(pcm, self.config.lfe_history_quirk);
     }
@@ -832,7 +846,7 @@ impl Encoder {
 pub(crate) struct Analysis {
     subband: [[[i32; SUBBAND_SAMPLES]; SUBBANDS]; MAX_CHANNELS],
     downsampled_lfe: [i32; LFE_SAMPLES],
-    band_masking_cb: [i32; 32],
+    pub(crate) band_masking_cb: [i32; 32],
     peak_cb: [[i32; SUBBANDS]; MAX_CHANNELS],
     lfe_peak_cb: i32,
 }
@@ -950,8 +964,14 @@ impl State {
             .iter()
             .rposition(|&a| a != 0)
             .map_or(0, |last| last as i32 + 1);
-        for (at, add) in self.add_by_difference.iter_mut().enumerate() {
-            *add = self.cb_to_add.get(at.abs_diff(256)).copied().unwrap_or(0);
+        // max(a, b) + correction = a + max(0, b - a) + correction.
+        for (i, inc) in self.increase[..NO_RISE].iter_mut().enumerate() {
+            let extra = self
+                .cb_to_add
+                .get(i.abs_diff(CB_OFFSET))
+                .copied()
+                .unwrap_or(0);
+            *inc = (i.saturating_sub(CB_OFFSET) as i32 + extra) as u16;
         }
         let floors = self.cb_to_add.iter().all(|&a| a >= 0);
         let most_power = self.cb_to_add[0];
@@ -1149,8 +1169,11 @@ impl State {
     /// their difference is exact.
     #[inline(always)]
     fn add_cb(&self, a: i32, b: i32) -> i32 {
-        let at = ((a - b + 256) as u32).min(512) as usize;
-        a.max(b) + self.add_by_difference[at]
+        // More than CB_OFFSET below a wraps to a large unsigned
+        // index. Clamp those differences to the final zero entry.
+        debug_assert!(b - a <= MAX_RISE as i32);
+        let at = ((b - a + CB_OFFSET as i32) as u32).min(NO_RISE as u32) as usize;
+        a + i32::from(self.increase[at])
     }
 
     fn calc_power(&self, mdct: &mut Mdct, input: &[i32], power: &mut [i32; 256]) {
@@ -1162,7 +1185,7 @@ impl State {
         mdct.forward(&data, &mut coeff);
         for (p, &c) in power.iter_mut().zip(&coeff) {
             let cb = self.get_cb(c);
-            *p = self.add_cb(cb, cb);
+            *p = cb + self.cb_to_add[0];
         }
     }
 
@@ -1249,6 +1272,10 @@ impl State {
                 self.adjust_jnd(mdct, &self.window[ch][first..first + 512], curve);
             }
         }
+        self.finish_masking(masking);
+    }
+
+    fn finish_masking(&mut self, masking: [[i32; 256]; 2]) {
         self.masking_curve_cb = masking;
         for i in 0..256 {
             let mut m = 2048;
@@ -2640,6 +2667,12 @@ pub(crate) mod tests {
     fn add_cb_adds_as_it_did() {
         let encoder = Encoder::new(Config::reference_five_one()).unwrap();
         let s = &*encoder.state;
+        for gap in -6000..=MAX_RISE as i32 {
+            assert_eq!(
+                s.add_cb(-2047, -2047 + gap),
+                before::add_cb(s, -2047, -2047 + gap)
+            );
+        }
         for a in (-6000..=3000).step_by(7) {
             for d in -700..=700 {
                 let b = a + d;
@@ -3066,3 +3099,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(hz_gpu)]
+#[path = "gpu.rs"]
+pub(crate) mod gpu;

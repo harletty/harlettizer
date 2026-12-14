@@ -13,3 +13,8 @@ authors.workspace = true
 # to audit for the embedded target.
 [dependencies]
 hz-core.workspace = true
+
+[features]
+
+# Optional offline acceleration. The default build needs no GPU SDK.
+hip = []

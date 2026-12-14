@@ -33,3 +33,6 @@ rayon.workspace = true
 # Use native CELT alone or include libopus for other configurations.
 opus = ["hz-iamf/opus"]
 libopus = ["opus", "hz-iamf/libopus"]
+
+# Optional offline acceleration. The default build needs no GPU SDK.
+hip = ["hz-dca/hip", "hz-joc/hip", "hz-mlp/hip"]

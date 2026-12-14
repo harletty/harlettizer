@@ -46,6 +46,42 @@ struct Cli {
     command: Command,
 }
 
+// Shared by the three offline encoders. Never select a device implicitly.
+// Keep the parser present on CPU-only builds for an actionable error.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+struct Acceleration {
+    /// Explicit GPU backend for this encode (hip). AC-3 requires --eac3 --joc.
+    #[arg(long, value_name="BACKEND", value_parser=parse_backend)]
+    gpu: Option<Backend>,
+    /// Compare intermediate GPU results with the CPU (slow).
+    #[arg(long, requires = "gpu")]
+    gpu_verify: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Backend {
+    #[cfg(feature = "hip")]
+    Hip,
+}
+
+fn parse_backend(name: &str) -> Result<Backend, String> {
+    match name {
+        #[cfg(feature = "hip")]
+        "hip" => Ok(Backend::Hip),
+        #[cfg(not(feature = "hip"))]
+        "hip" => Err("HIP was not compiled in. Rebuild hz-cli with --features hip".into()),
+        _ => Err(format!(
+            "unknown GPU backend '{name}' (supported option: hip)"
+        )),
+    }
+}
+
+impl Acceleration {
+    fn request(self) -> Option<bool> {
+        self.gpu.map(|_| self.gpu_verify)
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Convert between a master file set and an ADM BW64 file.
@@ -70,6 +106,8 @@ enum Command {
     /// presentation: the elements coded losslessly, and the master's own
     /// object metadata carried in the access units alongside them.
     Encode {
+        #[command(flatten)]
+        acceleration: Acceleration,
         /// A master set's `.atmos` config, or an ADM BW64 file.
         input: PathBuf,
 
@@ -272,6 +310,8 @@ enum Command {
     /// encoder. A decoder's output lags the input by 256 samples. See
     /// `docs/ac3.md`.
     Ac3 {
+        #[command(flatten)]
+        acceleration: Acceleration,
         /// A master set's `.atmos` config, or an ADM BW64 file.
         input: PathBuf,
 
@@ -335,6 +375,8 @@ enum Command {
     /// Matroska file whose one track is the stream (`A_DTS`) when `--out`
     /// ends in `.mka` or `.mkv`. See `docs/dts.md`.
     Dts {
+        #[command(flatten)]
+        acceleration: Acceleration,
         /// A master set's `.atmos` config, or an ADM BW64 file.
         input: PathBuf,
 
@@ -784,6 +826,7 @@ fn main() -> ExitCode {
             presentation,
         } => convert::run(&input, &output, presentation),
         Command::Encode {
+            acceleration,
             input,
             out,
             frames,
@@ -830,6 +873,7 @@ fn main() -> ExitCode {
             let settings = hz_io::settings::Settings::load(cli.config.as_deref());
             drc.and_then(|drc| {
                 encode::run(encode::Config {
+                    gpu: acceleration.request(),
                     input,
                     out,
                     frames,
@@ -851,6 +895,7 @@ fn main() -> ExitCode {
             })
         }
         Command::Ac3 {
+            acceleration,
             input,
             out,
             frames,
@@ -873,6 +918,7 @@ fn main() -> ExitCode {
             };
             layout.and_then(|layout| {
                 ac3::run(ac3::Config {
+                    gpu: acceleration.request(),
                     input,
                     out,
                     frames,
@@ -888,6 +934,7 @@ fn main() -> ExitCode {
             })
         }
         Command::Dts {
+            acceleration,
             input,
             out,
             frames,
@@ -922,6 +969,7 @@ fn main() -> ExitCode {
             };
             layout.and_then(|layout| {
                 dts::run(dts::Config {
+                    gpu: acceleration.request(),
                     input,
                     out,
                     frames,
@@ -1052,5 +1100,37 @@ mod tests {
         assert_eq!(frame(&["--codec", "lpcm", "--objects"]), 960);
         assert_eq!(frame(&["--codec", "opus"]), 960);
         assert_eq!(frame(&["--objects", "--frame-size", "4096"]), 4096);
+    }
+}
+
+#[cfg(test)]
+mod gpu_args {
+    use super::*;
+    #[test]
+    fn activation_is_per_command_and_verification_is_explicit() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["harlettizer", "encode", "in", "--out", "out"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let request = |c: Cli| match c.command {
+            Command::Encode { acceleration, .. } => acceleration.request(),
+            _ => unreachable!(),
+        };
+        assert_eq!(request(parse(&[]).unwrap()), None);
+        assert!(parse(&["--gpu-verify"]).is_err());
+        assert!(parse(&["--gpu", "unsupported"]).is_err());
+        #[cfg(hz_gpu)]
+        {
+            assert_eq!(request(parse(&["--gpu", "hip"]).unwrap()), Some(false));
+            assert_eq!(
+                request(parse(&["--gpu", "hip", "--gpu-verify"]).unwrap()),
+                Some(true)
+            );
+        }
+        #[cfg(not(hz_gpu))]
+        assert!(parse(&["--gpu", "hip"]).is_err());
     }
 }

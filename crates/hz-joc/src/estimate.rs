@@ -180,10 +180,17 @@ pub enum Fit {
     Synthesis,
 }
 
+#[cfg(hz_gpu)]
+#[path = "gpu.rs"]
+mod gpu;
+#[cfg(hz_gpu)]
+pub use gpu::{Ahead, Plan};
 /// The state an encoder keeps across frames: the analysis banks, two frames
 /// of subbands, and what the decoder holds for every object — the last gains
 /// it was given.
 pub struct Estimator {
+    #[cfg(hz_gpu)]
+    plan: Option<Plan>,
     channels: usize,
     downmix_config: u8,
     core: Vec<Analysis>,
@@ -232,6 +239,8 @@ pub struct Estimator {
     trellises: Vec<Trellis>,
     live: Vec<bool>,
     codes: Vec<[u16; BANDS]>,
+    /// Spare rows for the last successful step of the budget bisection.
+    accepted: Vec<[u16; BANDS]>,
     sequence: u16,
     pub fit: Fit,
     /// The ridge on the normal equations, relative to their mean diagonal:
@@ -256,6 +265,12 @@ pub struct Estimator {
 }
 
 impl Estimator {
+    // The CLI pairs one plan with the decoded frame that produced it.
+    #[cfg(hz_gpu)]
+    pub fn exchange(&mut self, plan: &mut Option<Plan>) {
+        std::mem::swap(&mut self.plan, plan);
+    }
+
     /// For `objects` objects, rebuilt from the downmix `downmix_config`
     /// names — nought, a 5.1 downmix, is what this project writes.
     pub fn new(objects: usize, downmix_config: u8) -> Self {
@@ -264,6 +279,8 @@ impl Estimator {
             _ => 7,
         };
         Self {
+            #[cfg(hz_gpu)]
+            plan: None,
             channels,
             downmix_config,
             core: vec![Analysis::new(); channels],
@@ -290,6 +307,7 @@ impl Estimator {
             trellises: vec![Trellis::default(); objects * channels],
             live: vec![false; objects * channels],
             codes: vec![[0; BANDS]; objects * channels],
+            accepted: vec![[0; BANDS]; objects * channels],
             sequence: 0,
             fit: Fit::default(),
             ridge: 1e-5,
@@ -327,19 +345,27 @@ impl Estimator {
         assert_eq!(core.len(), self.channels);
         assert_eq!(objects.len(), self.objects.len());
         assert_eq!(present.len(), self.objects.len());
-        // Every channel and object through its own bank.
-        each_mut!(self.core_slots)
-            .zip(each_mut!(self.core).zip(each!(core)))
-            .chain(each_mut!(self.object_slots).zip(each_mut!(self.objects).zip(each!(objects))))
-            .for_each(|(slots, (bank, signal))| {
-                slots.copy_within(SLOTS.., 0);
-                for t in 0..SLOTS {
-                    bank.slot(
-                        &signal[t * SUBBANDS..(t + 1) * SUBBANDS],
-                        &mut slots[SLOTS + t],
-                    );
-                }
-            });
+        #[cfg(hz_gpu)]
+        let cpu = self.fit != Fit::Synthesis || self.plan.as_ref().is_none_or(|p| p.verify);
+        #[cfg(not(hz_gpu))]
+        let cpu = true;
+        if cpu {
+            // Every channel and object through its own bank.
+            each_mut!(self.core_slots)
+                .zip(each_mut!(self.core).zip(each!(core)))
+                .chain(
+                    each_mut!(self.object_slots).zip(each_mut!(self.objects).zip(each!(objects))),
+                )
+                .for_each(|(slots, (bank, signal))| {
+                    slots.copy_within(SLOTS.., 0);
+                    for t in 0..SLOTS {
+                        bank.slot(
+                            &signal[t * SUBBANDS..(t + 1) * SUBBANDS],
+                            &mut slots[SLOTS + t],
+                        );
+                    }
+                });
+        }
         if self.fit == Fit::Synthesis {
             self.synthesise(objects);
         }
@@ -352,24 +378,30 @@ impl Estimator {
     fn synthesise(&mut self, objects: &[&[f32]]) {
         // Each channel's share of each band through its own bank, `i` being
         // `channel · BANDS + band`.
-        let core_slots = &self.core_slots;
-        each_mut!(self.basis)
-            .zip(each_mut!(self.basis_out))
-            .enumerate()
-            .for_each(|(i, (bank, out))| {
-                let (ch, band) = (i / BANDS, i % BANDS);
-                out.copy_within(FRAME.., 0);
-                for t in 0..SLOTS {
-                    let slot = core_slots[ch][SLOTS + t];
-                    let mut share = Slot::default();
-                    for k in band_range(band) {
-                        share.real[k] = slot.real[k];
-                        share.imaginary[k] = slot.imaginary[k];
+        #[cfg(hz_gpu)]
+        let cpu = self.plan.as_ref().is_none_or(|p| p.verify);
+        #[cfg(not(hz_gpu))]
+        let cpu = true;
+        if cpu {
+            let core_slots = &self.core_slots;
+            each_mut!(self.basis)
+                .zip(each_mut!(self.basis_out))
+                .enumerate()
+                .for_each(|(i, (bank, out))| {
+                    let (ch, band) = (i / BANDS, i % BANDS);
+                    out.copy_within(FRAME.., 0);
+                    for t in 0..SLOTS {
+                        let slot = core_slots[ch][SLOTS + t];
+                        let mut share = Slot::default();
+                        for k in band_range(band) {
+                            share.real[k] = slot.real[k];
+                            share.imaginary[k] = slot.imaginary[k];
+                        }
+                        let at = FRAME + t * SUBBANDS;
+                        bank.slot(&share, &mut out[at..at + SUBBANDS]);
                     }
-                    let at = FRAME + t * SUBBANDS;
-                    bank.slot(&share, &mut out[at..at + SUBBANDS]);
-                }
-            });
+                });
+        }
         for ((target, raw), object) in self.target.iter_mut().zip(&mut self.raw).zip(objects) {
             target.copy_within(FRAME.., 0);
             for n in 0..FRAME {
@@ -396,41 +428,83 @@ impl Estimator {
         // flat window of the same length fits each frame's gains to its
         // neighbours' mixes too, and a short flat one chases transients.
         let start = FRAME + DELAY / 2 - FRAME / 2;
-        let (window_root, basis_out) = (&self.window_root, &self.basis_out);
-        // Transpose a few samples at a time so that each input slice
-        // is visited once per group. Leave the padding columns untouched.
-        const ROWS: usize = 8;
-        const _: () = assert!(FRAME.is_multiple_of(ROWS) && BANDS.is_multiple_of(4));
-        let stride = wide(n * BANDS);
-        chunks_mut!(self.weighted, ROWS * stride)
-            .zip(chunks!(window_root, ROWS))
-            .enumerate()
-            .for_each(|(group, (rows, roots))| {
-                let t = start + group * ROWS;
-                for (col, columns) in basis_out.chunks_exact(4).enumerate() {
-                    let [a, b, c, d] = std::array::from_fn(|i| &columns[i][t..t + ROWS]);
-                    for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
-                        let root = roots[i];
-                        row[4 * col..4 * col + 4].copy_from_slice(
-                            &[a[i], b[i], c[i], d[i]].map(|x| root * f64::from(x)),
-                        );
+        let stepping = self.steep_margin > 0.0 && present.contains(&true);
+
+        #[cfg(hz_gpu)]
+        let cpu = self.plan.as_ref().is_none_or(|g| g.verify);
+        #[cfg(not(hz_gpu))]
+        let cpu = true;
+        if cpu && stepping {
+            self.slot_matrices();
+        }
+        if cpu {
+            let (window_root, basis_out) = (&self.window_root, &self.basis_out);
+            // Transpose a few samples at a time so that each input slice
+            // is visited once per group. Leave the padding columns untouched.
+            const ROWS: usize = 8;
+            const _: () = assert!(FRAME.is_multiple_of(ROWS) && BANDS.is_multiple_of(4));
+            let stride = wide(n * BANDS);
+            chunks_mut!(self.weighted, ROWS * stride)
+                .zip(chunks!(window_root, ROWS))
+                .enumerate()
+                .for_each(|(group, (rows, roots))| {
+                    let t = start + group * ROWS;
+                    for (col, columns) in basis_out.chunks_exact(4).enumerate() {
+                        let [a, b, c, d] = std::array::from_fn(|i| &columns[i][t..t + ROWS]);
+                        for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
+                            let root = roots[i];
+                            row[4 * col..4 * col + 4].copy_from_slice(
+                                &[a[i], b[i], c[i], d[i]].map(|x| root * f64::from(x)),
+                            );
+                        }
+                    }
+                });
+            synthesis_system(
+                &self.weighted,
+                0,
+                n,
+                self.ridge,
+                &mut self.gram,
+                &mut self.factor,
+            );
+        }
+        #[cfg(hz_gpu)]
+        if let Some(g) = &mut self.plan {
+            assert_eq!(g.gram.len(), self.gram.len());
+            assert_eq!(g.rhs.len(), self.objects.len() * n * BANDS);
+            g.take();
+            if stepping {
+                let width = 15 + self.objects.len() * 6;
+                for (cell, row) in self.slot_gram.iter_mut().zip(g.cells.chunks_exact(width)) {
+                    let mut k = 0;
+                    for i in 0..5 {
+                        for j in 0..=i {
+                            if g.verify {
+                                assert_eq!(cell[i][j], row[k], "slot Gram");
+                            }
+                            cell[i][j] = row[k];
+                            cell[j][i] = row[k];
+                            k += 1;
+                        }
                     }
                 }
-            });
-        synthesis_system(
-            &self.weighted,
-            0,
-            n,
-            self.ridge,
-            &mut self.gram,
-            &mut self.factor,
-        );
-        let stepping = self.steep_margin > 0.0 && present.contains(&true);
+            }
+            let reference = g.verify.then(|| (self.weighted.clone(), self.gram.clone()));
+
+            std::mem::swap(&mut self.gram, &mut g.gram);
+            regularise(n, self.ridge, &mut self.gram, &mut self.factor);
+            if let Some((w, gram)) = reference {
+                for (i, (a, b)) in w.iter().zip(g.w.values()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "basis {i}: {a} {b}");
+                }
+                for (i, (a, b)) in gram.iter().zip(&self.gram).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "gram {i}: {a} {b}");
+                }
+            }
+        }
         if stepping {
-            self.slot_matrices();
             self.steep_systems();
         }
-
         // Each object is fitted from what the decoder holds for it, against
         // the downmix's side of the equations the frame's objects share: so
         // apart, a run of them to each thread, each run in its own scratch.
@@ -441,6 +515,8 @@ impl Estimator {
         }
         let run = objects.div_ceil(runs).max(1);
         let frame = Frame {
+            #[cfg(hz_gpu)]
+            plan: self.plan.as_ref(),
             channels: n,
             ridge: self.ridge,
             steep_margin: self.steep_margin,
@@ -463,10 +539,18 @@ impl Estimator {
             .zip(chunks!(self.target, run))
             .zip(chunks!(self.object_slots, run))
             .zip(each_mut!(self.fitters))
+            .enumerate()
             .for_each(
-                |(((((((out, present), held), wanted), weights), target), slots), fitter)| {
+                |(
+                    _group,
+                    (((((((out, present), held), wanted), weights), target), slots), fitter),
+                )| {
                     for (o, &here) in present.iter().enumerate() {
                         if here {
+                            #[cfg(hz_gpu)]
+                            {
+                                fitter.object = _group * run + o;
+                            }
                             out[o] = Some(fitter.fit(
                                 &frame,
                                 &target[o],
@@ -579,6 +663,7 @@ impl Estimator {
                 }
             });
         let mut codes = std::mem::take(&mut self.codes);
+        let mut accepted = std::mem::take(&mut self.accepted);
         // Every trial has the same header and one dense point per live
         // object. Count the fine codewords directly, rounding only once.
         let header = joc.info_bits();
@@ -620,17 +705,30 @@ impl Estimator {
         let mut have_high = false;
         for _ in 0..24 {
             let middle = (low * high).sqrt();
-            have_high = fits(&mut codes, middle);
-            if have_high {
+            if fits(&mut codes, middle) {
+                std::mem::swap(&mut codes, &mut accepted);
+                have_high = true;
                 high = middle;
             } else {
                 low = middle;
             }
         }
-        // A successful last trial has already produced these codes.
-        if !have_high {
+        // A failed trial changes only low. Retain the last accepted
+        // codes unless high still comes from the bracketing search.
+        if have_high {
+            std::mem::swap(&mut codes, &mut accepted);
+        } else {
             self.requantise(&mut codes, high);
         }
+        #[cfg(test)]
+        {
+            // Recompute the final price from scratch, including when
+            // the last trial failed and an earlier success was kept.
+            let mut reference = codes.clone();
+            self.requantise(&mut reference, high);
+            assert_eq!(codes, reference);
+        }
+        self.accepted = accepted;
         self.install_codes(joc, &codes);
         self.codes = codes;
         self.squeezed += 1;
@@ -804,10 +902,22 @@ impl Estimator {
     }
 }
 
+impl Frame<'_> {
+    fn basis(&self) -> &[f64] {
+        #[cfg(hz_gpu)]
+        if let Some(p) = self.plan {
+            return p.w.values();
+        }
+        self.weighted
+    }
+}
+
 /// What a frame's fits by synthesis share: the downmix's side of the normal
 /// equations and their factor, the basis they are formed from, and the slots
 /// the steep decision weighs.
 struct Frame<'a> {
+    #[cfg(hz_gpu)]
+    plan: Option<&'a Plan>,
     channels: usize,
     ridge: f32,
     steep_margin: f32,
@@ -910,6 +1020,10 @@ fn synthesis_system(
             gram[j * m + i] = gram[i * m + j];
         }
     }
+    regularise(n, ridge, gram, factor);
+}
+fn regularise(n: usize, ridge: f32, gram: &mut [f64], factor: &mut [f64]) {
+    let m = n * BANDS;
     // The ridge is one per band, shared by its channels: the bands span
     // tens of decibels, and one ridge across all sixty flattens the
     // quiet ones to nought; but within a band it must weigh every
@@ -935,6 +1049,8 @@ fn synthesis_system(
 /// after a step, and the steep decision's side of the object — kept, so
 /// that a frame allocates nothing for them.
 struct Fitter {
+    #[cfg(hz_gpu)]
+    object: usize,
     weighted_target: Vec<f64>,
     rhs: Vec<f64>,
     solution: Vec<f64>,
@@ -954,6 +1070,8 @@ impl Fitter {
     /// For `m` gains: a downmix channel's in each band.
     fn new(m: usize) -> Self {
         Self {
+            #[cfg(hz_gpu)]
+            object: 0,
             weighted_target: vec![0.0; FRAME],
             rhs: vec![0.0; m],
             solution: vec![0.0; m],
@@ -991,6 +1109,24 @@ impl Fitter {
         {
             *w = root * f64::from(value);
         }
+        #[cfg(hz_gpu)]
+        if let Some(p) = frame.plan {
+            let m = n * BANDS;
+            let rhs = &p.rhs[self.object * m..(self.object + 1) * m];
+            if p.verify {
+                against(p.w.values(), 0, m, &self.weighted_target, &mut self.rhs);
+                for (a, b) in rhs.iter().zip(&self.rhs) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "rhs {a} {b}");
+                }
+            }
+            self.rhs.copy_from_slice(rhs);
+            self.solution.copy_from_slice(rhs);
+            cholesky_solve(frame.factor, m, &mut self.solution);
+            self.hold_to_bounds(frame.gram, m);
+        } else {
+            self.solve(frame, frame.gram, frame.factor, 0);
+        }
+        #[cfg(not(hz_gpu))]
         self.solve(frame, frame.gram, frame.factor, 0);
         let step = if frame.stepping {
             self.steep_split(frame, slots, held)
@@ -1008,7 +1144,7 @@ impl Fitter {
                     std::mem::take(&mut self.steep_gram),
                     std::mem::take(&mut self.steep_factor),
                 );
-                synthesis_system(frame.weighted, from, n, frame.ridge, &mut gram, &mut factor);
+                synthesis_system(frame.basis(), from, n, frame.ridge, &mut gram, &mut factor);
                 self.solve(frame, &gram, &factor, from);
                 (self.steep_gram, self.steep_factor) = (gram, factor);
             }
@@ -1055,13 +1191,7 @@ impl Fitter {
     /// normal equations `gram` and their factor `factor`.
     fn solve(&mut self, frame: &Frame, gram: &[f64], factor: &[f64], from: usize) {
         let m = frame.channels * BANDS;
-        against(
-            frame.weighted,
-            from,
-            m,
-            &self.weighted_target,
-            &mut self.rhs,
-        );
+        against(frame.basis(), from, m, &self.weighted_target, &mut self.rhs);
         self.solution.copy_from_slice(&self.rhs);
         cholesky_solve(factor, m, &mut self.solution);
         self.hold_to_bounds(gram, m);
@@ -1119,21 +1249,40 @@ impl Fitter {
         held: &Matrix,
     ) -> (f64, [f64; SLOTS + 1]) {
         let n = frame.channels;
-        for (rhs, energy) in self.slot_rhs.iter_mut().zip(&mut self.slot_energy) {
-            *rhs = [0.0; MAX_CHANNELS];
-            *energy = 0.0;
-        }
-        for t in 0..SPAN {
-            let target = &slots[t];
-            for k in 0..SUBBANDS {
-                let cell = t * BANDS + band_of(k);
-                let (or, oi) = (f64::from(target.real[k]), f64::from(target.imaginary[k]));
-                self.slot_energy[cell] += or * or + oi * oi;
-                for (i, core) in frame.core_slots.iter().enumerate() {
-                    let x = &core[t];
-                    self.slot_rhs[cell][i] +=
-                        f64::from(x.real[k]) * or + f64::from(x.imaginary[k]) * oi;
+        #[cfg(hz_gpu)]
+        let cpu = frame.plan.is_none_or(|p| p.verify);
+        #[cfg(not(hz_gpu))]
+        let cpu = true;
+        if cpu {
+            for (rhs, energy) in self.slot_rhs.iter_mut().zip(&mut self.slot_energy) {
+                *rhs = [0.0; MAX_CHANNELS];
+                *energy = 0.0;
+            }
+            for t in 0..SPAN {
+                let target = &slots[t];
+                for k in 0..SUBBANDS {
+                    let cell = t * BANDS + band_of(k);
+                    let (or, oi) = (f64::from(target.real[k]), f64::from(target.imaginary[k]));
+                    self.slot_energy[cell] += or * or + oi * oi;
+                    for (i, core) in frame.core_slots.iter().enumerate() {
+                        let x = &core[t];
+                        self.slot_rhs[cell][i] +=
+                            f64::from(x.real[k]) * or + f64::from(x.imaginary[k]) * oi;
+                    }
                 }
+            }
+        }
+        #[cfg(hz_gpu)]
+        if let Some(p) = frame.plan {
+            let width = p.cells.len() / (SPAN * BANDS);
+            for (i, row) in p.cells.chunks_exact(width).enumerate() {
+                let v = &row[15 + self.object * 6..];
+                if p.verify {
+                    assert_eq!(&self.slot_rhs[i][..5], &v[..5], "slot RHS");
+                    assert_eq!(self.slot_energy[i], v[5], "slot energy");
+                }
+                self.slot_rhs[i][..5].copy_from_slice(&v[..5]);
+                self.slot_energy[i] = v[5];
             }
         }
         let (mut ramped, mut stepped) = (0f64, [0f64; SLOTS + 1]);
@@ -1146,14 +1295,25 @@ impl Fitter {
             // The ramp: (1 − w)·h + w·c at slot t, w = (t + 1)/24, then c.
             // Its system is the band's; the right-hand side is the object's.
             let mut rhs = [0f64; MAX_CHANNELS];
+            let mut before = [0f64; SLOTS + 1];
             for t in 0..SPAN {
                 let (w, a, g) = (
                     ramp_weight(t),
                     &frame.slot_gram[cell(t)],
                     &self.slot_rhs[cell(t)],
                 );
+                // The ramp and the held prefix use the same matrix
+                // times the held gains. Share each row's dot product.
+                let rows = project(a, &h, n);
+                let mut quadratic = 0.0;
                 for i in 0..n {
-                    rhs[i] += w * (g[i] - (1.0 - w) * (0..n).map(|j| a[i][j] * h[j]).sum::<f64>());
+                    let row = rows[i];
+                    rhs[i] += w * (g[i] - (1.0 - w) * row);
+                    quadratic += h[i] * row;
+                }
+                if t < SLOTS {
+                    before[t + 1] = before[t]
+                        + error_from_quadratic(g, self.slot_energy[cell(t)], &h, n, quadratic);
                 }
             }
             let c = snap(steep.ramp.solve(rhs, n));
@@ -1182,17 +1342,6 @@ impl Fitter {
                     self.slot_energy[cell(t)],
                     n,
                 );
-            }
-            let mut before = [0f64; SLOTS + 1];
-            for t in 0..SLOTS {
-                before[t + 1] = before[t]
-                    + error(
-                        &frame.slot_gram[cell(t)],
-                        &self.slot_rhs[cell(t)],
-                        self.slot_energy[cell(t)],
-                        &h,
-                        n,
-                    );
             }
             let mut rest = [([0f64; MAX_CHANNELS], 0f64); SLOTS + 1];
             for split in (1..=SLOTS).rev() {
@@ -1979,10 +2128,39 @@ fn error(
     mix: &[f64; MAX_CHANNELS],
     n: usize,
 ) -> f64 {
+    let rows = project(a, mix, n);
     let mut quadratic = 0.0;
     for i in 0..n {
-        quadratic += mix[i] * (0..n).map(|j| a[i][j] * mix[j]).sum::<f64>();
+        quadratic += mix[i] * rows[i];
     }
+    error_from_quadratic(g, e, mix, n, quadratic)
+}
+
+// Each slot matrix and every sum of slot matrices is symmetric.
+// Walk each row once. Column i then accumulates the same terms as
+// row i in the same order, including the initial value of f64::sum.
+#[inline(always)]
+fn project(
+    a: &[[f64; MAX_CHANNELS]; MAX_CHANNELS],
+    mix: &[f64; MAX_CHANNELS],
+    n: usize,
+) -> [f64; MAX_CHANNELS] {
+    let mut rows = [std::iter::empty::<f64>().sum::<f64>(); MAX_CHANNELS];
+    for (row, &gain) in a.iter().zip(mix).take(n) {
+        for (sum, &x) in rows.iter_mut().zip(row) {
+            *sum += x * gain;
+        }
+    }
+    rows
+}
+
+fn error_from_quadratic(
+    g: &[f64; MAX_CHANNELS],
+    e: f64,
+    mix: &[f64; MAX_CHANNELS],
+    n: usize,
+    quadratic: f64,
+) -> f64 {
     (e - 2.0 * (0..n).map(|i| mix[i] * g[i]).sum::<f64>() + quadratic).max(0.0)
 }
 
@@ -3739,6 +3917,21 @@ mod tests {
         }
     }
 
+    // Keep the original row-by-row products independent of the shared calculation.
+    fn scalar_error(
+        a: &[[f64; MAX_CHANNELS]; MAX_CHANNELS],
+        g: &[f64; MAX_CHANNELS],
+        e: f64,
+        mix: &[f64; MAX_CHANNELS],
+        n: usize,
+    ) -> f64 {
+        let mut quadratic = 0.0;
+        for i in 0..n {
+            quadratic += mix[i] * (0..n).map(|j| a[i][j] * mix[j]).sum::<f64>();
+        }
+        (e - 2.0 * (0..n).map(|i| mix[i] * g[i]).sum::<f64>() + quadratic).max(0.0)
+    }
+
     /// An object's ramp and steps weighed as each object weighed them for
     /// itself, before the systems were the band's.
     #[allow(clippy::needless_range_loop)] // matrices indexed as matrices
@@ -3797,7 +3990,7 @@ mod tests {
                 let w = weight(t);
                 let mix: [f64; MAX_CHANNELS] =
                     std::array::from_fn(|ch| (1.0 - w) * h[ch] + w * c[ch]);
-                ramped += error(
+                ramped += scalar_error(
                     &frame.slot_gram[cell(t)],
                     &slot_rhs[cell(t)],
                     slot_energy[cell(t)],
@@ -3813,7 +4006,7 @@ mod tests {
             let mut before = [0f64; SLOTS + 1];
             for t in 0..SLOTS {
                 before[t + 1] = before[t]
-                    + error(
+                    + scalar_error(
                         &frame.slot_gram[cell(t)],
                         &slot_rhs[cell(t)],
                         slot_energy[cell(t)],
@@ -3827,7 +4020,7 @@ mod tests {
                     accumulate(&mut system, &mut rhs, &mut energy, cell(t));
                 }
                 let c = ridged_beside(system, rhs, n, ridge);
-                stepped[split] += before[split] + error(&system, &rhs, energy, &c, n);
+                stepped[split] += before[split] + scalar_error(&system, &rhs, energy, &c, n);
             }
         }
         (ramped, stepped, slot_rhs, slot_energy)
@@ -3875,6 +4068,8 @@ mod tests {
                 estimator.ridge = ridge;
                 estimator.steep_systems();
                 let frame = super::Frame {
+                    #[cfg(hz_gpu)]
+                    plan: None,
                     channels: n,
                     ridge: estimator.ridge,
                     steep_margin: estimator.steep_margin,

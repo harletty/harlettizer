@@ -332,7 +332,8 @@ struct Set {
     /// Winners of this frame's core comparison, in input order. Pairing
     /// can permute the channels but only changes the second of a pair.
     cached: Vec<Option<Prediction>>,
-    residual: Vec<Vec<i32>>,
+    /// Zigzagged residuals of the winners, also in input order.
+    cached_codes: Vec<Vec<u32>>,
     /// Final zigzagged residuals, in coded order.
     codes: Vec<Vec<u32>>,
     band: Band,
@@ -357,7 +358,7 @@ impl Set {
             samples: buffers(),
             coded: buffers(),
             cached: vec![None; n],
-            residual: buffers(),
+            cached_codes: vec![vec![0u32; FRAME_SAMPLES]; n],
             codes: vec![vec![0u32; FRAME_SAMPLES]; n],
             band: Band {
                 decorrelation: None,
@@ -549,7 +550,7 @@ struct Search {
     /// A channel decorrelated, being priced.
     pair: Vec<i32>,
     work: Vec<i32>,
-    best: Vec<i32>,
+    best: Vec<u32>,
     codes: Vec<u32>,
     window: Vec<f64>,
     windowed: Vec<f64>,
@@ -1092,12 +1093,12 @@ impl Encoder {
                 }
             }
             let itself = search_prediction(x, parameter_bits, segment_samples, search);
-            set.residual[ch].copy_from_slice(&search.best);
+            std::mem::swap(&mut set.cached_codes[ch], &mut search.best);
             let against = search_prediction(&difference, parameter_bits, segment_samples, search);
             set.cached[ch] = Some(if against.bits < itself.bits {
                 x.copy_from_slice(&difference);
                 set.full &= !(1 << ch);
-                set.residual[ch].copy_from_slice(&search.best);
+                std::mem::swap(&mut set.cached_codes[ch], &mut search.best);
                 against
             } else {
                 itself
@@ -1340,6 +1341,35 @@ fn rice_for_max(codes: &[u32], max_k: u32, largest: u32) -> Option<(u32, u64)> {
         let total: u32 = codes.iter().map(|&u| u >> k).sum();
         codes.len() as u64 * u64::from(k + 1) + u64::from(total)
     };
+    // When k - 2 fits, the quotient limit did not raise k. Even
+    // with the cap, mean >= 2^(k-1), so the average quotient at
+    // k - 2 is strictly above one (flooring loses less than one).
+    // Lowering k again would at least double that quotient sum to
+    // save only one bit per sample. Price the three remaining
+    // candidates in one scan, smallest k first to keep ties.
+    if k >= 2
+        && largest >> (k - 2) <= MAX_QUOTIENT
+        && codes.len() <= (u32::MAX / MAX_QUOTIENT) as usize
+    {
+        let mut totals = [0u32; 3];
+        for &u in codes {
+            let q = u >> (k - 2);
+            totals[0] += q;
+            totals[1] += q >> 1;
+            totals[2] += q >> 2;
+        }
+        let mut best = (
+            k - 2,
+            u64::from(totals[0]) + codes.len() as u64 * u64::from(k - 1),
+        );
+        for (width, total) in [(k - 1, totals[1]), (k, totals[2])] {
+            let bits = u64::from(total) + codes.len() as u64 * u64::from(width + 1);
+            if bits < best.1 {
+                best = (width, bits);
+            }
+        }
+        return Some(best);
+    }
     let mut bits = price(k);
     while k > 0 && largest >> (k - 1) <= MAX_QUOTIENT {
         let lower = price(k - 1);
@@ -1922,10 +1952,9 @@ fn extend_direct_form(index: i8, j: usize, coeff: &mut [i32; MAX_ORDER]) -> Opti
     Some(())
 }
 
-/// The residual of an adaptive predictor: the first `order` samples as they
-/// are, then each sample plus the clipped prediction the decoder will
-/// subtract. `None` where a prediction leaves 32 bits before its clip.
-fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
+/// Zigzag the first `order` samples directly, then each sample plus
+/// the clipped prediction the decoder will subtract. `None` where a prediction leaves 32 bits before its clip.
+fn adaptive_codes(x: &[i32], coeff: &[i32], out: &mut [u32]) -> Option<()> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: this is the only extra feature used by the wide build.
@@ -1936,14 +1965,14 @@ fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
+fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [u32]) -> Option<()> {
     use std::arch::x86_64::*;
     const LANES: usize = 32;
     let order = coeff.len();
     if x.len() < order + LANES {
         return adaptive_batch(x, coeff, out);
     }
-    out[..order].copy_from_slice(&x[..order]);
+    zigzag_all(&x[..order], &mut out[..order]);
     let mut at = order;
     let mut overflow = _mm256_setzero_si256();
     loop {
@@ -1982,10 +2011,12 @@ fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
             // SAFETY: each group covers eight adjacent samples in both slices.
             unsafe {
                 let src = _mm256_loadu_si256(span.as_ptr().add(order + j * 8).cast());
-                _mm256_storeu_si256(
-                    dest.as_mut_ptr().add(j * 8).cast(),
-                    _mm256_add_epi32(src, clipped),
+                let residual = _mm256_add_epi32(src, clipped);
+                let code = _mm256_xor_si256(
+                    _mm256_slli_epi32::<1>(residual),
+                    _mm256_srai_epi32::<31>(residual),
                 );
+                _mm256_storeu_si256(dest.as_mut_ptr().add(j * 8).cast(), code);
             }
         }
         if at + LANES == x.len() {
@@ -1998,9 +2029,9 @@ fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
 }
 
 #[inline(always)]
-fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
+fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [u32]) -> Option<()> {
     let order = coeff.len();
-    out[..order].copy_from_slice(&x[..order]);
+    zigzag_all(&x[..order], &mut out[..order]);
     // Adjacent predictions are independent. Accumulate a group in tap
     // order, so the inner loop can use packed integer products.
     const LANES: usize = 32;
@@ -2021,7 +2052,7 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
             // rounded sum fits signed 48 bits. Bias to an unsigned range
             // so the lanes need only an add and an OR to flag overflow.
             overflow[j] |= (rounded as u64).wrapping_add(1 << 47);
-            dest[j] = x[n + j].wrapping_add(clip23((rounded >> 16) as i32));
+            dest[j] = zigzag(x[n + j].wrapping_add(clip23((rounded >> 16) as i32)));
         }
         n += LANES;
         // The last full group may overlap its predecessor. Repeating
@@ -2039,7 +2070,7 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
             sum += i64::from(x[n - order + k]) * i64::from(coeff[order - k - 1]);
         }
         let prediction = i32::try_from((sum + (1 << 15)) >> 16).ok()?;
-        out[n] = x[n].wrapping_add(clip23(prediction));
+        out[n] = zigzag(x[n].wrapping_add(clip23(prediction)));
     }
     Some(())
 }
@@ -2056,7 +2087,7 @@ struct Prediction {
 
 /// The cheapest predictor for `x`, fixed or adaptive: its bits — the
 /// samples' codes and the predictor's own fields — its adaptive and fixed
-/// orders, and its reflection coefficient indices. Its residual is left in
+/// orders, and its reflection coefficient indices. Its zigzagged residual is left in
 /// `search.best`.
 fn search_prediction(
     x: &[i32],
@@ -2073,7 +2104,7 @@ fn search_prediction(
         if bits < best_bits {
             best_bits = bits;
             best = (0, order);
-            search.best.copy_from_slice(&search.work);
+            search.best.copy_from_slice(&search.codes);
         }
     }
     let fixed_bits = best_bits;
@@ -2097,34 +2128,25 @@ fn search_prediction(
         // Price the new split normally. After a rejected prediction its
         // scratch can be incomplete, so compute the entire order again.
         if previous_valid && indices[order - 1] == 0 {
-            search.work[order - 1] = x[order - 1];
             search.codes[order - 1] = zigzag(x[order - 1]);
             #[cfg(test)]
             {
                 let mut fresh = vec![0; x.len()];
                 assert_eq!(adaptive_batch(x, &coeff[..order], &mut fresh), Some(()));
-                assert_eq!(search.work, fresh);
-                assert!(
-                    search
-                        .codes
-                        .iter()
-                        .copied()
-                        .eq(fresh.into_iter().map(zigzag))
-                );
+                assert_eq!(search.codes, fresh);
             }
         } else {
-            previous_valid = adaptive_residual(x, &coeff[..order], &mut search.work).is_some();
+            previous_valid = adaptive_codes(x, &coeff[..order], &mut search.codes).is_some();
             if !previous_valid {
                 continue;
             }
-            zigzag_all(&search.work, &mut search.codes);
         }
         let bits =
             channel_bits(&search.codes, order, segment_samples, parameter_bits) + 8 * order as u64;
         if bits < best_bits {
             best_bits = bits;
             best = (order as u8, 0);
-            search.best.copy_from_slice(&search.work);
+            search.best.copy_from_slice(&search.codes);
         }
     }
     Prediction {
@@ -2151,23 +2173,23 @@ fn predict(
         .as_ref()
         .map_or(ch, |d| usize::from(d.order[ch]));
     let cached = set.cached[original].filter(|_| set.coded[ch] == set.samples[original]);
-    let (choice, residual) = if let Some(choice) = cached {
-        (choice, &set.residual[original])
+    let choice = if let Some(choice) = cached {
+        #[cfg(test)]
+        {
+            assert_eq!(
+                choice,
+                search_prediction(&set.coded[ch], parameter_bits, segment_samples, search)
+            );
+            assert_eq!(set.cached_codes[original], search.best);
+        }
+        // Each original channel occurs once in the permutation.
+        std::mem::swap(&mut set.codes[ch], &mut set.cached_codes[original]);
+        choice
     } else {
-        (
-            search_prediction(&set.coded[ch], parameter_bits, segment_samples, search),
-            &search.best,
-        )
+        let choice = search_prediction(&set.coded[ch], parameter_bits, segment_samples, search);
+        std::mem::swap(&mut set.codes[ch], &mut search.best);
+        choice
     };
-    zigzag_all(residual, &mut set.codes[ch]);
-    #[cfg(test)]
-    if cached.is_some() {
-        assert_eq!(
-            choice,
-            search_prediction(&set.coded[ch], parameter_bits, segment_samples, search)
-        );
-        assert_eq!(set.residual[original], search.best);
-    }
     let Prediction {
         adaptive,
         fixed,

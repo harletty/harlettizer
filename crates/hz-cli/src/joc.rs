@@ -237,7 +237,12 @@ const TRUE_PEAK_EVERY: u64 = 16;
 /// own state from one to the next, so that the stream is the one a single
 /// thread writes, to the byte.
 struct Coder {
+    // Return the previous frame's VRAM as soon as the fit has consumed it.
+    // The writer and fold need not retain any pinned or device storage.
+    #[cfg(hz_gpu)]
+    recycle: std::sync::mpsc::Sender<hz_joc::estimate::Plan>,
     probe: Lane<Probe>,
+    probe_depth: u64,
     stream: Lane<Stream>,
     estimator: Estimator,
     elements: usize,
@@ -267,6 +272,8 @@ struct Coder {
 /// probe decoded of it, and the elements' samples and renders its gains are
 /// fitted from and its object metadata states.
 struct Job {
+    #[cfg(hz_gpu)]
+    plan: Option<hz_joc::estimate::Plan>,
     core: Vec<Vec<f32>>,
     decoded: Vec<Vec<f32>>,
     signals: Vec<Vec<f32>>,
@@ -276,6 +283,8 @@ struct Job {
 impl Job {
     fn new(channels: usize, elements: usize) -> Self {
         Self {
+            #[cfg(hz_gpu)]
+            plan: None,
             core: vec![vec![0.0; FRAME_SAMPLES]; channels],
             decoded: vec![vec![0.0; FRAME_SAMPLES]; channels],
             signals: vec![vec![0.0; FRAME_SAMPLES]; elements],
@@ -289,6 +298,10 @@ impl Job {
 /// the stream's encoder will code, and decodes it for the gains to be fitted
 /// to.
 struct Probe {
+    #[cfg(hz_gpu)]
+    spare_gpu: std::sync::mpsc::Receiver<hz_joc::estimate::Plan>,
+    #[cfg(hz_gpu)]
+    ahead: Option<hz_joc::estimate::Ahead>,
     encoder: Encoder,
     placeholder: Vec<u8>,
     scratch: Vec<u8>,
@@ -344,6 +357,15 @@ impl Stage for Probe {
             .map_err(|e| Error::refused(&self.out, e.0))?;
         for (ch, decoded) in job.decoded.iter_mut().enumerate() {
             decoded.copy_from_slice(self.encoder.decoded(ch).expect("reconstructing"));
+        }
+        #[cfg(hz_gpu)]
+        if let Some(ahead) = &mut self.ahead {
+            job.plan = self.spare_gpu.try_recv().ok();
+            ahead.prepare(
+                &CORE.map(|ch| job.decoded[ch].as_slice()),
+                &job.signals,
+                &mut job.plan,
+            );
         }
         Ok(job)
     }
@@ -541,6 +563,7 @@ impl Writer {
         downmix: Option<u8>,
         out: &Path,
         threads: bool,
+        gpu: Option<bool>,
     ) -> Result<Self> {
         let count = elements.len();
         if count == 0 {
@@ -568,7 +591,7 @@ impl Writer {
         };
         Ok(Self {
             feed,
-            coder: Coder::new(config, carried, lfe, downmix, out, threads)?,
+            coder: Coder::new(config, carried, lfe, downmix, out, threads, gpu)?,
         })
     }
 
@@ -681,7 +704,7 @@ impl Writer {
     /// written; the frame it holds for the next payload stays unwritten, as
     /// on one thread.
     pub fn stop(&mut self, e: Error, out: &mut Vec<u8>) -> Error {
-        match self.coder.settle(out) {
+        match self.coder.settle_input(out) {
             Ok(()) => e,
             Err(first) => first,
         }
@@ -906,6 +929,7 @@ impl Coder {
         downmix: Option<u8>,
         out: &Path,
         threads: bool,
+        gpu: Option<bool>,
     ) -> Result<Self> {
         let encoder = || {
             let mut encoder =
@@ -938,7 +962,24 @@ impl Coder {
             }
             size = SKIP_LIMIT;
         }
+        #[cfg(hz_gpu)]
+        let (recycle, spare_gpu) = std::sync::mpsc::channel();
+        #[cfg(not(hz_gpu))]
+        debug_assert!(gpu.is_none());
         let probe = Probe {
+            #[cfg(hz_gpu)]
+            spare_gpu,
+            #[cfg(hz_gpu)]
+            ahead: gpu
+                .map(|verify| {
+                    hz_joc::estimate::Ahead::new(CORE.len(), count, verify).ok_or_else(|| {
+                        Error::unsupported(
+                            out,
+                            "GPU unavailable for joint object coding".to_string(),
+                        )
+                    })
+                })
+                .transpose()?,
             encoder: probe,
             placeholder: vec![0; size],
             scratch: Vec::new(),
@@ -958,6 +999,16 @@ impl Coder {
             hold: None,
         };
         Ok(Self {
+            #[cfg(hz_gpu)]
+            recycle,
+            #[cfg(hz_gpu)]
+            probe_depth: if threads && probe.ahead.is_some() {
+                5
+            } else {
+                1
+            },
+            #[cfg(not(hz_gpu))]
+            probe_depth: 1,
             probe: Lane::new(probe, "joc-probe", threads),
             stream: Lane::new(stream, "joc-stream", threads),
             estimator: Estimator::new(count, 0),
@@ -1014,7 +1065,7 @@ impl Coder {
             self.push(job, out)?;
         }
         match folds.failed {
-            Some(e) => self.refuse(e, out),
+            Some(e) => self.input_error(e, out),
             None => Ok(()),
         }
     }
@@ -1025,12 +1076,12 @@ impl Coder {
         if let Some(trace) = &mut self.trace {
             let signals: Vec<&[f32]> = job.signals.iter().map(Vec::as_slice).collect();
             if let Err(e) = trace.frame(&signals, &job.renders) {
-                return self.refuse(e, out);
+                return self.input_error(e, out);
             }
         }
         self.probe.send(job);
         self.probed += 1;
-        if self.probed - self.fitted > 1 {
+        if self.probed - self.fitted > self.probe_depth {
             self.fit(out)?;
         }
         Ok(())
@@ -1040,16 +1091,27 @@ impl Coder {
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<()> {
         if let Some(trace) = &mut self.trace {
             if let Err(e) = trace.finish() {
-                return self.refuse(e, out);
+                return self.input_error(e, out);
             }
         }
-        if self.probed > self.fitted {
+        while self.probed > self.fitted {
             self.fit(out)?;
         }
         if self.fitted > 0 {
             match self.room(self.fitted - 1) {
                 Ok(room) => self.estimator.budget = room,
                 Err(e) => return self.refuse(e, out),
+            }
+            #[cfg(hz_gpu)]
+            {
+                self.probe.close();
+                if let Lane::Here { stage, .. } = &mut self.probe {
+                    if let Some(ahead) = &mut stage.ahead {
+                        let mut plan = stage.spare_gpu.try_recv().ok();
+                        ahead.prepare(&[&[0f32; FRAME_SAMPLES][..]; CORE.len()], &[], &mut plan);
+                        self.estimator.exchange(&mut plan);
+                    }
+                }
             }
             let joc = self.estimator.finish().map(|joc| joc.to_bytes());
             self.stream.send(Write::Last { joc });
@@ -1075,12 +1137,23 @@ impl Coder {
                 Err(e) => return self.refuse(e, out),
             }
         }
+        #[cfg(hz_gpu)]
+        let mut job = job;
+        #[cfg(hz_gpu)]
+        self.estimator.exchange(&mut job.plan);
         let decoded = CORE.map(|ch| job.decoded[ch].as_slice());
         let signals: Vec<&[f32]> = job.signals.iter().map(Vec::as_slice).collect();
         let joc = self
             .estimator
             .push(&decoded, &signals, &self.present)
             .map(|joc| joc.to_bytes());
+        #[cfg(hz_gpu)]
+        {
+            self.estimator.exchange(&mut job.plan);
+            if let Some(plan) = job.plan.take() {
+                let _ = self.recycle.send(plan);
+            }
+        }
         self.renders.copy_from_slice(&job.renders);
         self.stream.send(Write::Frame { job, joc });
         self.writing += 1;
@@ -1113,6 +1186,21 @@ impl Coder {
             self.take(written, out)?;
         }
         Ok(())
+    }
+
+    // On an upstream failure, match the single-frame probe exactly.
+    // The last input remains unpaired. Earlier probe or writer errors win.
+    // Errors inside fit() use refuse() directly and never re-enter this drain.
+    fn settle_input(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        while self.probed - self.fitted > 1 {
+            self.fit(out)?;
+        }
+        self.settle(out)
+    }
+
+    fn input_error(&mut self, e: Error, out: &mut Vec<u8>) -> Result<()> {
+        self.settle_input(out)?;
+        Err(e)
     }
 
     /// Stop at `e`, found coding a frame the stream's encoder has not reached:
@@ -1411,7 +1499,7 @@ mod tests {
     ) -> std::collections::BTreeMap<u16, f64> {
         const FRAMES: usize = 33;
         let out = PathBuf::from("test.ec3");
-        let mut writer = Writer::new(config(), beds(2), true, Some(2), &out, true).unwrap();
+        let mut writer = Writer::new(config(), beds(2), true, Some(2), &out, true, None).unwrap();
         let mut stream = Vec::new();
         let input = vec![0f32; 2 * FRAME_SAMPLES];
         for k in 0..FRAMES {
@@ -1553,7 +1641,8 @@ mod tests {
         let mut kept = Vec::new();
         let width = elements.len();
         let out = PathBuf::from("test.ec3");
-        let mut writer = Writer::new(config(), elements, true, Some(2), &out, threads).unwrap();
+        let mut writer =
+            Writer::new(config(), elements, true, Some(2), &out, threads, None).unwrap();
         assert_lanes(&writer, threads);
         let mut seed = 9u32;
         let mut stream = Vec::new();
@@ -2042,7 +2131,7 @@ mod tests {
     ) -> Ended {
         let width = elements.len();
         let out = PathBuf::from("test.ec3");
-        let writer = Writer::new(config(), elements, true, Some(2), &out, threads).unwrap();
+        let writer = Writer::new(config(), elements, true, Some(2), &out, threads, None).unwrap();
         let mut writer = prepare(writer);
         assert_lanes(&writer, threads);
         let mut seed = 9u32;
@@ -2168,6 +2257,7 @@ mod tests {
                 Some(2),
                 Path::new("-"),
                 false,
+                None,
             )
             .unwrap()
             .evolution_bytes();
