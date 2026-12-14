@@ -729,11 +729,10 @@ mod tests {
                 None,
                 "iamf",
             ));
-            #[cfg(feature = "libopus")]
             cases.push((
-                "bed-libopus",
+                "bed-opus-32",
                 Codec::Opus { bitrate: 32_000 },
-                DEFAULT_FRAME,
+                480,
                 None,
                 "iamf",
             ));
@@ -829,18 +828,14 @@ mod tests {
             let account = std::fs::read(&report).unwrap();
             assert!(!audio.is_empty());
             assert!(account.starts_with(b"element "));
+            encode(32_000, 240).unwrap_err();
+            assert_eq!(std::fs::read(&out).unwrap(), audio);
+            assert_eq!(std::fs::read(&report).unwrap(), account);
             for (bitrate, frame) in [(32_000, 960), (48_000, 480)] {
-                if cfg!(feature = "libopus") {
-                    std::fs::write(&report, b"old report").unwrap();
-                    encode(bitrate, frame).unwrap();
-                    assert!(std::fs::read(&out).unwrap() != audio);
-                    assert!(std::fs::read(&report).unwrap().starts_with(b"element "));
-                } else {
-                    let err = encode(bitrate, frame).unwrap_err();
-                    assert!(err.to_string().contains("--features libopus"));
-                    assert!(std::fs::read(&out).unwrap() == audio);
-                    assert!(std::fs::read(&report).unwrap() == account);
-                }
+                std::fs::write(&report, b"old report").unwrap();
+                encode(bitrate, frame).unwrap();
+                assert_ne!(std::fs::read(&out).unwrap(), audio);
+                assert!(std::fs::read(&report).unwrap().starts_with(b"element "));
             }
         }
     }

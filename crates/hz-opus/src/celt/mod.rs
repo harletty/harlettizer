@@ -27,18 +27,18 @@ Written by Jean-Marc Valin and Koen Vos */
 
 /* Frame packing: Copyright (c) 2011 Xiph.Org Foundation, Jean-Marc Valin.
 Distributed under the same terms as above. */
-//! Opus framing and state for the 48 kHz CELT-only IAMF profiles.
-mod analysis;
+//! Opus mode selection, framing and state for 48 kHz IAMF profiles.
+pub(crate) mod analysis;
 mod bands;
 mod celt_lpc;
 mod encoder;
 mod fixedvec;
 mod mathops;
 mod modes;
-mod pitch;
+pub(crate) mod pitch;
 mod pvq;
 mod quant_bands;
-mod range_coder;
+pub(crate) mod range_coder;
 mod rate;
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 mod x86;
@@ -71,31 +71,133 @@ fn reject_dc<const CHANNELS: usize>(input: &[f32], output: &mut [f32], state: &m
     *state = dc;
 }
 
-pub(super) struct State {
-    encoder: CeltEncoder,
-    analysis: TonalityAnalysisState,
-    dc: [f32; 2],
-    history: [f32; 384],
-    rate: usize,
+// OPUS_SIGNAL_MUSIC, VBR, complexity 10, fixed allocation. The channel
+// and bandwidth hysteresis thresholds cannot be crossed after the first
+// packet because rate and duration are constant. The detector still runs
+// once per packet, including when a packet contains several CELT frames.
+fn end_band(profile: Profile, rate: usize, channels: usize, info: analysis::AnalysisInfo) -> usize {
+    if matches!(profile, Profile::Lfe) {
+        return 13;
+    }
+    let automatic = match rate {
+        ..=10_999 => 17,
+        11_000..=11_999 => 19,
+        _ => 21,
+    };
+    if !info.valid {
+        return automatic;
+    }
+    // CELT uses Wideband for a Mediumband decision.
+    let detected = match info.bandwidth {
+        ..=12 => 13,
+        13..=16 => 17,
+        17..=18 => 19,
+        _ => 21,
+    };
+    let floor = if rate <= 18_000 * channels {
+        13
+    } else if rate <= 30_000 * channels {
+        17
+    } else if rate <= 44_000 * channels {
+        19
+    } else {
+        21
+    };
+    automatic.min(detected.max(floor))
 }
-impl State {
-    pub(super) fn new(profile: Profile, rate: usize) -> Self {
-        let mut encoder = CeltEncoder::new(modes::default_mode(), profile.channels());
-        encoder.set_end_band(if matches!(profile, Profile::Lfe) {
-            13
+
+fn reduce_width(pcm: &mut [f32], rate: usize, previous: &mut f32) {
+    let reduction = match rate {
+        ..=15_999 => 1.,
+        16_000..=32_000 => (2048 * (32_000 - rate) / (rate - 14_000)) as f32 / 16384.,
+        _ => 0.,
+    };
+    for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+        let gain = if i < 120 {
+            let w = window::WINDOW[i] * window::WINDOW[i];
+            w * reduction + (1. - w) * *previous
         } else {
-            21
-        });
+            reduction
+        };
+        let side = gain * (0.5 * (pair[0] - pair[1]));
+        pair[0] -= side;
+        pair[1] += side;
+    }
+    *previous = reduction;
+}
+
+// At exactly 12,999 bit/s on a 10 ms stereo input, floating-point
+// interpolation between two identical music thresholds can truncate
+// 10,000 to 9,999. Only the very first packet can change the decision.
+fn first_stereo_threshold(pcm: &[f32]) -> usize {
+    let (mut xx, mut xy, mut yy) = (0f32, 0f32, 0f32);
+    for block in pcm.chunks_exact(8) {
+        let (mut l, mut c, mut r) = (0., 0., 0.);
+        for pair in block.chunks_exact(2) {
+            l += pair[0] * pair[0];
+            c += pair[0] * pair[1];
+            r += pair[1] * pair[1];
+        }
+        xx += l;
+        xy += c;
+        yy += r;
+    }
+    xx *= 0.25;
+    yy *= 0.25;
+    if xx.max(yy) <= 8e-4 {
+        return 10_000;
+    }
+    let x = xx.sqrt();
+    let y = yy.sqrt();
+    let corr = (xy * 0.25).clamp(0., x * y) / (1e-15 + x * y);
+    let loudness = (x.sqrt() - y.sqrt()).abs() / (1e-15 + x.sqrt() + y.sqrt());
+    let width = 20. * (((1. - corr * corr).sqrt() * loudness) / 100.);
+    ((1. - width) * 10_000. + width * 10_000.) as usize
+}
+
+enum Mode {
+    Undecided,
+    Celt(Box<CeltEncoder>),
+    Silk(Box<crate::silk::State>),
+}
+impl Mode {
+    fn celt(profile: Profile, rate: usize) -> Self {
+        let mut encoder = CeltEncoder::new(modes::default_mode(), profile.channels());
         encoder.complexity = 10;
         encoder.set_bitrate(rate as i32).unwrap();
         encoder.set_vbr(true);
         encoder.set_constrained_vbr(true);
+        Self::Celt(Box::new(encoder))
+    }
+}
+
+pub(super) struct State {
+    mode: Mode,
+    analysis: TonalityAnalysisState,
+    dc: [f32; 2],
+    history: [f32; 384],
+    rate: usize,
+    previous_reduction: f32,
+}
+impl State {
+    pub(super) fn new(profile: Profile, rate: usize, frame: Option<usize>) -> Self {
+        let mode = if frame == Some(480) && rate == 12_999 && profile.channels() == 2 {
+            Mode::Undecided
+        } else if frame == Some(480) && rate < 13_000 {
+            Mode::Silk(Box::new(crate::silk::State::new(matches!(
+                profile,
+                Profile::Lfe
+            ))))
+        } else {
+            Mode::celt(profile, rate)
+        };
         Self {
-            encoder,
+            mode,
             analysis: TonalityAnalysisState::new(48000),
             dc: [0.; 2],
             history: [0.; 384],
             rate,
+            previous_reduction: 0.,
         }
     }
     pub(super) fn packet(
@@ -122,6 +224,43 @@ impl State {
             n,
             24,
         );
+        if matches!(self.mode, Mode::Undecided) {
+            self.mode = if first_stereo_threshold(pcm) == 10_000 {
+                Mode::Silk(Box::new(crate::silk::State::new(false)))
+            } else {
+                Mode::celt(profile, self.rate)
+            };
+        }
+        let encoder = match &mut self.mode {
+            Mode::Undecided => unreachable!(),
+            Mode::Celt(celt) => celt,
+            Mode::Silk(silk) => {
+                let mut filtered = [0.; 960];
+                let dst = &mut filtered[..pcm.len()];
+                if ch == 1 {
+                    reject_dc::<1>(pcm, dst, &mut self.dc);
+                } else {
+                    reject_dc::<2>(pcm, dst, &mut self.dc);
+                }
+                return silk.packet(
+                    pcm,
+                    dst,
+                    self.rate,
+                    info.valid.then_some(info.activity_probability),
+                    out,
+                );
+            }
+        };
+        let overhead = (48000 / n).saturating_sub(50);
+        let coded = if ch == 2 && self.rate <= 16_000 + 100 * overhead {
+            1
+        } else {
+            ch
+        };
+        let equivalent = self.rate - (40 * coded + 20) * overhead;
+        let band = end_band(profile, equivalent, coded, info);
+        encoder.stream_channels = coded;
+        encoder.set_end_band(band);
         if count > 1 {
             self.analysis.set_read_cursor(cursor);
         }
@@ -131,7 +270,7 @@ impl State {
             if count > 1 {
                 info = self.analysis.get_info(frame);
             }
-            self.encoder.set_analysis(&info);
+            encoder.set_analysis(&info);
             // The Opus audio application adds 4 ms before CELT's 2.5 ms overlap.
             // Retain the tail even when the frame is shorter than that delay.
             let delay = 192 * ch;
@@ -145,16 +284,22 @@ impl State {
                 reject_dc::<2>(input, dst, &mut self.dc);
             }
             self.history[..delay].copy_from_slice(&filtered[input.len()..][..delay]);
+            if ch == 2 && equivalent < 32_000 {
+                reduce_width(
+                    &mut filtered[..input.len()],
+                    equivalent,
+                    &mut self.previous_reduction,
+                );
+            }
             // For long packets libopus limits each 20 ms payload to its
             // nominal byte budget less the TOC byte.
             let max = if count == 1 {
                 1275
             } else {
-                self.rate / 400 - 1
+                (self.rate / 400 - 1).min(1275)
             };
             let mut rc = RangeCoder::new_encoder(max as u32);
-            self.encoder
-                .encode(&filtered[..input.len()], frame, &mut rc);
+            encoder.encode(&filtered[..input.len()], frame, &mut rc);
             rc.done();
             if rc.error != 0 {
                 return Err(Error::NoSpace);
@@ -173,12 +318,13 @@ impl State {
             2 => 2,
             _ => 3,
         };
-        let base = if matches!(profile, Profile::Lfe) {
-            0x80
-        } else {
-            0xe0
+        let base = match band {
+            13 => 0x80,
+            17 => 0xa0,
+            19 => 0xc0,
+            _ => 0xe0,
         };
-        out[0] = base | (((frame / 120).ilog2() as u8) << 3) | ((ch as u8 - 1) << 2) | code;
+        out[0] = base | (((frame / 120).ilog2() as u8) << 3) | ((coded as u8 - 1) << 2) | code;
         let mut pos = 1;
         if count == 3 {
             out[1] = 3 | if same { 0 } else { 128 };

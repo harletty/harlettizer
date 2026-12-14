@@ -86,8 +86,7 @@ impl Codec {
 #[cfg(feature = "opus")]
 const LFE_SHARE: u32 = 4;
 
-/// The fewest bits a second an Opus substream is given, however low the
-/// rate asked: below this libopus stops being music-grade.
+/// Minimum rate per Opus substream, including LFE and coupled pairs.
 #[cfg(feature = "opus")]
 const MIN_SUBSTREAM_BITRATE: u32 = 12_000;
 
@@ -1525,7 +1524,9 @@ mod tests {
     #[cfg(feature = "opus")]
     #[test]
     fn opus_selects_native_profiles_across_music_bitrates() {
-        for bitrate in [45_000, 48_000, 64_000, 95_000, 96_000, 97_000, 192_000] {
+        for bitrate in [
+            0, 12_000, 32_000, 45_000, 48_000, 64_000, 95_000, 96_000, 97_000, 192_000,
+        ] {
             let config = Config {
                 frame: 960,
                 ..config(Codec::Opus { bitrate })
@@ -1546,46 +1547,29 @@ mod tests {
 
     #[cfg(feature = "opus")]
     #[test]
-    fn short_low_rate_lfe_requires_libopus() {
+    fn short_low_rate_lfe_uses_native_opus() {
         let config = Config {
             frame: 480,
             ..config(Codec::Opus { bitrate: 48_000 })
         };
-        let mut opened = false;
-        let writer = Writer::open_with(config, None, || {
-            opened = true;
-            Ok(Cursor::new(Vec::new()))
-        });
-        assert_eq!(opened, cfg!(feature = "libopus"));
-        #[cfg(feature = "libopus")]
-        {
-            let writer = writer.unwrap();
-            let Coding::Here(Coder::Opus { encoders, .. }) = writer.coding else {
-                panic!("expected Opus substreams");
-            };
-            for (stream, encoder) in writer.substreams.iter().zip(encoders) {
-                assert_eq!(
-                    stream.lfe,
-                    matches!(encoder, opus::StreamEncoder::Libopus(_))
-                );
-            }
-        }
-        #[cfg(not(feature = "libopus"))]
-        {
-            let Err(Error::Unsupported(message)) = writer else {
-                panic!("expected an unsupported LFE allocation");
-            };
-            assert!(message.contains("LFE") && message.contains("--features libopus"));
-        }
+        let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+        let Coding::Here(Coder::Opus { encoders, .. }) = writer.coding else {
+            panic!("expected Opus substreams");
+        };
+        assert!(
+            encoders
+                .iter()
+                .all(|e| matches!(e, opus::StreamEncoder::Native(_)))
+        );
     }
 
-    /// Check complete 7.1.4 streams, including both trims and the flush unit.
     #[cfg(feature = "libopus")]
     #[test]
     #[ignore = "requires the matching libopus 1.6.1 build (scripts/opus-packets.sh)"]
     fn native_iamf_matches_libopus() {
         for bitrate in [
-            32_000, 45_000, 48_000, 52_000, 64_000, 95_000, 96_000, 128_000, 192_000, 224_000,
+            0, 6_000, 12_000, 12_999, 13_000, 32_000, 45_000, 48_000, 52_000, 64_000, 95_000,
+            96_000, 128_000, 192_000, 224_000,
         ] {
             for frame in [480, 960, 1920, 2880] {
                 let config = Config {
@@ -1604,7 +1588,7 @@ mod tests {
                         bitrate: if stream.lfe {
                             (bitrate / 4).max(12_000)
                         } else {
-                            bitrate * channels as u32
+                            (bitrate * channels as u32).max(12_000)
                         },
                         lfe: stream.lfe,
                     })
@@ -1960,7 +1944,7 @@ mod tests {
             Codec::Opus { bitrate: 64_000 },
             Codec::Opus { bitrate: 96_000 },
         ]);
-        #[cfg(feature = "libopus")]
+        #[cfg(feature = "opus")]
         codecs.push(Codec::Opus { bitrate: 32_000 });
         let mut objects = vec![Element::Channels(LFE)];
         objects.extend(vec![object(PositionKind::Cart16); 19]);

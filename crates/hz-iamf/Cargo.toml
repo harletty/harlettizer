@@ -18,8 +18,7 @@ hz-opus = { workspace = true, optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [features]
-# Native CELT works without a system library. The optional fallback
-# also supplies the reference encoder and decoder for differential tests.
+# Native 48 kHz encoding. Only differential tests need the C reference.
 opus = ["dep:hz-opus"]
 libopus = ["opus", "dep:pkg-config"]
 

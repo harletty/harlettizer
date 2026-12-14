@@ -7,8 +7,7 @@
 #   scripts/install-local.sh               build main and install it
 #   scripts/install-local.sh --any-branch  install the current branch anyway
 #
-# Builds native Opus in release. Set HZ_LIBOPUS=1 to include the optional
-# fallback for other rates (needs libopus development files, see docs/iamf.md).
+# Builds native Opus in release.
 # python3 reads Cargo's build messages, to find where it put the program.
 #
 # Installs into $PREFIX (default ~/.local):
@@ -56,11 +55,7 @@ command -v python3 >/dev/null || {
   echo "python3 is needed to read Cargo's build messages" >&2
   exit 1
 }
-opus_feature=opus
-if [ "${HZ_LIBOPUS:-0}" = 1 ]; then
-  opus_feature=libopus
-fi
-messages="$(cargo build --release --locked -p hz-cli --features "$opus_feature" \
+messages="$(cargo build --release --locked -p hz-cli --features opus \
   --message-format=json-render-diagnostics)"
 built=""
 IFS= read -r -d '' built < <(
@@ -84,8 +79,7 @@ fi
 bin="$PREFIX/bin/harlettizer"
 install -d "$PREFIX/bin"
 # Copied beside the old one and renamed over it: a run in progress keeps its
-# file. Run once first, so a copy that cannot start (libopus missing at run
-# time) never replaces one that can.
+# file. Run once first, so a copy that cannot start never replaces one that can.
 install -m 755 "$built" "$bin.new"
 if ! "$bin.new" --version >/dev/null; then
   rm -f "$bin.new"

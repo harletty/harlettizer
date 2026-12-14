@@ -53,3 +53,40 @@ fn continuous_noise_with_changing_frame_duration() {
         }
     }
 }
+
+/// FNV-1a over 32 successive 10 ms packets, each followed by its
+/// OPUS_GET_FINAL_RANGE as four little-endian bytes. Seed as above.
+#[test]
+fn low_rate_iamf_packets() {
+    use Profile::{Lfe, Mono, Stereo};
+    for (profile, rate, expected) in [
+        (Lfe, 12_000, 0xe28198ba5d85db48),
+        (Mono, 12_500, 0xf618ba0b8cce8cd0),
+        (Stereo, 12_000, 0x028e33e201efbe35),
+        (Stereo, 19_999, 0x843272d812671a61),
+        (Stereo, 21_000, 0xc4070d238a92ab3c),
+    ] {
+        let mut encoder = Encoder::for_iamf(profile, rate, 480).unwrap();
+        let mut seed = 17u32;
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut pcm = vec![0.0; 480 * profile.channels()];
+        for _ in 0..32 {
+            for sample in &mut pcm {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (seed as i32 as f32) * 2.3283064e-10;
+            }
+            let packet = encoder.encode(&pcm).unwrap();
+            assert_eq!(packet[0] & 0x80 == 0, rate < 13_000);
+            for &byte in packet {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            for byte in encoder.final_range().to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+        // Only CELT uses host-dependent reciprocal estimates here.
+        if rate < 13_000 || cfg!(feature = "scalar") || !cfg!(target_arch = "x86_64") {
+            assert_eq!(hash, expected, "{profile:?} at {rate} bit/s");
+        }
+    }
+}

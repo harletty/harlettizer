@@ -31,7 +31,7 @@ pub struct Settings {
 /// Each encoder owns prediction state and a packet buffer.
 pub(crate) enum StreamEncoder {
     Native(Box<hz_opus::Encoder>),
-    #[cfg(feature = "libopus")]
+    #[cfg(all(feature = "libopus", test))]
     Libopus(Encoder),
 }
 
@@ -44,35 +44,20 @@ impl StreamEncoder {
             (1, true) => Some(Profile::Lfe),
             _ => None,
         };
-        if let Some(encoder) =
-            profile.and_then(|p| hz_opus::Encoder::for_iamf(p, settings.bitrate, frame))
-        {
-            return Ok(Self::Native(Box::new(encoder)));
-        }
-        #[cfg(feature = "libopus")]
-        {
-            Ok(Self::Libopus(Encoder::new(settings)?))
-        }
-        #[cfg(not(feature = "libopus"))]
-        {
-            let stream = if settings.lfe {
-                "LFE"
-            } else if settings.channels == 2 {
-                "stereo"
-            } else {
-                "mono"
-            };
-            Err(crate::Error::Unsupported(format!(
-                "native Opus cannot encode the {stream} substream at {} bit/s with {frame}-sample frames. Use 96 kbit/s per channel or build with `--features libopus`",
-                settings.bitrate
-            )))
-        }
+        profile
+            .and_then(|p| hz_opus::Encoder::for_iamf(p, settings.bitrate, frame))
+            .map(|encoder| Self::Native(Box::new(encoder)))
+            .ok_or_else(|| {
+                crate::Error::Unsupported(format!(
+                    "invalid Opus settings {settings:?} for {frame}-sample frames"
+                ))
+            })
     }
 
     pub(crate) fn lookahead(&self) -> usize {
         match self {
             Self::Native(e) => e.lookahead(),
-            #[cfg(feature = "libopus")]
+            #[cfg(all(feature = "libopus", test))]
             Self::Libopus(e) => e.lookahead(),
         }
     }
@@ -80,7 +65,7 @@ impl StreamEncoder {
     pub(crate) fn encode(&mut self, pcm: &[f32]) -> std::io::Result<&[u8]> {
         match self {
             Self::Native(e) => e.encode(pcm).map_err(std::io::Error::other),
-            #[cfg(feature = "libopus")]
+            #[cfg(all(feature = "libopus", test))]
             Self::Libopus(e) => e.encode(pcm).map_err(std::io::Error::other),
         }
     }
