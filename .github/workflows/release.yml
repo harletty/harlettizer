@@ -110,7 +110,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p smoke
-          cargo run --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
+          cargo run --release --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
           "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/smoke.iamf --codec opus
           test -s smoke/smoke.iamf
           # 32 kbit/s per channel exercises the fallback in the shipped binary.

@@ -1,5 +1,7 @@
 //! Packet fingerprints from the floating-point libopus 1.6.1 reference.
-//! The short noise sequence has the same output with and without x86 dispatch.
+//! Keep the CPU-sensitive mono seed 17 in the same-host libopus comparison
+//! (native_audio_matches_libopus, changing durations, kind 1). The fixed
+//! mono vector here uses seed 13 and checks every packet byte by hash.
 //! scripts/opus-packets.sh compares all bytes on longer streams.
 use hz_opus::{Encoder, Profile};
 
@@ -8,9 +10,9 @@ fn continuous_noise_with_changing_frame_duration() {
     let expected: [[(usize, u32, u64); 4]; 3] = [
         [
             (3, 0x01000000, 0x4189d61b7b9ecc5a),
-            (92, 0x037efc00, 0x8c7327c317708461),
-            (115, 0x180a3d00, 0x1622135fcdb6c1a0),
-            (225, 0x017c9200, 0x0d0ad7ad0f632a33),
+            (92, 0x05173400, 0xded90e243f6ce907),
+            (116, 0x129b1c00, 0x8c38cd1e7242b029),
+            (225, 0x1a915800, 0xc1a4b518d99f3d8d),
         ],
         [
             (3, 0x01000000, 0x1d83321b66d3c1ae),
@@ -30,7 +32,11 @@ fn continuous_noise_with_changing_frame_duration() {
         .zip(expected)
     {
         let mut encoder = Encoder::new(profile);
-        let mut seed = 17u32;
+        let mut seed: u32 = if matches!(profile, Profile::Mono) {
+            13
+        } else {
+            17
+        };
         for (frame, expected) in [120, 240, 480, 960].into_iter().zip(packets) {
             let pcm: Vec<_> = (0..frame * profile.channels())
                 .map(|_| {

@@ -62,7 +62,10 @@ On x86-64 the second enables the usual CPU dispatch, including explicit
 fused operations in AVX2 correlation. The Rust and C encoders use the same
 CPU for each comparison. Other builds can produce different bytes even at
 the same version. In particular, the CachyOS znver4 package differs on this
-corpus. The live comparison is opt-in so an arbitrary system library cannot
+corpus. The live comparison runs in a separate CI job.
+It includes the changing-duration mono noise sequence with seed 17, whose
+960-sample packet differed between hosts. The fixed mono fingerprint uses
+seed 13. Local live tests are opt-in so an arbitrary system library cannot
 be mistaken for either reference. To check a local library explicitly, run
 
 ```sh

@@ -212,6 +212,11 @@ impl<'a> RangeEncoder<'a> {
             self.buf[0] = (self.buf[0] & !mask) | flags;
         } else if let Some(byte) = &mut self.pending {
             *byte = (*byte & !mask) | flags;
+        } else if self.run > 0 {
+            // A leading 0xff is already encoded but still awaits a carry.
+            // Separate it from the run without flushing the remaining bytes.
+            self.pending = Some(!mask | flags);
+            self.run -= 1;
         } else if self.width <= TOP >> n {
             self.low = (self.low & !(u32::from(mask) << SHIFT)) | (u32::from(flags) << SHIFT);
         } else {

@@ -131,3 +131,40 @@ fn iamf_mode_boundaries_and_fixed_frame_size() {
         assert!(Encoder::for_iamf(profile, max, 240).is_none());
     }
 }
+
+#[test]
+fn patch_deferred_leading_ones_matches_direct_encoding() {
+    fn encode(count: usize, n: u32, value: u8, patch: bool, suffix: bool) -> [u8; 16] {
+        let mut buf = [0; 16];
+        let mut enc = RangeEncoder::new(&mut buf);
+        for i in 0..count {
+            let bit = patch || i >= n as usize || value & (1 << (n as usize - 1 - i)) != 0;
+            enc.bit(bit, 1).unwrap();
+        }
+        if patch {
+            enc.patch(value, n).unwrap();
+        }
+        if suffix {
+            enc.uint(7, 17).unwrap();
+            enc.bit(true, 3).unwrap();
+            enc.bits(5, 3).unwrap();
+        }
+        enc.finish().unwrap();
+        buf
+    }
+
+    assert_eq!(&encode(9, 1, 0, true, false)[..2], &[0x7f, 0x80]);
+    for count in [8, 9, 15, 16, 17, 24, 63, 64] {
+        for n in 1..=8 {
+            for value in 0..=u8::MAX >> (8 - n) {
+                for suffix in [false, true] {
+                    assert_eq!(
+                        encode(count, n, value, true, suffix),
+                        encode(count, n, value, false, suffix),
+                        "{count} flags, patch {n} bits with {value}, suffix={suffix}"
+                    );
+                }
+            }
+        }
+    }
+}
