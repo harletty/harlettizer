@@ -169,6 +169,22 @@ impl Mdct {
     /// The DCT-IV of `u`, times `scale`: the 256 paired up into the FFT's
     /// complex input, rotated in, transformed and rotated out.
     fn dct4(&mut self, u: &[f32; BLOCK], out: &mut [f32; BLOCK], scale: f32) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: this CPU supports AVX2.
+            return unsafe { self.dct4_avx2(u, out, scale) };
+        }
+        self.dct4_inner(u, out, scale);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn dct4_avx2(&mut self, u: &[f32; BLOCK], out: &mut [f32; BLOCK], scale: f32) {
+        self.dct4_inner(u, out, scale);
+    }
+
+    #[inline(always)]
+    fn dct4_inner(&mut self, u: &[f32; BLOCK], out: &mut [f32; BLOCK], scale: f32) {
         const M: usize = BLOCK;
         for n in 0..QUARTER {
             let (r, i) = (u[2 * n], u[M - 1 - 2 * n]);
@@ -189,6 +205,7 @@ impl Mdct {
     }
 
     /// An in-place radix-2 FFT over `re`/`im`, already in bit-reversed order.
+    #[inline(always)]
     fn fft(&mut self) {
         // Fixed stage sizes make the butterfly addresses and twiddle
         // strides constants. Keep the two rotations in their original order.
@@ -201,7 +218,7 @@ impl Mdct {
         self.stage::<64>();
     }
 
-    #[inline]
+    #[inline(always)]
     fn stage<const HALF: usize>(&mut self) {
         let step = QUARTER / (2 * HALF);
         for start in (0..QUARTER).step_by(2 * HALF) {
@@ -223,6 +240,40 @@ impl Mdct {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_the_portable_transform_in_both_directions() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut mdct = Mdct::new();
+        let mut seed = 12345u32;
+        for block in 0..64 {
+            let input = std::array::from_fn(|i| match block {
+                0 => [0.0, -0.0][i % 2],
+                1 => {
+                    if i == 17 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                _ => {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    (seed as i32 as f32) / (1u32 << 31) as f32
+                }
+            });
+            for scale in [-2.0 / WINDOW as f32, -2.0] {
+                let mut expected = [0.0; BLOCK];
+                let mut actual = [0.0; BLOCK];
+                mdct.dct4_inner(&input, &mut expected, scale);
+                // SAFETY: AVX2 was detected above.
+                unsafe { mdct.dct4_avx2(&input, &mut actual, scale) };
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+    }
 
     #[test]
     fn fixed_stages_match_the_radix_two_loop_bit_for_bit() {
