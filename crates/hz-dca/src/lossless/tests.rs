@@ -863,6 +863,35 @@ fn prediction_limits_hold_across_partial_and_overlapping_groups() {
 }
 
 #[test]
+fn paired_predictions_keep_lane_order_and_overflow() {
+    // All eight lane positions, including groups overlapping at the tail.
+    for len in [33, 34, 41, 63, 64, 65, 66] {
+        let mut x = vec![0; len];
+        let mut output = vec![0; len];
+        for i in 0..len - 1 {
+            for tap in [1 << 25, -(1 << 25) - 1] {
+                x[i] = 1 << 22;
+                assert_eq!(adaptive_residual(&x, &[tap], &mut output), None);
+            }
+            x[i] = 0;
+        }
+        // Multiplication by half a unit exercises rounding in both directions.
+        for (i, sample) in x.iter_mut().enumerate() {
+            *sample = 2 * i as i32 - 51;
+        }
+        let mut got = vec![0; len + 2];
+        assert_eq!(
+            adaptive_residual(&x, &[1 << 15], &mut got[1..=len]),
+            Some(())
+        );
+        assert_eq!((got[0], got[1], got[len + 1]), (0, x[0], 0));
+        for i in 1..len {
+            assert_eq!(got[i + 1], x[i] + ((x[i - 1] + 1) >> 1));
+        }
+    }
+}
+
+#[test]
 fn grouped_prediction_matches_each_scalar_sum() {
     let mut state = 17u32;
     let mut next = || {
