@@ -20,7 +20,8 @@ struct Tables {
 struct Slot {
   hipEvent_t ready{};
   bool cached{};
-  double *targets{}, *prefetch{};
+  double *targets{};
+  float *raw{}, *prefetch{};
   double *weights{}, *out{};
   float *in{};
   int m{}, count{};
@@ -102,6 +103,86 @@ __global__ void products(const float *slots, double *stats, int channels,
     v += double(x[k]) * y[k] + double(x[k + 64]) * y[k + 64];
   stats[(t * 12 + b) * width + j] = v;
 }
+// All 24 candidate suffixes are independent of the held gains. Preserve the
+// order of SteepBand::lay, including the forward sum of the 12 lookahead slots.
+__global__ void score_steps(const double *cells, int width, double *scores) {
+  const int band = blockIdx.y, split = blockIdx.x + 1, lane = threadIdx.x;
+  __shared__ double sums[15 + 6 * 15];
+  for (int j = lane; j < width; j += 32) {
+    double sum = 0;
+    for (int t = 24; t < 36; t++)
+      sum += cells[(12 * t + band) * width + j];
+    for (int t = 23; t >= split; t--)
+      sum += cells[(12 * t + band) * width + j];
+    sums[j] = sum;
+  }
+  __syncthreads();
+  if (15 + lane * 6 >= width)
+    return;
+  const double *g = sums + 15 + 6 * lane;
+  double a[5][5], r[5], x[5] = {}, trace = -0.;
+#pragma unroll
+  for (int i = 0; i < 5; i++) {
+    r[i] = g[i];
+#pragma unroll
+    for (int j = 0; j <= i; j++)
+      a[i][j] = a[j][i] = sums[i * (i + 1) / 2 + j];
+    trace += a[i][i];
+  }
+  const double ridge = double(1e-5f) * trace / 5. + 1e-12;
+#pragma unroll
+  for (int i = 0; i < 5; i++)
+    a[i][i] += ridge;
+  // Eliminate the RHS alongside the matrix. Equal pivots choose the
+  // last row, matching max_by. Tiny columns stay untouched.
+#pragma unroll
+  for (int i = 0; i < 5; i++) {
+    int p = i;
+    for (int j = i + 1; j < 5; j++)
+      if (fabs(a[j][i]) >= fabs(a[p][i]))
+        p = j;
+    for (int k = i; k < 5; k++) {
+      double tmp = a[p][k];
+      a[p][k] = a[i][k];
+      a[i][k] = tmp;
+    }
+    double tmp = r[p];
+    r[p] = r[i];
+    r[i] = tmp;
+    if (fabs(a[i][i]) < 1e-30)
+      continue;
+    for (int j = i + 1; j < 5; j++) {
+      double f = a[j][i] / a[i][i];
+      for (int k = i + 1; k < 5; k++)
+        a[j][k] -= f * a[i][k];
+      r[j] -= f * r[i];
+    }
+  }
+#pragma unroll
+  for (int i = 4; i >= 0; i--) {
+    if (fabs(a[i][i]) < 1e-30)
+      continue;
+    double dot = -0.;
+    for (int j = i + 1; j < 5; j++)
+      dot += a[i][j] * x[j];
+    x[i] = (r[i] - dot) / a[i][i];
+  }
+  double linear = -0., quadratic = 0;
+#pragma unroll
+  for (int i = 0; i < 5; i++) {
+    double row = -0.;
+#pragma unroll
+    for (int j = 0; j < 5; j++) {
+      int k = i >= j ? i * (i + 1) / 2 + j : j * (j + 1) / 2 + i;
+      row += sums[k] * x[j];
+    }
+    linear += x[i] * g[i];
+    quadratic += x[i] * row;
+  }
+  double err = g[5] - 2. * linear + quadratic;
+  scores[(lane * 12 + band) * 24 + split - 1] = err >= 0. ? err : 0.;
+}
+
 __global__ void inverse(const Tables *t, const float *slots, float *ring,
                         int phase) {
   __shared__ float2 z[64];
@@ -145,7 +226,7 @@ __global__ void inverse(const Tables *t, const float *slots, float *ring,
 // Only the 1536 samples under the Hann window are ever needed. Even
 // the earliest of their ten taps fits inside the two resident frames.
 __global__ void weigh(const Tables *t, const float *ring, double *out,
-                      int phase, int stride) {
+                      float *raw, int phase, int stride) {
   int col = blockIdx.y, n = blockIdx.x * 128 + threadIdx.x;
   int at = (phase + 24) * 64 + 1056 + n, k = at / 64, s = at % 64;
   const float *v = ring + col * 48 * 128;
@@ -157,6 +238,7 @@ __global__ void weigh(const Tables *t, const float *ring, double *out,
               v[t1 * 128 + s + 64] * t->h[g * 128 + 64 + s];
     sum = g == 0 ? a : sum + a;
   }
+  raw[n * 60 + col] = sum;
   out[n * stride + col] = t->root[n] * (double)sum;
   // Each fit writes the entire padded row on the consuming stream.
   // Never clear a slot concurrently on the default stream.
@@ -203,7 +285,9 @@ extern "C" bool joc_new(Joc **ptr, int m, int count, const float *tables,
   memcpy(t.root, roots, 1536 * 8);
   c->count = count;
   size_t in = (5 + count) * 1536 * 4,
-         out = (m * (m + count) + 36 * 12 * (15 + count * 6)) * 8;
+         out =
+             (m * (m + count) + 36 * 12 * (15 + count * 6) + count * 12 * 24) *
+             8;
 
   CHECK(hipMalloc(&c->objects, 2 * in));
   CHECK(hipStreamCreateWithFlags(&c->stream, hipStreamNonBlocking));
@@ -218,15 +302,15 @@ extern "C" bool joc_new(Joc **ptr, int m, int count, const float *tables,
 
   return true;
 }
-extern "C" bool joc_start(Joc *c, const float *in, bool fit, Slot *slot,
-                          bool prefetch) {
+extern "C" float *joc_input(Slot *p) { return p->in; }
+extern "C" bool joc_start(Joc *c, bool fit, Slot *slot, bool prefetch) {
   if (c->m != slot->m || c->count != slot->count)
     return false;
   auto s = c->stream;
   auto weights = slot->weights;
   int m = c->m, d = c->stride;
   int ch = 5 + c->count, size = ch * 1536;
-  memcpy(slot->in, in, size * 4);
+
   CHECK(hipMemcpyAsync(c->objects + (c->phase ? size : 0), slot->in, size * 4,
                        hipMemcpyHostToDevice, s));
   analyse<<<ch * 24, 32, 0, s>>>(c->t, c->objects, c->slots, c->phase, ch);
@@ -239,7 +323,11 @@ extern "C" bool joc_start(Joc *c, const float *in, bool fit, Slot *slot,
     products<<<dim3(36, 12, (w + 31) / 32), 32, 0, s>>>(
         c->slots, c->out + (m + c->count) * m, ch, c->phase);
     CHECK(hipGetLastError());
-    weigh<<<dim3(12, m), 128, 0, s>>>(c->t, c->ring, weights, c->phase, d);
+    auto cells = c->out + (m + c->count) * m;
+    score_steps<<<dim3(24, 12), 32, 0, s>>>(cells, w, cells + 36 * 12 * w);
+    CHECK(hipGetLastError());
+    weigh<<<dim3(12, m), 128, 0, s>>>(c->t, c->ring, weights, slot->raw,
+                                      c->phase, d);
     CHECK(hipGetLastError());
     targets<<<dim3(12, c->count), 128, 0, s>>>(c->t, c->objects, slot->targets,
                                                c->phase, c->count);
@@ -247,20 +335,21 @@ extern "C" bool joc_start(Joc *c, const float *in, bool fit, Slot *slot,
     gram<<<dim3((m + 31) / 32, m + c->count), 32, 0, s>>>(weights, m, d, c->out,
                                                           slot->targets, 0);
     CHECK(hipGetLastError());
-    CHECK(hipMemcpyAsync(slot->out, c->out,
-                         ((m + c->count) * m + 36 * 12 * w) * 8,
-                         hipMemcpyDeviceToHost, s));
+    CHECK(hipMemcpyAsync(
+        slot->out, c->out,
+        ((m + c->count) * m + 36 * 12 * w + c->count * 12 * 24) * 8,
+        hipMemcpyDeviceToHost, s));
   }
   slot->cached = fit && prefetch && slot->prefetch;
   if (slot->cached)
-    CHECK(hipMemcpyAsync(slot->prefetch, weights, 1536 * 64 * 8,
+    CHECK(hipMemcpyAsync(slot->prefetch, slot->raw, 1536 * 60 * 4,
                          hipMemcpyDeviceToHost, s));
   CHECK(hipEventRecord(slot->ready, s));
   c->phase = 24 - c->phase;
   return true;
 }
 extern "C" bool joc_wait(Slot *c, double *weights, double *g, double *cells,
-                         bool *blocked) {
+                         double *scores, bool *blocked) {
   auto state = hipEventQuery(c->ready);
   if (blocked)
     *blocked = state == hipErrorNotReady;
@@ -273,6 +362,9 @@ extern "C" bool joc_wait(Slot *c, double *weights, double *g, double *cells,
     memcpy(weights, (double *)c->out + c->m * c->m, c->count * c->m * 8);
     memcpy(cells, c->out + (c->m + c->count) * c->m,
            36 * 12 * (15 + c->count * 6) * 8);
+    memcpy(scores,
+           c->out + (c->m + c->count) * c->m + 36 * 12 * (15 + 6 * c->count),
+           c->count * 12 * 24 * 8);
     memcpy(g, c->out, c->m * c->m * 8);
   }
   return true;
@@ -305,12 +397,15 @@ extern "C" bool joc_store(Slot **p, int m, int count) {
     return false;
   c->m = m;
   c->count = count;
-  CHECK(hipHostMalloc(&c->prefetch, 1536 * 64 * 8));
+  CHECK(hipHostMalloc(&c->prefetch, 1536 * 60 * 4));
   CHECK(hipMalloc(&c->targets, count * 1536 * 8));
   CHECK(hipEventCreateWithFlags(&c->ready, hipEventDisableTiming));
   CHECK(hipHostMalloc(&c->in, ((5 + count) * 1536) * 4));
-  CHECK(hipHostMalloc(&c->out,
-                      ((m + count) * m + 36 * 12 * (15 + 6 * count)) * 8));
+  CHECK(hipHostMalloc(
+      &c->out,
+      ((m + count) * m + 36 * 12 * (15 + 6 * count) + count * 12 * 24) * 8));
+  memset(c->in, 0, (5 + count) * 1536 * 4);
+  CHECK(hipMalloc(&c->raw, 1536 * 60 * 4));
   CHECK(hipMalloc(&c->weights, 1536 * 64 * 8));
 
   return true;
@@ -326,6 +421,8 @@ extern "C" void joc_release(Slot *p) {
     (void)hipHostFree(p->prefetch);
   if (p->targets)
     (void)hipFree(p->targets);
+  if (p->raw)
+    (void)hipFree(p->raw);
   if (p->weights)
     (void)hipFree(p->weights);
   if (p->in)
@@ -334,13 +431,19 @@ extern "C" void joc_release(Slot *p) {
     (void)hipHostFree(p->out);
   delete p;
 }
-extern "C" bool joc_fetch(Slot *p, double *out, int n) {
+// Copy the actual float result of synthesis, never a rounded double.
+// Reapply the same Hann weights only if the host requests a refit.
+extern "C" bool joc_fetch(Slot *p, double *out, int n, const double *roots) {
   if (n != 1536 * 64)
     return false;
-  if (p->cached) {
-    memcpy(out, p->prefetch, n * 8);
-    return true;
+  if (!p->cached) {
+    CHECK(hipMemcpy(p->prefetch, p->raw, 1536 * 60 * 4, hipMemcpyDeviceToHost));
   }
-  CHECK(hipMemcpy(out, p->weights, n * 8, hipMemcpyDeviceToHost));
+  for (int i = 0; i < 1536; i++) {
+    for (int j = 0; j < 60; j++)
+      out[i * 64 + j] = roots[i] * (double)p->prefetch[i * 60 + j];
+    for (int j = 60; j < 64; j++)
+      out[i * 64 + j] = 0.;
+  }
   return true;
 }

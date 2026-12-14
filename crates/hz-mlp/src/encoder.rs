@@ -2588,29 +2588,44 @@ impl Encoder {
             }
             let mut best = None;
             let mut best_score = 0.0f64;
-            for (source, other) in strided[..=available].iter().enumerate() {
-                if source == dest || chosen.contains(&source) {
-                    continue;
+            // Rank four independent sources at a time. Every column
+            // keeps its original sample order, including for close ties.
+            for (group, columns) in strided[..=available].chunks(4).enumerate() {
+                let mut dots = [-0.0; 4];
+                match columns {
+                    [a, b, c, d] if columns.iter().all(|v| v.len() == frames) => {
+                        for (i, &sample) in left.iter().enumerate() {
+                            dots[0] += sample * f64::from(a[i]);
+                            dots[1] += sample * f64::from(b[i]);
+                            dots[2] += sample * f64::from(c[i]);
+                            dots[3] += sample * f64::from(d[i]);
+                        }
+                    }
+                    _ => {
+                        for (dot, col) in dots.iter_mut().zip(columns) {
+                            *dot = left.iter().zip(col).map(|(a, b)| a * f64::from(*b)).sum();
+                        }
+                    }
                 }
-                if other.len() != frames {
-                    continue;
-                }
-                let theirs = energies[source];
-                if theirs <= 0.0 {
-                    continue;
-                }
-                let together: f64 = left[..frames]
-                    .iter()
-                    .zip(other.iter())
-                    .map(|(a, b)| a * f64::from(*b))
-                    .sum();
-                // The share of what is left that this source explains, which
-                // is the correlation squared and needs no square root to
-                // compare.
-                let score = together * together / (own * theirs);
-                if score > best_score {
-                    best_score = score;
-                    best = Some(source);
+                for (j, other) in columns.iter().enumerate() {
+                    let source = group * 4 + j;
+                    let theirs = energies[source];
+                    if source == dest
+                        || chosen.contains(&source)
+                        || other.len() != frames
+                        || theirs <= 0.0
+                    {
+                        continue;
+                    }
+                    let together = dots[j];
+                    // The share of what is left that this source explains, which
+                    // is the correlation squared and needs no square root to
+                    // compare.
+                    let score = together * together / (own * theirs);
+                    if score > best_score {
+                        best_score = score;
+                        best = Some(source);
+                    }
                 }
             }
             let Some(source) = best else { break };
@@ -2633,12 +2648,21 @@ impl Encoder {
             if chosen.len() == matrix::MAX_FIT_SOURCES {
                 break;
             }
-            for (frame, slot) in left.iter_mut().enumerate() {
-                let mut sum = 0i64;
-                for (window, weight) in windows.iter().zip(&weights) {
-                    sum += i64::from(*weight) * i64::from(window[frame]);
+            // Only the first two fits feed another ranking.
+            const _: () = assert!(matrix::MAX_FIT_SOURCES == 3);
+            let weight = i64::from(weights[0]);
+            let first = windows[0];
+            if windows.len() == 1 {
+                for ((slot, &x), &t) in left.iter_mut().zip(first).zip(target) {
+                    *slot = f64::from(t - ((weight * i64::from(x)) >> matrix::FRACTION) as i32);
                 }
-                *slot = f64::from(target[frame] - (sum >> matrix::FRACTION) as i32);
+            } else {
+                let second = i64::from(weights[1]);
+                for (((slot, &x), &y), &t) in left.iter_mut().zip(first).zip(windows[1]).zip(target)
+                {
+                    let sum = weight * i64::from(x) + second * i64::from(y);
+                    *slot = f64::from(t - (sum >> matrix::FRACTION) as i32);
+                }
             }
         }
         chosen
@@ -5431,3 +5455,5 @@ mod front_tests {
 #[cfg(hz_gpu)]
 #[path = "gpu.rs"]
 mod gpu;
+#[cfg(hz_gpu)]
+pub(crate) use gpu::Lease;

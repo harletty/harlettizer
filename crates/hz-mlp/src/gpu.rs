@@ -284,6 +284,7 @@ impl Pool {
         modes: &mut [Option<usize>],
     ) -> Option<Pending> {
         if !(1..=128).contains(&n) || past.iter().any(|h| (1..512).contains(&h.window().len())) {
+            self.flush();
             if let Some(t) = self.fitted.take() {
                 t.restore(modes);
             }
@@ -345,30 +346,54 @@ impl Pool {
         assert_eq!(planes.len(), slot.channels);
         // Place each plane directly into its pinned slot. The stream only
         // reads submitted slots, including while a graph is being replayed.
-        let stride = 513 + 40 * n;
+        // A regular batch is chronological. From its second member on,
+        // the adjacent plane already contains all 512 history samples.
+        let first = slot.batch == 0;
+        let width = 40 * n;
+        let stride = if first { 513 + width } else { width };
         let size = slot.channels * stride;
-        let offset = slot.batch * size;
+        let offset = if first {
+            0
+        } else {
+            slot.channels * (513 + slot.batch * width)
+        };
         assert!(slot.batch < slot.capacity && !slot.sent);
-        // SAFETY: lpc_new allocates and initializes capacity * channels *
-        // (513 + 128 * 40) integers. The slot is locked, exclusive and idle.
+        // SAFETY: the batch is locked, idle and shorter than capacity. All
+        // arithmetic is bounded by capacity * channels * (513 + 128 * 40).
         let input = unsafe { std::slice::from_raw_parts_mut(lpc_input(slot.p).add(offset), size) };
         for (i, dst) in input.chunks_exact_mut(stride).enumerate() {
             let prev = past[i].window();
-            let mode = if trials == 1 {
-                modes[i].map_or(0, |x| x + 1)
+            if first {
+                let mode = if trials == 1 {
+                    modes[i].map_or(0, |x| x + 1)
+                } else {
+                    0
+                };
+                assert!(mode <= 4);
+                if prev.is_empty() {
+                    assert_eq!(mode, 0);
+                    dst[0] = 8;
+                    dst[1..513].fill(0);
+                } else {
+                    dst[0] = mode as i32;
+                    dst[1..513].copy_from_slice(&prev[prev.len() - 512..]);
+                }
             } else {
-                0
-            };
-            assert!(mode <= 4);
-            if prev.is_empty() {
-                assert_eq!(mode, 0);
-                dst[0] = 8;
-                dst[1..513].fill(0);
-            } else {
-                dst[0] = mode as i32;
-                dst[1..513].copy_from_slice(&prev[prev.len() - 512..]);
+                assert!(trials > 1 && n == 128 && prev.len() >= 512);
+                if self.verify {
+                    let end = if slot.batch == 1 {
+                        (i + 1) * (width + 513)
+                    } else {
+                        offset - (slot.channels - i - 1) * width
+                    };
+                    // SAFETY: the previous plane ends at or before offset.
+                    let sent = unsafe {
+                        std::slice::from_raw_parts(lpc_input(slot.p).add(end - 512), 512)
+                    };
+                    assert_eq!(sent, &prev[prev.len() - 512..]);
+                }
             }
-            dst[513..].copy_from_slice(&planes[i][..n * 40]);
+            dst[stride - width..].copy_from_slice(&planes[i][..width]);
         }
         let index = slot.batch;
         slot.batch += 1;
@@ -474,20 +499,59 @@ impl Pending {
                 }
             }
         }
-        slot.left -= 1;
-        if slot.left == 0 {
-            slot.units = 0;
-            slot.sent = false;
-            slot.batch = 0;
-            slot.view = std::ptr::null();
-        }
-        payload.map(|p| (output, p))
+        let Some(mut payload) = payload else {
+            slot.release();
+            return None;
+        };
+        // Transfer this member's reference to the writer. It can outlive
+        // the encoder and the other members of the group.
+        payload.lease = Some(Lease {
+            slot: self.0.clone(),
+            ptr: slot.view,
+            len: slot.channels * slot.batch * n * CAP,
+        });
+        drop(slot);
+        Some((output, payload))
     }
 }
+const CAP: usize = 48;
 
+#[derive(Debug)]
+pub(crate) struct Lease {
+    slot: Arc<Mutex<Slot>>,
+    ptr: *const u32,
+    len: usize,
+}
+// SAFETY: all writes finish before ready(true) returns, sent remains
+// true until the last lease drops, and the Arc keeps the allocation live.
+unsafe impl Send for Lease {}
+unsafe impl Sync for Lease {}
+impl Lease {
+    pub(crate) fn words(&self) -> &[u32] {
+        // SAFETY: lpc_new initializes all capacity * 128 * CAP words,
+        // including gaps. This slice is bounded by the submitted batch.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release();
+    }
+}
 impl Slot {
-    // Packets are only borrowed while the slot is locked and fenced. Copy
-    // occupied words into one arena, leaving all padding in the pinned slot.
+    fn release(&mut self) {
+        self.left -= 1;
+        if self.left == 0 {
+            self.units = 0;
+            self.sent = false;
+            self.batch = 0;
+            self.view = std::ptr::null();
+        }
+    }
+    // Validate all packet boundaries before handing offsets to the writer.
     fn read_packets(
         &mut self,
         coded: Coded,
@@ -495,12 +559,13 @@ impl Slot {
         out: &mut [filter::Pick],
         verify: bool,
     ) -> Option<frame::Payload> {
-        const CAP: usize = 48;
         let n = self.units;
         let streams = coded.substreams;
         let mut result = frame::Payload {
             parts: vec![frame::Part::default(); (n + 1) * streams],
-            words: Vec::with_capacity(n * self.channels * 12),
+            lease: None,
+            #[cfg(test)]
+            words: Vec::new(),
             streams,
             verify,
             first: vec![0; self.channels],
@@ -565,10 +630,10 @@ impl Slot {
                     }
                     let next = pos + bits.div_ceil(32);
                     result.parts[streams * idx + s] = frame::Part {
-                        start: result.words.len(),
+                        start: at + pos,
                         bits,
                     };
-                    result.words.extend_from_slice(&packet[pos..next]);
+                    assert!(next <= len);
                     pos = next;
                 }
                 assert_eq!(pos, len);

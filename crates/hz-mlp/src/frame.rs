@@ -116,6 +116,8 @@ pub(crate) struct Part {
 pub(crate) struct Payload {
     pub streams: usize,
     pub parts: Vec<Part>,
+    pub lease: Option<crate::encoder::Lease>,
+    #[cfg(test)]
     pub words: Vec<u32>,
     pub first: Vec<u32>,
     pub verify: bool,
@@ -125,9 +127,16 @@ impl Payload {
     pub fn part(&self, k: usize, stream: usize) -> Part {
         self.parts[k * self.streams + stream]
     }
+    fn words(&self) -> &[u32] {
+        #[cfg(test)]
+        if self.lease.is_none() {
+            return &self.words;
+        }
+        self.lease.as_ref().unwrap().words()
+    }
     fn emit(&self, writer: &mut BitWriter, p: Part) {
         let full = p.bits / 32;
-        let words = &self.words[p.start..p.start + p.bits.div_ceil(32)];
+        let words = &self.words()[p.start..p.start + p.bits.div_ceil(32)];
         writer.pack(|sink| {
             for &word in &words[..full] {
                 sink.put(32, word);
@@ -593,7 +602,7 @@ fn substream(coded: &Coded, unit: &Unit<'_>, index: usize, model: &mut DecoderMo
                 for (j, chunk) in reference.bytes().chunks_exact(4).enumerate() {
                     assert_eq!(
                         u32::from_be_bytes(chunk.try_into().unwrap()),
-                        payload.words[part.start + j],
+                        payload.words()[part.start + j],
                         "entropy unit {k} stream {index} block {which} word {j}"
                     );
                 }
@@ -1163,6 +1172,7 @@ mod tests {
             parts: Vec::new(),
             first: Vec::new(),
             verify: false,
+            lease: None,
             words: vec![0xdeadbeef, 0x80000001, 0x0000ffff, 0xc0ffeed1],
         };
         for prefix in 0..8 {
@@ -1198,6 +1208,7 @@ mod tests {
                 Part::default(),
                 Part { start: 1, bits: 5 },
             ],
+            lease: None,
             words: vec![0xa0000000, 0x68000000],
         };
         let mut w = BitWriter::new();
