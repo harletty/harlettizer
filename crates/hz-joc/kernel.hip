@@ -209,7 +209,8 @@ extern "C" bool joc_new(Joc **ptr, int m, int count, const float *tables,
   CHECK(hipStreamCreateWithFlags(&c->stream, hipStreamNonBlocking));
   CHECK(hipMemsetAsync(c->objects, 0, 2 * in, c->stream));
   CHECK(hipMalloc(&c->t, sizeof t));
-  CHECK(hipMemcpy(c->t, &t, sizeof t, hipMemcpyHostToDevice));
+  if (!upload_table(c->t, &t, sizeof t, c->stream))
+    return false;
   CHECK(hipMalloc(&c->slots, 4 * in));
   CHECK(hipMalloc(&c->ring, m * 48 * 128 * 4));
   CHECK(hipMemsetAsync(c->ring, 0, m * 48 * 128 * 4, c->stream));
@@ -343,6 +344,3 @@ extern "C" bool joc_fetch(Slot *p, double *out, int n) {
   CHECK(hipMemcpy(out, p->weights, n * 8, hipMemcpyDeviceToHost));
   return true;
 }
-
-// Object fits are independent. Distinct indices own disjoint result ranges.
-// The event protecting the input has already been consumed by the estimator.

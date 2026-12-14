@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use super::filter::Effort;
 use super::{Coded, History, filter, frame};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -11,10 +12,8 @@ unsafe extern "C" {
         layout: *const i32,
         books: *const u32,
     ) -> bool;
-    fn lpc_start(p: *mut c_void, n: i32, input: *const i32, ch: i32) -> bool;
-
-    fn lpc_trials(p: *mut c_void, n: i32, data: *const i32, ch: i32) -> bool;
-
+    fn lpc_input(p: *mut c_void) -> *mut i32;
+    fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32) -> bool;
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
 }
@@ -31,9 +30,9 @@ pub(super) struct Slot {
     retries: usize,
     peak: usize,
     verify: bool,
-    full: bool,
+    modes: i32,
     submissions: usize,
-    inputs: Vec<i32>,
+    capacity: usize,
     batch: usize,
     sent: bool,
     view: *const u32,
@@ -79,17 +78,7 @@ impl Slot {
     fn submit(&mut self) {
         if !self.sent && self.batch > 0 {
             let lanes = self.batch * self.channels;
-            assert_eq!(self.inputs.len(), lanes * (513 + 40 * self.units));
-            assert!(unsafe {
-                let start = if self.full { lpc_trials } else { lpc_start };
-                start(
-                    self.p,
-                    self.units as i32,
-                    self.inputs.as_ptr(),
-                    lanes as i32,
-                )
-            });
-            self.inputs.clear();
+            assert!(unsafe { lpc_start(self.p, self.units as i32, lanes as i32, self.modes) });
             self.sent = true;
         }
     }
@@ -101,7 +90,8 @@ impl Drop for Slot {
             return;
         }
         eprintln!(
-            "HIP MLP units={} trials={} submissions={} blocked={} wait={:?} paths={} retries={} peak={} returned={} entropy={} packed={} misses={}",
+            "{} MLP units={} trials={} submissions={} blocked={} wait={:?} paths={} retries={} peak={} returned={} entropy={} packed={} misses={}",
+            env!("HZ_BACKEND"),
             self.count,
             self.trials,
             self.submissions,
@@ -118,7 +108,20 @@ impl Drop for Slot {
     }
 }
 #[derive(Debug)]
-pub(super) struct Pending(Arc<Mutex<Slot>>, bool, Option<Vec<Vec<i32>>>, usize);
+struct Trial {
+    planes: Arc<Vec<Vec<i32>>>,
+    effort: Effort,
+    follower: bool,
+}
+impl Trial {
+    fn restore(&self, modes: &mut [Option<usize>]) {
+        for (mode, plane) in modes.iter_mut().zip(self.planes.iter()) {
+            *mode = filter::pick_second(plane, None, self.effort, 0);
+        }
+    }
+}
+#[derive(Debug)]
+pub(super) struct Pending(Arc<Mutex<Slot>>, bool, Option<Trial>, usize);
 #[derive(Debug)]
 pub(super) struct Pool {
     slots: Vec<Arc<Mutex<Slot>>>,
@@ -127,7 +130,8 @@ pub(super) struct Pool {
     lead: usize,
     verify: bool,
 
-    fitted: Option<Vec<Vec<i32>>>,
+    fitted: Option<Trial>,
+    carry: Option<Arc<Vec<Vec<i32>>>>,
 }
 impl Pool {
     pub fn new(ch: usize, coded: Coded, verify: bool) -> Option<Self> {
@@ -211,7 +215,7 @@ impl Pool {
                 retries: 0,
                 peak: 0,
                 verify,
-                full: false,
+                modes: 1,
                 paths: 0,
                 submissions: 0,
                 batch: 0,
@@ -223,7 +227,7 @@ impl Pool {
                 misses: 0,
                 sent: false,
                 view: std::ptr::null(),
-                inputs: Vec::new(),
+                capacity: limit,
             })))
         };
         let slots = (0..groups).map(create).collect::<Option<Vec<_>>>()?;
@@ -234,6 +238,7 @@ impl Pool {
             lead,
             verify,
             fitted: None,
+            carry: None,
         })
     }
     pub fn flush(&self) {
@@ -245,13 +250,31 @@ impl Pool {
     pub fn lead(&self) -> usize {
         self.lead
     }
-    pub fn defer(&mut self, hist: Vec<Vec<i32>>, units: usize) {
+    pub fn defer(&mut self, hist: Vec<Vec<i32>>, effort: Effort) {
         const _: () = assert!(
-            filter::TRIAL_BLOCKS == 44 && filter::TRIAL_SIZE == 40 && filter::FIT_CONTEXT == 512
+            filter::TRIAL_BLOCKS == 44
+                && filter::TRIAL_SIZE == 40
+                && filter::FIT_CONTEXT == 512
+                && filter::FAST_DESIGN == 3
         );
-        assert!(self.fitted.is_none() && (44..=128).contains(&units));
-        assert!(hist.iter().all(|v| v.len() == 2272));
-        self.fitted = Some(hist);
+        assert!(self.fitted.is_none() && hist.iter().all(|v| v.len() == 2272));
+        self.carry = None;
+        self.fitted = Some(Trial {
+            planes: Arc::new(hist),
+            effort,
+            follower: false,
+        });
+    }
+    pub fn follow(&mut self) -> bool {
+        self.fitted = self.carry.take().map(|planes| Trial {
+            planes,
+            effort: Effort::Fast,
+            follower: true,
+        });
+        self.fitted.is_some()
+    }
+    pub fn forget_pair(&mut self) {
+        self.carry = None;
     }
     pub fn start(
         &mut self,
@@ -261,70 +284,97 @@ impl Pool {
         modes: &mut [Option<usize>],
     ) -> Option<Pending> {
         if !(1..=128).contains(&n) || past.iter().any(|h| (1..512).contains(&h.window().len())) {
+            if let Some(t) = self.fitted.take() {
+                t.restore(modes);
+            }
             return None;
         }
         // A batch occupies a slot until all its consumers have finished.
         // An abrupt series of effort changes can fragment the batches.
         // Never overwrite in-flight storage in that case.
-        let full = self.fitted.is_some();
-        let mut available = false;
-        for _ in 0..self.slots.len() {
-            let mut slot = self.slots[self.next].lock().unwrap();
-            if slot.batch > 0 && (slot.units != n || slot.full != full) {
+        let mut trials = match self.fitted.as_ref().map(|t| t.effort) {
+            Some(Effort::Full) => 5,
+            Some(Effort::Fast) => 2,
+            None => 1,
+        };
+        let follower = self.fitted.as_ref().is_some_and(|t| t.follower);
+        // Keep the lock across checking and appending. The consumer may
+        // submit a partial batch as soon as the producer releases the lock.
+        let mut remaining = self.slots.len();
+        let (selected, mut slot) = loop {
+            let selected = &self.slots[self.next];
+            let mut slot = selected.lock().unwrap();
+            // The leader may already have drained, or the tail may have
+            // a different length. Recover its exact decision in that case.
+            if trials == 2
+                && follower
+                && (slot.sent || slot.units != n || slot.modes != 2 || slot.batch % 2 != 1)
+            {
+                self.fitted.take().unwrap().restore(modes);
+                trials = 1;
+            }
+            if slot.batch > 0
+                && (slot.units != n
+                    || slot.modes != trials
+                    || (trials == 2 && slot.batch % 2 == 1 && !follower))
+            {
                 slot.submit();
             }
             if !slot.sent {
-                available = true;
-                break;
+                break (selected, slot);
             }
             self.next = (self.next + 1) % self.slots.len();
-        }
-        if !available {
-            if let Some(history) = self.fitted.take() {
-                for (mode, plane) in modes.iter_mut().zip(history) {
-                    *mode = filter::pick_second(&plane, None, filter::Effort::Full, 0);
+            remaining -= 1;
+            if remaining == 0 {
+                drop(slot);
+                if let Some(history) = self.fitted.take() {
+                    history.restore(modes);
                 }
+                eprintln!("GPU MLP fragmented batch, CPU fallback");
+                return None;
             }
-            eprintln!("HIP MLP fragmented batch, CPU fallback");
-            return None;
-        }
-        let selected = &self.slots[self.next];
-        let mut slot = selected.lock().unwrap();
-        assert!(!slot.sent && (slot.units == 0 || slot.units == n));
+        };
         slot.units = n;
         let history = self.fitted.take();
-        slot.full = full;
+        slot.modes = trials;
+        if let Some(t) = &history {
+            if trials == 2 && !t.follower {
+                self.carry = Some(t.planes.clone());
+            }
+        }
         assert_eq!(planes.len(), slot.channels);
-        if let Some(hist) = &history {
-            assert_eq!(hist.len(), slot.channels);
-            for (plane, data) in hist.iter().zip(planes) {
-                slot.inputs.push(0);
-                slot.inputs.extend_from_slice(plane);
-                slot.inputs.extend_from_slice(&data[44 * 40..n * 40]);
+        // Place each plane directly into its pinned slot. The stream only
+        // reads submitted slots, including while a graph is being replayed.
+        let stride = 513 + 40 * n;
+        let size = slot.channels * stride;
+        let offset = slot.batch * size;
+        assert!(slot.batch < slot.capacity && !slot.sent);
+        // SAFETY: lpc_new allocates and initializes capacity * channels *
+        // (513 + 128 * 40) integers. The slot is locked, exclusive and idle.
+        let input = unsafe { std::slice::from_raw_parts_mut(lpc_input(slot.p).add(offset), size) };
+        for (i, dst) in input.chunks_exact_mut(stride).enumerate() {
+            let prev = past[i].window();
+            let mode = if trials == 1 {
+                modes[i].map_or(0, |x| x + 1)
+            } else {
+                0
+            };
+            assert!(mode <= 4);
+            if prev.is_empty() {
+                assert_eq!(mode, 0);
+                dst[0] = 8;
+                dst[1..513].fill(0);
+            } else {
+                dst[0] = mode as i32;
+                dst[1..513].copy_from_slice(&prev[prev.len() - 512..]);
             }
-        } else {
-            for i in 0..slot.channels {
-                let past = past[i].window();
-                let mode = modes[i].map_or(0, |x| x + 1);
-                assert!(mode <= 4);
-                if past.is_empty() {
-                    assert_eq!(mode, 0);
-                    slot.inputs.push(8);
-                    let size = slot.inputs.len() + 512;
-                    slot.inputs.resize(size, 0);
-                } else {
-                    slot.inputs.push(mode as i32);
-                    slot.inputs.extend_from_slice(&past[past.len() - 512..]);
-                }
-                slot.inputs.extend_from_slice(&planes[i][..n * 40]);
-            }
+            dst[513..].copy_from_slice(&planes[i][..n * 40]);
         }
         let index = slot.batch;
         slot.batch += 1;
         slot.left += 1;
-        // Single-mode batches have little lookahead in fast mode. Submit
-        // immediately so the GPU can overlap the next input interval.
-        let limit = if full { self.limit } else { 1 };
+        // First restart and short tails have no trial. Submit those directly.
+        let limit = if trials > 1 { self.limit } else { 1 };
         if slot.batch == limit || n < 128 {
             slot.submit();
             self.next = (self.next + 1) % self.slots.len();
@@ -340,10 +390,8 @@ impl Pending {
         ready
     }
     pub fn inherit(&self, modes: &mut [Option<usize>]) {
-        if let Some(hist) = &self.2 {
-            for (mode, plane) in modes.iter_mut().zip(hist) {
-                *mode = filter::pick_second(plane, None, filter::Effort::Full, 0);
-            }
+        if let Some(t) = &self.2 {
+            t.restore(modes);
         }
     }
     pub fn collect(
@@ -368,43 +416,61 @@ impl Pending {
             output.fill(filter::Pick::default());
             slot.misses += 1;
         }
-        if let Some(history) = self.2 {
-            slot.trials += 1;
-            slot.paths += output
-                .chunks_exact(n)
-                .map(|p| p[..5].iter().filter(|x| x.trial != 0).count())
-                .sum::<usize>();
-            let reference = if self.1 {
-                let order: Vec<usize> = (0..channels * 5).collect();
-                threads.longest_first(&order, |&i| {
-                    filter::trial(&history[i / 5], (i % 5).checked_sub(1))
-                })
-            } else {
-                Vec::new()
-            };
-            for (ch, mode) in modes.iter_mut().enumerate() {
-                let picks = &output[ch * n..(ch + 1) * n];
-                if let Some(m) = picks[0].mode() {
-                    *mode = m.checked_sub(1);
-                } else {
-                    *mode = filter::pick_second(&history[ch], None, filter::Effort::Full, 0);
+        if let Some(t) = self.2 {
+            if t.effort == Effort::Fast {
+                slot.trials += usize::from(!t.follower);
+                if payload.is_none() || self.1 {
+                    t.restore(modes);
                 }
-                if self.1 {
-                    let costs = &reference[ch * 5..ch * 5 + 5];
-                    for i in 0..5 {
-                        if picks[i].trial > 0 {
-                            assert_eq!(
-                                picks[i].trial as usize,
-                                costs[i] + 1,
-                                "trial mode {i} ch {ch}"
-                            );
+                if payload.is_some() {
+                    for (ch, mode) in modes.iter_mut().enumerate() {
+                        let chosen = output[ch * n].mode().unwrap().checked_sub(1);
+                        if self.1 {
+                            assert_eq!(*mode, chosen);
                         }
+                        *mode = chosen;
                     }
-                    assert_eq!(
-                        *mode,
-                        filter::cheapest_second(&[0, 1, 2, 3], costs),
-                        "mode ch {ch}"
-                    );
+                }
+            } else {
+                let history = t.planes;
+
+                slot.trials += 1;
+                slot.paths += output
+                    .chunks_exact(n)
+                    .map(|p| p[..5].iter().filter(|x| x.trial != 0).count())
+                    .sum::<usize>();
+                let reference = if self.1 {
+                    let order: Vec<usize> = (0..channels * 5).collect();
+                    threads.longest_first(&order, |&i| {
+                        filter::trial(&history[i / 5], (i % 5).checked_sub(1))
+                    })
+                } else {
+                    Vec::new()
+                };
+                for (ch, mode) in modes.iter_mut().enumerate() {
+                    let picks = &output[ch * n..(ch + 1) * n];
+                    if let Some(m) = picks[0].mode() {
+                        *mode = m.checked_sub(1);
+                    } else {
+                        *mode = filter::pick_second(&history[ch], None, filter::Effort::Full, 0);
+                    }
+                    if self.1 {
+                        let costs = &reference[ch * 5..ch * 5 + 5];
+                        for i in 0..5 {
+                            if picks[i].trial > 0 {
+                                assert_eq!(
+                                    picks[i].trial as usize,
+                                    costs[i] + 1,
+                                    "trial mode {i} ch {ch}"
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            *mode,
+                            filter::cheapest_second(&[0, 1, 2, 3], costs),
+                            "mode ch {ch}"
+                        );
+                    }
                 }
             }
         }
@@ -486,7 +552,7 @@ impl Slot {
                             pos += 2;
                         }
                     }
-                    if k == 0 && self.full {
+                    if k == 0 && self.modes == 5 {
                         for m in 0..5 {
                             out[j + m].trial = packet[pos];
                             pos += 1;

@@ -1386,18 +1386,11 @@ impl Encoder {
         #[cfg(hz_gpu)]
         let fronted = if let Some(gpu) = &self.gpu {
             self.queued.extend(self.fronted.take());
-            // Fast effort never schedules the five speculative paths.
-            // Keep its earlier write latency, including failed writes.
-            let lead = if self.effort == Effort::Fast {
-                gpu.lead().min(2)
-            } else {
-                gpu.lead()
-            };
+            let lead = gpu.lead();
             let depth = self.queued.len();
             // The producer can get ahead up to the configured ceiling.
             // A late batch need not stall the other CPU stages.
-            let early = self.effort == Effort::Full
-                && depth > gpu.threshold()
+            let early = depth > gpu.threshold()
                 && depth <= lead
                 && self
                     .queued
@@ -1637,13 +1630,18 @@ impl Encoder {
         // so it moves on here rather than once the blocks are decided.
         let before = self.past.clone();
         for (history, plane) in self.past.iter_mut().zip(&self.prepared) {
-            for unit in plane.chunks_exact(width).take(held.len()) {
-                history.push(unit);
+            // Only the live tail can participate in the next fit.
+            let end = held.len() * width;
+            if end >= history.keep {
+                history.buffer.clear();
+                history
+                    .buffer
+                    .extend_from_slice(&plane[end - history.keep..end]);
+                history.start = 0;
+            } else {
+                history.push(&plane[..end]);
             }
         }
-        let second_mode = self.second_mode.clone();
-        #[cfg(hz_gpu)]
-        let mut second_mode = second_mode;
         // The buffers the preparing filled go with the interval; the next one
         // starts from empty ones of the same shape, which it sizes itself.
         let record = Record {
@@ -1665,16 +1663,21 @@ impl Encoder {
             max_shift: self.max_shift,
             max_output_bits: self.max_output_bits,
         };
+        // A fragmented queue can force a synchronous decision here.
+        // Retain it for the next fast interval even if no task was queued.
+        #[cfg(hz_gpu)]
+        let gpu = self.gpu.as_mut().and_then(|g| {
+            g.start(
+                record.held.len(),
+                &before,
+                &record.prepared,
+                &mut self.second_mode,
+            )
+        });
+        let second_mode = self.second_mode.clone();
         Front {
             #[cfg(hz_gpu)]
-            gpu: self.gpu.as_mut().and_then(|g| {
-                g.start(
-                    record.held.len(),
-                    &before,
-                    &record.prepared,
-                    &mut second_mode,
-                )
-            }),
+            gpu,
             record,
             past: before,
             second_mode,
@@ -1750,22 +1753,18 @@ impl Encoder {
             into.clear();
             let sources = Self::best_partners(&strided, &energies, dest, available);
             let target = &interval[dest];
+            let windows: Vec<&[i32]> = sources.iter().map(|&i| interval[i].as_slice()).collect();
+            let system = (windows.len() > 1).then(|| matrix::fit_system(target, &windows));
             for count in 1..=sources.len() {
-                let windows: Vec<&[i32]> = sources[..count]
-                    .iter()
-                    .map(|source| interval[*source].as_slice())
-                    .collect();
-                // One source keeps its own exact estimator: a single
-                // least-squares weight is a ratio of two integer sums and
-                // needs no floating point to be right.
+                let windows = &windows[..count];
                 let weights = if count == 1 {
                     matrix::best_weight(target, windows[0], matrix::FRACTION).map(|w| vec![w])
                 } else {
-                    matrix::best_weights(target, &windows, matrix::FRACTION)
+                    system.unwrap().weights(count, matrix::FRACTION)
                 };
                 let Some(weights) = weights else { continue };
                 let (weights, steps) = if aimable {
-                    Self::line_through(frames, target, &windows, &weights, units)
+                    Self::line_through(frames, target, windows, &weights, units)
                 } else {
                     let steps = vec![0i32; weights.len()];
                     (weights, steps)
@@ -2185,6 +2184,9 @@ impl Encoder {
                 }
             }
         }
+        if self.arrangement.is_empty() && self.presentations.iter().all(Vec::is_empty) {
+            return check;
+        }
         let mut planes: Vec<&mut [i32]> = chunk.chunks_mut(width).collect();
         for step in self.arrangement.iter().rev() {
             crate::arrange::unapply_within(step, &mut planes, width);
@@ -2227,6 +2229,14 @@ impl Encoder {
         let restart = self.intervals_decided;
         let effort = self.effort;
 
+        #[cfg(hz_gpu)]
+        if effort == Effort::Fast
+            && restart % 2 == 1
+            && (44..=128).contains(&units)
+            && self.gpu.as_mut().is_some_and(|p| p.follow())
+        {
+            return;
+        }
         // The fit needs a context before the first block it judges, and that
         // is the previous interval's tail — the only thing about this
         // decision that still looks backwards, and the same context every
@@ -2251,16 +2261,12 @@ impl Encoder {
             .collect();
 
         #[cfg(hz_gpu)]
-        if plans
-            .iter()
-            .all(|p| p.as_ref().is_ok_and(|designs| designs.len() == 4))
-            && (44..=128).contains(&units)
-            && let Some(pool) = &mut self.gpu
-        {
-            // Full search is independent of the preceding interval's mode.
-            // Transfer these histories to the back stage without cloning them.
-            pool.defer(histories, units);
-            return;
+        if let Some(pool) = &mut self.gpu {
+            if (44..=128).contains(&units) && plans.iter().all(Result::is_ok) {
+                pool.defer(histories, effort);
+                return;
+            }
+            pool.forget_pair();
         }
         // One channel's decision reads that channel and nothing else, and it
         // is the most expensive thing the encoder does at a restart — it codes
@@ -2714,13 +2720,36 @@ impl Encoder {
             // accumulator's own scale and shifts once at the end, so the
             // inverse has to as well: shifting each term on its own rounds
             // differently and the stream decodes to something else.
-            matrixed.clear();
-            for frame in 0..self.prepared[dest].len() {
-                let mut sum = 0i64;
-                for (source, weight) in suggested.sources.iter().zip(&suggested.weights) {
-                    sum += i64::from(*weight) * i64::from(self.prepared[*source][frame]);
-                }
-                matrixed.push(self.prepared[dest][frame] - (sum >> matrix::FRACTION) as i32);
+            // Specialize the three fixed-size products. A whole sample's
+            // accumulator is shifted once after its final source.
+            fn project<const N: usize>(
+                target: &[i32],
+                planes: &[Vec<i32>],
+                sources: &[usize],
+                weights: &[i32],
+                out: &mut Vec<i32>,
+            ) {
+                let input: [&[i32]; N] =
+                    std::array::from_fn(|i| &planes[sources[i]][..target.len()]);
+                let weight: [i64; N] = std::array::from_fn(|i| i64::from(weights[i]));
+                out.clear();
+                out.extend(target.iter().enumerate().map(|(i, &t)| {
+                    let mut sum = 0i64;
+                    for k in 0..N {
+                        sum += i64::from(input[k][i]) * weight[k];
+                    }
+                    t - (sum >> matrix::FRACTION) as i32
+                }));
+            }
+            let target = &self.prepared[dest];
+            let Candidate {
+                sources, weights, ..
+            } = suggested;
+            match sources.len() {
+                1 => project::<1>(target, &self.prepared, sources, weights, &mut matrixed),
+                2 => project::<2>(target, &self.prepared, sources, weights, &mut matrixed),
+                3 => project::<3>(target, &self.prepared, sources, weights, &mut matrixed),
+                _ => unreachable!(),
             }
 
             // 🔴 And what it leaves has to fit the domain the decoder
@@ -4600,6 +4629,48 @@ mod tests {
         assert_eq!(marker, 0xd234);
         assert_eq!(shorten & 0x1fff, 7);
         assert_ne!(shorten & 0x2000, 0, "a decoder needs this bit to shorten");
+    }
+
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_effort_changes_preserve_inherited_modes() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        let mut cpu = Encoder::new(config()).unwrap();
+        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+        let mut noise = 7u32;
+        let mut unit = [0i32; 80];
+        // Fragment the queue, switch at both parities, resume long batches,
+        // then drain a partial interval which cannot share its leader's slot.
+        for restart in 0..55 {
+            let effort = if restart >= 24 || restart % 5 < 3 {
+                Effort::Fast
+            } else {
+                Effort::Full
+            };
+            cpu.set_effort(effort);
+            gpu.set_effort(effort);
+            for _ in 0..RESTART_INTERVAL {
+                for sample in &mut unit {
+                    noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *sample = (noise as i32) >> 10;
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+        }
+        for _ in 0..55 {
+            reference.extend(cpu.push(&unit));
+            actual.extend(gpu.push(&unit));
+        }
+        reference.extend(cpu.finish(&unit[..38]));
+        actual.extend(gpu.finish(&unit[..38]));
+        assert!(reference == actual);
     }
 
     /// A stream that ends on a unit boundary must not gain an empty one:

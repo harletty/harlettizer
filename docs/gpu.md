@@ -1,11 +1,16 @@
 # Optional GPU acceleration for offline encoding
 
-The default build runs on CPU and has no GPU dependencies. The Linux HIP
-backend is experimental. It requires an AMD GPU, ROCm with clang++, and the
-ROCm runtime. Even CPU commands in a HIP-enabled binary require the dynamic
-loader to find libamdhip64. Keep the standard binary for machines without it.
+The default build runs on CPU and has no GPU dependencies. Choose one
+experimental Linux backend per binary. The dynamic loader must find its runtime
+even for CPU commands. Keep the standard binary on machines without a runtime.
 
 ## Build and run
+
+### AMD HIP
+
+Use an AMD GPU, ROCm with clang++ and libamdhip64. The build uses
+`ROCM_PATH=/opt/rocm` and `HZ_ARCH=native` unless overridden. For example,
+set `HZ_ARCH=gfx1201` for a Radeon RX 9070 XT.
 
 ```sh
 cargo build --locked --release -p hz-cli --features hip
@@ -14,16 +19,48 @@ cargo build --locked --release -p hz-cli --features hip
 ./target/release/harlettizer ac3 --eac3 --joc --bitrate 768 --gpu hip input.atmos --out audio.ec3
 ```
 
-The build uses `ROCM_PATH=/opt/rocm` and `HZ_ARCH=native` unless overridden.
-For example, set `HZ_ARCH=gfx1201` when targeting a Radeon RX 9070 XT.
-Use `--features opus,hip` to also include the optional Opus encoder.
+### NVIDIA CUDA (awaiting hardware validation)
 
-Each invocation must select `--gpu hip`. There is no automatic device
-selection based on detection, a config file or a saved experiment setting.
+Use a CUDA toolkit with NVCC, a compatible C++ host compiler, ar and
+libcudart. The toolkit root defaults to `CUDA_PATH=/usr/local/cuda`.
+No ROCm installation is needed. The default `HZ_CUDA_ARCH=sm_75`
+builds a native image with embedded PTX for driver JIT. Set the architecture
+explicitly for the target device when possible. A driver and device are
+only needed for hardware tests and accelerated encoding.
+
+```sh
+export HZ_CUDA_ARCH=sm_86
+cargo build --locked --release -p hz-cli --features cuda
+cargo test --locked --release -p hz-cli --features cuda --test acceleration -- --include-ignored --test-threads=1
+./target/release/harlettizer encode --gpu cuda --gpu-verify --cluster 16 input.atmos --out checked.thd
+```
+
+Use `--gpu cuda` for DTS and JOC in the same way.
+Validate the hardware test and compare your own streams before relying on
+this backend. The test that hides all devices exercises failure handling
+and preservation of an existing output file.
+
+### Optional TrueHD graph replay
+
+Build with `--features hip,gpu-graphs` or `--features cuda,gpu-graphs` to
+experiment with graph replay. This requires graph capture and instantiation
+support in the selected toolkit. It remains off in ordinary backend builds.
+The device kernels of a complete 12-interval batch can be recorded once
+per slot and effort. Transfers into the slot and the completion event stay
+outside capture. Short or irregular batches use direct submission, as
+does a slot where capture or instantiation failed. Replay can add overhead,
+especially on short files. Measure both builds on the target GPU.
+
+### Selection
+
+Use `--features opus,hip` or `--features opus,cuda` to include Opus.
+
+Each accelerated invocation must select the compiled backend. Device
+detection, config files and old experiment settings never enable it.
 Existing library constructors keep their CPU behaviour. The opt-in library
 entry points are `Encoder::new_accelerated` for MLP, `with_accelerated_threads`
-for DTS and `estimate::Ahead` for JOC. Each codec crate has its own `hip`
-feature. The CLI enables all three together.
+for DTS and `estimate::Ahead` for JOC. Each codec crate has its own backend
+features. The CLI enables the selected backend for all three together.
 
 ## Scope and correctness
 
@@ -31,11 +68,25 @@ feature. The CLI enables all three together.
   histories, selects filters, reconstructs the winning residuals and packs
   the entropy payload. Results are published in mapped host buffers after
   a completion event. The CPU schedules intervals and writes the stream.
-  Full search can queue 36 extra intervals (3.84 s at 48 kHz), in batches
-  of up to 12. This trades memory and first-output latency for throughput.
-  Fast effort limits the extra queue to two. An unusable packet causes
-  the whole interval to be recomputed on CPU.
-* DTS batches core masking calculations. The CPU still encodes frames.
+  Both efforts can queue 36 extra restart intervals (3.84 s of audio at
+  48 kHz), in batches of up to 12. This trades memory and first-output
+  latency for throughput. Each slot holds its own pinned input, device
+  workspace and mapped results. Slots are reused only after all readers
+  have finished.
+* Full search compares five choices per eligible interval. With
+  `encode --fast`, an even restart compares the unfiltered mode with the
+  fourth design. Its odd neighbour inherits that choice on the device.
+  Both possible fits can be prepared for the neighbour before the choice
+  is known. A short tail or effort change can split a pair. The CPU can
+  reconstruct the choice from the saved training samples in that case.
+  An unusable packet causes the whole interval to be recomputed on CPU.
+  Matrix decisions, framing, checksums and output remain on CPU.
+* DTS batches core masking calculations. With `dts --adpcm` the device also
+  evaluates 4096 predictors per band on a separate stream and returns 160
+  indices per 5.1 core frame (640 bytes). Equal scores favour the lower
+  index. The CPU tests the prediction gain, allocates bits and reconstructs
+  the history for the next frame. That dependency requires one completion
+  per frame on the ADPCM path. XLL stays on the CPU.
 * JOC overlaps QMF and fitting calculations with the CPU. Stepped fits
   can fetch the synthesis basis on demand. Plain AC-3 and E-AC-3 without
   JOC do not accept this option.
@@ -50,6 +101,7 @@ of complete streams, including both normal and verification modes, run
 
 ```sh
 cargo test --locked --release -p hz-cli --features hip --test acceleration -- --ignored --test-threads=1
+cargo test --locked --release -p hz-mlp --features hip --lib gpu_effort_changes -- --ignored --test-threads=1
 ```
 
 When qualifying a device or compiler, encode identical inputs with identical
@@ -62,14 +114,12 @@ Decoded PCM equality alone cannot detect a change of codebook or filter.
 Rust scheduling and bitstream assembly use `cfg(hz_gpu)`. Each codec calls a
 small C ABI in its own `kernel.hip`. The shared build script in `crates/gpu`
 selects the native compiler and libraries. Its `runtime.hpp` centralises
-common transfers, completion flags and lane intrinsics. No other backend
-is selectable yet.
+common transfers, completion flags and lane intrinsics.
 
-For NVIDIA, first try compiling the same HIP sources with hipcc targeting
-NVCC. Add a separate build selection and link configuration. Keep the
-16-lane history exchange within the active half warp, test visibility of
-mapped host writes after events and preserve integer shifts, the order of
-floating-point reductions, ties and rounding. Disable FP contraction and
-fast math. Qualify against the same CPU byte comparisons before enabling
-that backend. OpenCL or Vulkan can reuse the host ABI and tests but need
-their own kernels, buffer management and synchronisation.
+NVCC compiles the same kernel sources as CUDA C++ with the private adapter
+in `cuda.hpp`. The 16-lane history exchange uses an explicit half-warp
+mask. TrueHD maps the result buffer and waits for the completion event
+before reading it. Both builds disable floating-point contraction. CUDA
+also disables flush-to-zero and requests precise division and square root.
+Keep the order of reductions, rounding and tie breaking unchanged when
+modifying kernels.

@@ -416,10 +416,20 @@ impl Pool {
         core: &encoder::Config,
         #[cfg(hz_gpu)] request: Option<bool>,
     ) -> Option<Self> {
+        let encoder = encoder::Encoder::new(core.clone()).ok()?;
+        #[cfg(not(hz_gpu))]
+        let encoder = encoder.with_search_threads(threads.min(SEARCH_THREADS));
+        #[cfg(hz_gpu)]
+        let encoder = match request {
+            Some(verify) => {
+                let mut encoder = encoder;
+                encoder.enable_predictors(verify)?;
+                encoder
+            }
+            None => encoder.with_search_threads(threads.min(SEARCH_THREADS)),
+        };
         let front = Front {
-            core: encoder::Encoder::new(core.clone())
-                .ok()?
-                .with_search_threads(threads.min(SEARCH_THREADS)),
+            core: encoder,
             decoder: CoreDecoder::new(),
             core_frame: Vec::new(),
             waiting: None,

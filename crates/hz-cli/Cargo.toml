@@ -35,3 +35,5 @@ opus = ["hz-iamf/opus"]
 
 # Optional offline acceleration. The default build needs no GPU SDK.
 hip = ["hz-dca/hip", "hz-joc/hip", "hz-mlp/hip"]
+cuda = ["hz-dca/cuda", "hz-joc/cuda", "hz-mlp/cuda"]
+gpu-graphs = ["hz-mlp/gpu-graphs"]
