@@ -27,10 +27,11 @@ struct Slot {
   int m{}, count{};
 };
 struct Joc {
+  bool reuse{};
   hipStream_t stream{};
   Tables *t{};
   float *slots{}, *ring{};
-  double *out{};
+  double *out{}, *suffix{};
   float *objects{};
   int count{};
   int m{}, stride{}, phase{};
@@ -78,10 +79,14 @@ __global__ void analyse(const Tables *t, const float *pcm, float *slots,
 // entries per cell are triangular, followed by five products and one energy per
 // object.
 __global__ void products(const float *slots, double *stats, int channels,
-                         int phase) {
+                         int phase, bool reuse) {
   int t = blockIdx.x, b = blockIdx.y, j = blockIdx.z * 32 + threadIdx.x;
   int width = 15 + (channels - 5) * 6;
   if (j >= width)
+    return;
+  // The next window starts 24 slots later. Its first 12 slots were
+  // copied from the preceding lookahead on this stream.
+  if (reuse && t < 12)
     return;
   int a = 0, c = j;
   if (j < 15) {
@@ -103,70 +108,92 @@ __global__ void products(const float *slots, double *stats, int channels,
     v += double(x[k]) * y[k] + double(x[k + 64]) * y[k + 64];
   stats[(t * 12 + b) * width + j] = v;
 }
-// All 24 candidate suffixes are independent of the held gains. Preserve the
-// order of SteepBand::lay, including the forward sum of the 12 lookahead slots.
-__global__ void score_steps(const double *cells, int width, double *scores) {
-  const int band = blockIdx.y, split = blockIdx.x + 1, lane = threadIdx.x;
-  __shared__ double sums[15 + 6 * 15];
-  for (int j = lane; j < width; j += 32) {
-    double sum = 0;
-    for (int t = 24; t < 36; t++)
-      sum += cells[(12 * t + band) * width + j];
-    for (int t = 23; t >= split; t--)
-      sum += cells[(12 * t + band) * width + j];
-    sums[j] = sum;
-  }
-  __syncthreads();
-  if (15 + lane * 6 >= width)
+// Accumulate the common 12-slot lookahead once, then append each
+// earlier slot in reverse order exactly as in SteepBand::lay.
+__global__ void suffixes(const double *cells, int width, double *dst) {
+  int band = blockIdx.y, j = 32 * blockIdx.x + threadIdx.x;
+  if (j >= width)
     return;
-  const double *g = sums + 15 + 6 * lane;
-  double a[5][5], r[5], x[5] = {}, trace = -0.;
+  double sum = 0.;
+  for (int t = 24; t < 36; t++)
+    sum += cells[(12 * t + band) * width + j];
+  for (int t = 24; t >= 1; t--) {
+    if (t < 24)
+      sum += cells[(12 * t + band) * width + j];
+    dst[(24 * band + t - 1) * width + j] = sum;
+  }
+}
+template <class T> __device__ inline T column(T v, int i) {
+#if defined(HZ_CUDA) || defined(__HIP_PLATFORM_NVIDIA__)
+  return __shfl_sync(0xffffffffu, v, i, 32);
+#else
+  return __shfl(v, i, 32);
+#endif
+}
+__global__ void score_steps(const double *suffix, int width, double *scores) {
+  const int band = blockIdx.y, split = blockIdx.x + 1, lane = threadIdx.x;
+  const double *sums = suffix + (band * 24 + split - 1) * width;
+  // Lanes 0..4 hold the five matrix columns. The next lanes hold
+  // one RHS each. All lanes participate through back substitution.
+  int obj = lane - 5;
+  bool active = obj >= 0 && 15 + 6 * obj < width;
+  const double *g = sums + 15 + 6 * (active ? obj : 0);
+  double v[5], trace = -0., x[5] = {};
 #pragma unroll
   for (int i = 0; i < 5; i++) {
-    r[i] = g[i];
-#pragma unroll
-    for (int j = 0; j <= i; j++)
-      a[i][j] = a[j][i] = sums[i * (i + 1) / 2 + j];
-    trace += a[i][i];
+    trace += sums[i * (i + 1) / 2 + i];
+    int k = i >= lane ? i * (i + 1) / 2 + lane : lane * (lane + 1) / 2 + i;
+    v[i] = lane < 5 ? sums[k] : g[i];
   }
-  const double ridge = double(1e-5f) * trace / 5. + 1e-12;
+  double ridge = double(1e-5f) * trace / 5. + 1e-12;
 #pragma unroll
   for (int i = 0; i < 5; i++)
-    a[i][i] += ridge;
-  // Eliminate the RHS alongside the matrix. Equal pivots choose the
-  // last row, matching max_by. Tiny columns stay untouched.
+    if (i == lane)
+      v[i] += ridge;
 #pragma unroll
   for (int i = 0; i < 5; i++) {
+    // The pivot column breaks ties in favour of the last row, as on CPU.
     int p = i;
+    double largest = fabs(v[i]);
+#pragma unroll
     for (int j = i + 1; j < 5; j++)
-      if (fabs(a[j][i]) >= fabs(a[p][i]))
+      if (fabs(v[j]) >= largest) {
         p = j;
-    for (int k = i; k < 5; k++) {
-      double tmp = a[p][k];
-      a[p][k] = a[i][k];
-      a[i][k] = tmp;
-    }
-    double tmp = r[p];
-    r[p] = r[i];
-    r[i] = tmp;
-    if (fabs(a[i][i]) < 1e-30)
+        largest = fabs(v[j]);
+      }
+    p = column(p, i);
+#pragma unroll
+    for (int j = i + 1; j < 5; j++)
+      if (p == j) {
+        double tmp = v[i];
+        v[i] = v[j];
+        v[j] = tmp;
+      }
+    double d = column(v[i], i);
+    if (fabs(d) < 1e-30)
       continue;
+#pragma unroll
     for (int j = i + 1; j < 5; j++) {
-      double f = a[j][i] / a[i][i];
-      for (int k = i + 1; k < 5; k++)
-        a[j][k] -= f * a[i][k];
-      r[j] -= f * r[i];
+      double f = 0.;
+      if (lane == i)
+        f = v[j] / d;
+      f = column(f, i);
+      v[j] -= f * v[i];
     }
   }
 #pragma unroll
   for (int i = 4; i >= 0; i--) {
-    if (fabs(a[i][i]) < 1e-30)
+    double d = column(v[i], i);
+    if (fabs(d) < 1e-30)
       continue;
     double dot = -0.;
+#pragma unroll
     for (int j = i + 1; j < 5; j++)
-      dot += a[i][j] * x[j];
-    x[i] = (r[i] - dot) / a[i][i];
+      dot += column(v[i], j) * x[j];
+    x[i] = (v[i] - dot) / d;
   }
+  if (!active)
+    return;
   double linear = -0., quadratic = 0;
 #pragma unroll
   for (int i = 0; i < 5; i++) {
@@ -180,7 +207,7 @@ __global__ void score_steps(const double *cells, int width, double *scores) {
     quadratic += x[i] * row;
   }
   double err = g[5] - 2. * linear + quadratic;
-  scores[(lane * 12 + band) * 24 + split - 1] = err >= 0. ? err : 0.;
+  scores[(obj * 12 + band) * 24 + split - 1] = err >= 0. ? err : 0.;
 }
 
 __global__ void inverse(const Tables *t, const float *slots, float *ring,
@@ -299,6 +326,7 @@ extern "C" bool joc_new(Joc **ptr, int m, int count, const float *tables,
   CHECK(hipMalloc(&c->ring, m * 48 * 128 * 4));
   CHECK(hipMemsetAsync(c->ring, 0, m * 48 * 128 * 4, c->stream));
   CHECK(hipMalloc(&c->out, out));
+  CHECK(hipMalloc(&c->suffix, 12 * 24 * (15 + 6 * count) * sizeof(double)));
 
   return true;
 }
@@ -320,11 +348,19 @@ extern "C" bool joc_start(Joc *c, bool fit, Slot *slot, bool prefetch) {
                                 c->ring, c->phase);
   CHECK(hipGetLastError());
   if (fit) {
-    products<<<dim3(36, 12, (w + 31) / 32), 32, 0, s>>>(
-        c->slots, c->out + (m + c->count) * m, ch, c->phase);
-    CHECK(hipGetLastError());
     auto cells = c->out + (m + c->count) * m;
-    score_steps<<<dim3(24, 12), 32, 0, s>>>(cells, w, cells + 36 * 12 * w);
+    if (c->reuse) {
+      CHECK(hipMemcpyAsync(cells, cells + 24 * 12 * w,
+                           12 * 12 * w * sizeof(double),
+                           hipMemcpyDeviceToDevice, s));
+    }
+    products<<<dim3(36, 12, (w + 31) / 32), 32, 0, s>>>(c->slots, cells, ch,
+                                                        c->phase, c->reuse);
+    CHECK(hipGetLastError());
+
+    suffixes<<<dim3((w + 31) / 32, 12), 32, 0, s>>>(cells, w, c->suffix);
+    CHECK(hipGetLastError());
+    score_steps<<<dim3(24, 12), 32, 0, s>>>(c->suffix, w, cells + 36 * 12 * w);
     CHECK(hipGetLastError());
     weigh<<<dim3(12, m), 128, 0, s>>>(c->t, c->ring, weights, slot->raw,
                                       c->phase, d);
@@ -345,6 +381,7 @@ extern "C" bool joc_start(Joc *c, bool fit, Slot *slot, bool prefetch) {
     CHECK(hipMemcpyAsync(slot->prefetch, slot->raw, 1536 * 60 * 4,
                          hipMemcpyDeviceToHost, s));
   CHECK(hipEventRecord(slot->ready, s));
+  c->reuse = fit;
   c->phase = 24 - c->phase;
   return true;
 }
@@ -385,6 +422,8 @@ extern "C" void joc_free(Joc *c) {
 
   if (c->objects)
     (void)hipFree(c->objects);
+  if (c->suffix)
+    (void)hipFree(c->suffix);
   if (c->out)
     (void)hipFree(c->out);
   delete c;
