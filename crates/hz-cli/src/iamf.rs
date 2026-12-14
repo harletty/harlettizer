@@ -704,7 +704,16 @@ mod tests {
             ("voices-flac", Codec::Flac, 4096, Some(1), "iamf"),
         ];
         if cfg!(feature = "opus") {
-            let opus = Codec::Opus { bitrate: 64_000 };
+            let opus = Codec::Opus {
+                bitrate: OPUS_BITRATE * 1000,
+            };
+            cases.push((
+                "bed-libopus",
+                Codec::Opus { bitrate: 64_000 },
+                DEFAULT_FRAME,
+                None,
+                "iamf",
+            ));
             cases.push(("bed-opus", opus, DEFAULT_FRAME, None, "mka"));
             cases.push(("objects-opus", opus, DEFAULT_FRAME, Some(0), "iamf"));
         }

@@ -415,7 +415,8 @@ enum Command {
         /// Opus only: kilobits a second for each channel. A coupled pair is
         /// coded at twice it and the LFE at a quarter, so the default, 96,
         /// puts a 7.1.4 at about 1.08 Mbit/s. YouTube's IAMF streams run at
-        /// about 46.
+        /// about 46. The default uses the Rust CELT encoder. Other rates
+        /// use libopus.
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
 

@@ -135,9 +135,11 @@ cargo build --release -p hz-cli --features opus
 harlettizer iamf programme.atmos --out programme.iamf --codec opus [--bitrate 96]
 ```
 
-The released encoder uses libopus through the optional `opus` feature.
-The [native Rust port](opus.md) is a test dependency. Its CELT packets are
-checked against two reference builds of libopus 1.6.1. The production C API is confined to
+With the optional `opus` feature, the default 96 kbit/s per channel uses
+[the Rust CELT encoder](opus.md) for both beds and objects. Each substream
+keeps one encoder through the final flush. Mono gets 96 kbit/s, a coupled
+pair 192 and the LFE 24. Other CLI bitrates use libopus, so building with
+this feature still requires the library. The C API stays in
 [`opus.rs`](../crates/hz-iamf/src/opus.rs). The default build stays pure Rust.
 
 **The released binaries have it**, with libopus linked statically — apt's

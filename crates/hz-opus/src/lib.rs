@@ -74,6 +74,15 @@ pub enum Profile {
 }
 
 impl Profile {
+    /// Target bitrate in bits per second for the whole substream.
+    pub fn bitrate(self) -> u32 {
+        match self {
+            Self::Mono => 96_000,
+            Self::Stereo => 192_000,
+            Self::Lfe => 24_000,
+        }
+    }
+
     pub fn channels(self) -> usize {
         if matches!(self, Self::Stereo) { 2 } else { 1 }
     }

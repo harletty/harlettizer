@@ -282,7 +282,7 @@ pub(crate) enum Coder {
     #[cfg(feature = "opus")]
     Opus {
         /// One per substream: Opus is stateful.
-        encoders: Vec<opus::Encoder>,
+        encoders: Vec<opus::StreamEncoder>,
         /// One substream's samples, interleaved and scaled to ±1.
         scratch: Vec<f32>,
     },
@@ -879,7 +879,7 @@ pub(crate) fn code(
         #[cfg(feature = "opus")]
         Coder::Opus { encoders, scratch } => {
             opus_samples(scratch, carried, bits);
-            let packet = encoders[index].encode(scratch).map_err(io::Error::other)?;
+            let packet = encoders[index].encode(scratch)?;
             out.extend_from_slice(packet);
         }
     }
@@ -926,14 +926,14 @@ fn opus_coder(config: &Config, substreams: &[Substream], bitrate: u32) -> Result
         } else {
             bitrate * substream.channels.len() as u32
         };
-        encoders.push(opus::Encoder::new(opus::Settings {
+        encoders.push(opus::StreamEncoder::new(opus::Settings {
             channels: substream.channels.len(),
             bitrate: rate.max(MIN_SUBSTREAM_BITRATE),
             lfe,
         })?);
     }
     // Every substream trims the same pre-skip, so every encoder has to have
-    // the same delay; libopus's depends only on the rate and application.
+    // the same delay, regardless of which encoder handles it.
     let delay = encoders[0].lookahead();
     if encoders.iter().any(|e| e.lookahead() != delay) {
         return Err(Error::Unsupported(
@@ -1423,6 +1423,75 @@ mod tests {
         assert_eq!(q(&tail[10..]), -23 * 256);
     }
 
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_selects_native_profiles_without_rounding_other_rates() {
+        for bitrate in [64_000, 95_000, 96_000, 97_000] {
+            let config = Config {
+                frame: 960,
+                ..config(Codec::Opus { bitrate })
+            };
+            let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+            let Coding::Here(Coder::Opus { encoders, .. }) = writer.coding else {
+                panic!("expected Opus substreams");
+            };
+            assert_eq!(encoders.len(), 7);
+            for encoder in encoders {
+                assert_eq!(
+                    matches!(encoder, opus::StreamEncoder::Native(_)),
+                    bitrate == 96_000,
+                    "{bitrate}"
+                );
+            }
+        }
+    }
+
+    /// Check complete 7.1.4 streams, including both trims and the flush unit.
+    #[cfg(feature = "opus")]
+    #[test]
+    #[ignore = "requires the matching libopus 1.6.1 build (scripts/opus-packets.sh)"]
+    fn native_iamf_matches_libopus() {
+        for frame in [480, 960, 1920, 2880] {
+            let config = Config {
+                frame,
+                ..config(Codec::Opus { bitrate: 96_000 })
+            };
+            let native = Writer::new(Cursor::new(Vec::new()), config.clone()).unwrap();
+            let mut reference = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+            let Coding::Here(Coder::Opus { encoders, .. }) = &mut reference.coding else {
+                panic!("expected Opus substreams");
+            };
+            for (slot, stream) in encoders.iter_mut().zip(&reference.substreams) {
+                let channels = stream.channels.len();
+                let encoder = opus::Encoder::new(opus::Settings {
+                    channels,
+                    bitrate: if stream.lfe {
+                        24_000
+                    } else {
+                        96_000 * channels as u32
+                    },
+                    lfe: stream.lfe,
+                })
+                .unwrap();
+                assert_eq!(encoder.lookahead(), reference.delay);
+                *slot = opus::StreamEncoder::Libopus(encoder);
+            }
+            let samples = programme(12, frame * 6 - 100);
+            let write = |mut writer: Writer<Cursor<Vec<u8>>>| {
+                for unit in samples.chunks(frame * 12) {
+                    writer.push(unit, &[]).unwrap();
+                }
+                let levels = Loudness {
+                    integrated: -20.,
+                    digital_peak: -1.,
+                    true_peak: -1.,
+                };
+                writer.finish([levels; 2]).unwrap().into_inner()
+            };
+            assert!(write(native) == write(reference), "frame size {frame}");
+        }
+    }
+
     /// Opus's timeline: the first unit trims the pre-skip off its start, the
     /// last trims whatever overhangs the programme off its end, and what is
     /// left is exactly the programme — whether it ends with room in its last
@@ -1747,7 +1816,10 @@ mod tests {
         #[allow(unused_mut)]
         let mut codecs = vec![Codec::Flac, Codec::Lpcm];
         #[cfg(feature = "opus")]
-        codecs.push(Codec::Opus { bitrate: 64_000 });
+        codecs.extend([
+            Codec::Opus { bitrate: 64_000 },
+            Codec::Opus { bitrate: 96_000 },
+        ]);
         let mut objects = vec![Element::Channels(LFE)];
         objects.extend(vec![object(PositionKind::Cart16); 19]);
         let loudness = Loudness {

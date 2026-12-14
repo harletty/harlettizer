@@ -30,5 +30,5 @@ clap.workspace = true
 rayon.workspace = true
 
 [features]
-# `iamf --codec opus`, through the system's libopus; see hz-iamf.
+# `iamf --codec opus`, with native CELT and a libopus fallback.
 opus = ["hz-iamf/opus"]

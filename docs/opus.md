@@ -1,8 +1,11 @@
 # Native Opus encoder
 
 `hz-opus` encodes 48 kHz CELT packets entirely in Rust with no Cargo
-dependencies. The CLI still uses libopus. The Rust encoder is available
-to the differential tests through a development dependency of `hz-iamf`.
+dependencies. With the `opus` feature, `hz-iamf` selects it for each
+substream whose channel count, LFE flag and allocated bitrate match a
+profile below. This covers `iamf --codec opus` with the default bitrate
+or explicit `--bitrate 96`. Other CLI bitrates use libopus. The choice is
+made once, before the first packet.
 
 ## Supported profiles
 
@@ -51,11 +54,11 @@ On x86-64 the second enables the usual CPU dispatch, including explicit
 fused operations in AVX2 correlation. The Rust and C encoders use the same
 CPU for each comparison. Other builds can produce different bytes even at
 the same version. In particular, the CachyOS znver4 package differs on this
-corpus. The live audio test is opt-in so an arbitrary system library cannot
+corpus. The live comparison is opt-in so an arbitrary system library cannot
 be mistaken for either reference. To check a local library explicitly, run
 
 ```sh
-cargo test --release --locked -p hz-iamf --features opus --lib native_audio_matches_libopus -- --ignored
+cargo test --release --locked -p hz-iamf --features opus --lib ::native_ -- --include-ignored
 ```
 
 The comparison checks the lookahead, CELT mode, complete packet and
@@ -68,10 +71,11 @@ The comparison checks the lookahead, CELT mode, complete packet and
   low levels around the silence threshold and transitions through silence.
 - 144 additional packets of digital zero, eight per profile and duration.
 
-The result applies to those streams and configurations. Arbitrary bitrates,
-SILK, hybrid mode and a full IAMF file comparison on real programmes remain
-outside this test. Keep the production encoder in place until those cases
-needed by the CLI have been checked.
+The same script compares complete 7.1.4 IAMF sequences from the writer
+against a libopus-only writer at 480, 960, 1920 and 2880 samples per
+packet. This covers both trims and an extra packet for the encoder delay.
+These tests use generated audio. Their bit-exact results apply to the
+profiles and builds above. SILK and hybrid mode remain outside the port.
 
 ## Component checks
 

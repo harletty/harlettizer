@@ -30,5 +30,5 @@ for mode in scalar x86; do
     )
     export OPUS_LIB_DIR="$scratch/$mode/.libs"
     LD_LIBRARY_PATH="$OPUS_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        cargo test --release --locked "${packages[@]}" --lib opus::tests::native_ -- --include-ignored
+        cargo test --release --locked "${packages[@]}" --lib ::native_ -- --include-ignored
 done

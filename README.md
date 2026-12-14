@@ -107,8 +107,9 @@ cargo build --release -p hz-cli
 ```
 
 Rust 1.87 or later. Pure Rust: no C toolchain, no vendor SDK, no git
-dependency. The one exception is opt-in: `--features opus` links the system's
-libopus for `iamf --codec opus`; see [docs/iamf.md](docs/iamf.md#opus).
+dependency. With `--features opus`, `iamf --codec opus` uses the
+[Rust CELT encoder](docs/opus.md) at the default bitrate and links the
+system's libopus for [other rates](docs/iamf.md#opus).
 
 For a copy other tools can rely on, on Linux or macOS:
 
@@ -281,7 +282,8 @@ Either way the mix presentation states the loudness measured on 7.1.4 and on
 the stereo pair a decoder folds to. FLAC (default) and LPCM are lossless, at
 16 or 24 bits (32 for LPCM); Opus (`--codec opus`, `--bitrate`, in kbit/s a
 channel, 96 by default) needs a build with the `opus` feature, which the
-release binaries have. An `--out` ending in `.mka` or `.mkv` writes the
+release binaries have. At 96 kbit/s per channel the encoder is `hz-opus`.
+Other rates use libopus. An `--out` ending in `.mka` or `.mkv` writes the
 sequence as the one `A_IAMF` track of a Matroska file, following the draft
 mapping proposed to the CELLAR working group; anything else is a standalone
 IAMF stream, which FFmpeg puts in MP4 with the line in
@@ -406,9 +408,9 @@ rendering table of iamf-rs and libiamf and the v2.0 object syntax read from
 libiamf's test vectors (BSD-3-Clause-Clear), and the Matroska mapping drafted
 in Omniphony (GPL-3.0) — is recorded file by file in
 [docs/provenance.md](docs/provenance.md), and [LEGAL.md](LEGAL.md) says which
-sources are open to this project and which are closed. libopus (BSD-3-Clause)
-is linked, not ported, and only in a build with the `opus` feature; the
-release binaries carry its licence beside the others.
+sources are open to this project and which are closed. `hz-opus` includes
+code adapted from libopus and opus1 (both BSD-3-Clause). Builds with the
+`opus` feature also link libopus. Releases include both notices.
 
 **Patents.** The formats implemented here are covered by patents held by their
 format owners. Writing and distributing an independent implementation is

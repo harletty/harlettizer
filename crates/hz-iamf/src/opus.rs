@@ -1,9 +1,7 @@
-//! Opus packets, as an IA sequence carries them (IAMF §3.11.1), through
-//! libopus.
+//! Opus packets for IAMF substreams (IAMF §3.11.1).
 //!
-//! Production packets still come from libopus. Development tests use this
-//! wrapper as the independent reference for the native hz-opus encoder.
-//! The optional opus feature keeps the C API confined to this module.
+//! The writer selects the encoder once per substream. The libopus wrapper
+//! also provides an independent reference for packet comparisons.
 //!
 //! IAMF's constraints are few. Each audio frame is one Opus packet of one or
 //! two channels at 48 kHz; the codec config is the Ogg Opus identification
@@ -98,7 +96,46 @@ pub struct Settings {
     pub lfe: bool,
 }
 
-/// One substream's encoder.
+/// Keep the same backend throughout the stream, including its delay flush.
+/// Each encoder owns prediction state and a packet buffer.
+pub(crate) enum StreamEncoder {
+    Native(Box<hz_opus::Encoder>),
+    Libopus(Encoder),
+}
+
+impl StreamEncoder {
+    pub(crate) fn new(settings: Settings) -> Result<Self, OpusError> {
+        use hz_opus::Profile;
+        let profile = match (settings.channels, settings.lfe) {
+            (1, false) => Some(Profile::Mono),
+            (2, false) => Some(Profile::Stereo),
+            (1, true) => Some(Profile::Lfe),
+            _ => None,
+        };
+        match profile {
+            Some(p) if p.bitrate() == settings.bitrate => {
+                Ok(Self::Native(Box::new(hz_opus::Encoder::new(p))))
+            }
+            _ => Encoder::new(settings).map(Self::Libopus),
+        }
+    }
+
+    pub(crate) fn lookahead(&self) -> usize {
+        match self {
+            Self::Native(e) => e.lookahead(),
+            Self::Libopus(e) => e.lookahead(),
+        }
+    }
+
+    pub(crate) fn encode(&mut self, pcm: &[f32]) -> std::io::Result<&[u8]> {
+        match self {
+            Self::Native(e) => e.encode(pcm).map_err(std::io::Error::other),
+            Self::Libopus(e) => e.encode(pcm).map_err(std::io::Error::other),
+        }
+    }
+}
+
+/// One substream encoded by libopus.
 ///
 /// Stateful, unlike the lossless ones: a packet depends on the samples
 /// before it, so each substream has an encoder of its own for the length of
@@ -437,12 +474,8 @@ mod tests {
         }
     }
 
-    /// libopus's own decoder, for the round trip. Not independent of the
-    /// encoder's library, but independent of everything this file decides —
-    /// framing, the pre-skip, the alignment — which is what is under test;
-    /// FFmpeg's native decoder checks the whole sequence in docs/iamf.md.
-    /// (The pure-Rust `opus-decoder` was the first choice and overflows a
-    /// shift in its anti-collapse mask on these very packets.)
+    /// Decode native packets with libopus to check framing, pre-skip and
+    /// alignment independently of the Rust encoder.
     struct Decoder {
         raw: *mut std::ffi::c_void,
         channels: usize,
@@ -513,7 +546,7 @@ mod tests {
     #[test]
     fn a_tone_comes_back_aligned_after_the_pre_skip() {
         for channels in [1, 2] {
-            let mut encoder = Encoder::new(Settings {
+            let mut encoder = StreamEncoder::new(Settings {
                 channels,
                 bitrate: 96_000 * channels as u32,
                 lfe: false,

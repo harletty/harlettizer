@@ -81,11 +81,7 @@ pub(super) struct State {
 impl State {
     pub(super) fn new(profile: Profile) -> Self {
         let mut encoder = CeltEncoder::new(modes::default_mode(), profile.channels());
-        let rate = match profile {
-            Profile::Lfe => 24000,
-            Profile::Mono => 96000,
-            Profile::Stereo => 192000,
-        };
+        let rate = profile.bitrate() as usize;
         encoder.set_end_band(if matches!(profile, Profile::Lfe) {
             13
         } else {

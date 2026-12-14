@@ -8,24 +8,20 @@ rust-version.workspace = true
 repository.workspace = true
 authors.workspace = true
 
-# Dependency-free apart from the shared bit writer and the Matroska muxer,
-# like every codec crate here: see hz-mlp's manifest for why.
+# The default writer depends only on the bit writer and Matroska muxer.
 [dependencies]
 hz-core.workspace = true
 hz-matroska.workspace = true
+hz-opus = { workspace = true, optional = true }
 
 [build-dependencies]
 pkg-config = { version = "0.3", optional = true }
 
 [features]
-# Opus substreams, through the system's libopus — found by pkg-config, linked
-# dynamically. Off by default: everything else here is pure Rust and builds
-# without a C library anywhere. See docs/opus.md for the native encoder's status.
-opus = ["dep:pkg-config"]
+# Native CELT for the default music profiles, libopus for other rates.
+opus = ["dep:hz-opus", "dep:pkg-config"]
 
 [dev-dependencies]
-# The native encoder is under development. Compare its packets to libopus.
-hz-opus.workspace = true
 # An independent FLAC decoder, for the round trips in the tests and nothing
 # else. Nothing shipped links it.
 symphonia-core = { version = "0.5", default-features = false }
