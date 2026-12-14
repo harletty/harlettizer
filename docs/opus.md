@@ -1,11 +1,10 @@
 # Native Opus encoder
 
 `hz-opus` encodes 48 kHz CELT packets entirely in Rust with no Cargo
-dependencies. With the `opus` feature, `hz-iamf` selects it for each
-substream whose channel count, LFE flag and allocated bitrate match a
-profile below. This covers `iamf --codec opus` with the default bitrate
-or explicit `--bitrate 96`. Other CLI bitrates use libopus. The choice is
-made once, before the first packet.
+dependencies. Build the CLI with `--features opus` to use it without
+libopus. Use `--features libopus` to add the optional C encoder and
+reference tests. The writer chooses once per substream, before the first
+packet. See the [CLI bitrate table](iamf.md#opus).
 
 ## Supported profiles
 
@@ -15,14 +14,23 @@ the next call. Use `lookahead()` for the pre-skip (312 samples per channel).
 A full-scale sample has magnitude 1. The input check rejects non-finite
 values and magnitudes above 2 before advancing state.
 
-| Profile | Channels | Bitrate | Bandwidth |
+| Profile | Channels | Default bitrate | Bandwidth |
 | --- | ---: | ---: | --- |
 | Mono | 1 | 96 kbit/s | Fullband |
 | Stereo | 2 | 192 kbit/s | Fullband |
 | Lfe | 1 | 24 kbit/s | Narrowband |
 
-These are the IAMF defaults for the audio application, music signal,
-complexity 10, constrained VBR and 24-bit input precision. Each call accepts
+`Encoder::new(profile)` uses the defaults above. For fixed-duration IAMF,
+`Encoder::for_iamf(profile, bitrate, frame)` takes the allocated bitrate
+in bits per second for the whole substream and the frame length in samples
+per channel. It returns `None` outside the supported range. The lower
+bounds keep fullband music above the bandwidth detection threshold and
+narrowband LFE in CELT. At 10 ms the reference deducts an extra 3 kbit/s
+for mono and 5 kbit/s for stereo when choosing the mode and bandwidth.
+The upper bounds are the limits tested here.
+
+Both constructors use the audio application, music signal,
+complexity 10, constrained VBR and 24-bit input precision. The default constructor accepts
 120, 240, 480, 960, 1920 or 2880 samples per channel. The last two sizes
 pack two or three CELT frames into one packet. The encoder retains its
 analysis, filter memories, energy prediction and VBR state across calls.
@@ -58,24 +66,26 @@ corpus. The live comparison is opt-in so an arbitrary system library cannot
 be mistaken for either reference. To check a local library explicitly, run
 
 ```sh
-cargo test --release --locked -p hz-iamf --features opus --lib ::native_ -- --include-ignored
+cargo test --release --locked -p hz-iamf --features libopus --lib ::native_ -- --include-ignored
 ```
 
-The comparison checks the lookahead, CELT mode, complete packet and
-`OPUS_GET_FINAL_RANGE` after every call. Each build covers
+Each build compares **114,096 packets** including the complete bytes and
+`OPUS_GET_FINAL_RANGE` after each call.
 
-- 20,160 packets from three profiles, six fixed durations plus one changing
-  duration sequence, twelve signals and 80 successive calls per stream.
-  Signals include tones, impulses, deterministic noise, ramps, square
-  waves, a sweep with attacks, stereo phase inversion, one silent channel,
-  low levels around the silence threshold and transitions through silence.
-- 144 additional packets of digital zero, eight per profile and duration.
+- 99,840 packets cover mono, stereo and LFE at 48, 64, 80, 96, 112, 128,
+  160 and 192 kbit/s per channel. Each supported IAMF combination runs
+  twelve signals for 80 calls each. At 96 the test also covers 2.5 ms,
+  5 ms and changing durations. The signals include tones, impulses, noise,
+  ramps, a sweep with attacks, stereo phase inversion and silence transitions.
+- 14,112 packets sweep each integer CLI bitrate from 45 through 192 at all
+  four IAMF durations where each substream stays native.
+- 144 packets cover digital zero at the default allocations across all six
+  Opus durations.
 
-The same script compares complete 7.1.4 IAMF sequences from the writer
-against a libopus-only writer at 480, 960, 1920 and 2880 samples per
-packet. This covers both trims and an extra packet for the encoder delay.
-These tests use generated audio. Their bit-exact results apply to the
-profiles and builds above. SILK and hybrid mode remain outside the port.
+The script also compares 40 complete 7.1.4 IAMF sequences with a libopus-only
+writer at ten bitrates and four frame lengths, including mixed Rust/C
+streams, pre-skip and the final trim. Results apply to these generated
+signals and reference builds. SILK and hybrid mode remain outside the port.
 
 ## Component checks
 

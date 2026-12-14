@@ -13,7 +13,7 @@ mkdir "$scratch/src"
 tar -xzf "$archive" -C "$scratch/src" --strip-components=1
 for mode in scalar x86; do
     flags=()
-    packages=(-p hz-iamf --features hz-iamf/opus)
+    packages=(-p hz-iamf --features hz-iamf/libopus)
     if [[ $mode == scalar ]]; then
         flags+=(--disable-intrinsics --disable-rtcd)
         packages+=(-p hz-opus --features hz-opus/scalar)

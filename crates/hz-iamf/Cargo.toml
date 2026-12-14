@@ -18,8 +18,10 @@ hz-opus = { workspace = true, optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [features]
-# Native CELT for the default music profiles, libopus for other rates.
-opus = ["dep:hz-opus", "dep:pkg-config"]
+# Native CELT works without a system library. The optional fallback
+# also supplies the reference encoder and decoder for differential tests.
+opus = ["dep:hz-opus"]
+libopus = ["opus", "dep:pkg-config"]
 
 [dev-dependencies]
 # An independent FLAC decoder, for the round trips in the tests and nothing

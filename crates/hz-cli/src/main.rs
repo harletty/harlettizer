@@ -402,7 +402,7 @@ enum Command {
 
         /// `flac`, lossless and about half the size; `lpcm`, the samples as
         /// they are; or `opus`, lossy, what a browser or YouTube is sent —
-        /// only in a build with the `opus` feature, which links libopus.
+        /// only in a build with the `opus` feature.
         #[arg(long, default_value = "flac")]
         codec: String,
 
@@ -412,11 +412,12 @@ enum Command {
         #[arg(long)]
         bits: Option<u32>,
 
-        /// Opus only: kilobits a second for each channel. A coupled pair is
+        /// Opus only, in kbit/s per channel. A coupled pair is
         /// coded at twice it and the LFE at a quarter, so the default, 96,
         /// puts a 7.1.4 at about 1.08 Mbit/s. YouTube's IAMF streams run at
-        /// about 46. The default uses the Rust CELT encoder. Other rates
-        /// use libopus.
+        /// about 46. At 48 kHz, Rust supports 45–192 kbit/s for 20–60 ms
+        /// frames and 52–192 for 10 ms with LFE. The `libopus` feature adds
+        /// support for other rates.
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
 
@@ -952,9 +953,11 @@ fn main() -> ExitCode {
             progress,
         } => {
             let codec = match (codec.as_str(), bitrate) {
-                ("opus", rate) => Ok(hz_iamf::Codec::Opus {
-                    bitrate: rate.unwrap_or(iamf::OPUS_BITRATE) * 1000,
-                }),
+                ("opus", rate) => rate
+                    .unwrap_or(iamf::OPUS_BITRATE)
+                    .checked_mul(1000)
+                    .map(|bitrate| hz_iamf::Codec::Opus { bitrate })
+                    .ok_or_else(|| hz_core::Error::unsupported(&input, "Opus bitrate overflow")),
                 (_, Some(_)) => Err(hz_core::Error::unsupported(
                     &input,
                     "--bitrate with a lossless codec; it is for opus",

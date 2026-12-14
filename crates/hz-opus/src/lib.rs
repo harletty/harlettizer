@@ -91,15 +91,45 @@ impl Profile {
 /// Stateful CELT-only encoder, one per 48 kHz IAMF substream.
 pub struct Encoder {
     profile: Profile,
+    frame: Option<usize>,
     state: Box<celt::State>,
     packet: [u8; 4000],
     final_range: u32,
 }
 impl Encoder {
     pub fn new(profile: Profile) -> Self {
+        Self::configured(profile, profile.bitrate(), None)
+    }
+
+    /// Build a fixed-duration IAMF encoder for a validated CELT allocation.
+    /// The bitrate is for the whole substream in bits per second. Return
+    /// None when the reference may need another mode or bandwidth.
+    pub fn for_iamf(profile: Profile, bitrate: u32, frame: usize) -> Option<Self> {
+        if !matches!(frame, 480 | 960 | 1920 | 2880) {
+            return None;
+        }
+        // For music, libopus can reduce bandwidth through 44 kbit/s
+        // per channel, and switch to SILK below 10 kbit/s. A 10 ms
+        // packet costs an extra 3 kbit/s in mono or 5 in stereo.
+        // Keep the upper bounds within the tested multiframe budgets.
+        let (min, overhead, max) = match profile {
+            Profile::Mono => (44_001, 3_000, 192_000),
+            Profile::Stereo => (88_001, 5_000, 384_000),
+            // IAMF allocates at least 12 kbit/s and forces narrowband.
+            Profile::Lfe => (10_000, 3_000, 48_000),
+        };
+        let min = if frame == 480 { min + overhead } else { min };
+        if !(min.max(12_000)..=max).contains(&bitrate) {
+            return None;
+        }
+        Some(Self::configured(profile, bitrate, Some(frame)))
+    }
+
+    fn configured(profile: Profile, bitrate: u32, frame: Option<usize>) -> Self {
         Self {
             profile,
-            state: Box::new(celt::State::new(profile)),
+            frame,
+            state: Box::new(celt::State::new(profile, bitrate as usize)),
             packet: [0; 4000],
             final_range: 0,
         }
@@ -116,7 +146,10 @@ impl Encoder {
     pub fn encode(&mut self, pcm: &[f32]) -> Result<&[u8], Error> {
         let channels = self.profile.channels();
         let n = pcm.len() / channels;
-        if pcm.len() != n * channels || !matches!(n, 120 | 240 | 480 | 960 | 1920 | 2880) {
+        if self.frame.is_some_and(|frame| frame != n)
+            || pcm.len() != n * channels
+            || !matches!(n, 120 | 240 | 480 | 960 | 1920 | 2880)
+        {
             return Err(Error::InvalidFrame);
         }
         if pcm.iter().any(|v| !v.is_finite() || v.abs() > 2.) {
