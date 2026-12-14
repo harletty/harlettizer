@@ -811,6 +811,27 @@ pub(crate) fn carried<'a>(channels: &'a [Vec<i32>], indices: &[usize]) -> ([&'a 
     ([channels[indices[0]].as_slice(), second], indices.len())
 }
 
+/// Prepare a whole mono or coupled frame at once. The channel count
+/// stays fixed, and each iterator gives the exact output length.
+#[cfg(feature = "opus")]
+fn opus_samples(scratch: &mut Vec<f32>, carried: &[&[i32]], bits: u32) {
+    let scale = 1.0 / f64::from(1u32 << (bits - 1));
+    let convert = |&x: &i32| (f64::from(x) * scale) as f32;
+    scratch.clear();
+    match carried {
+        [mono] => scratch.extend(mono.iter().map(convert)),
+        [left, right] => {
+            assert_eq!(left.len(), right.len());
+            scratch.extend(
+                left.iter()
+                    .zip(*right)
+                    .flat_map(|(l, r)| [convert(l), convert(r)]),
+            );
+        }
+        _ => unreachable!("a substream carries one channel or a pair"),
+    }
+}
+
 /// Code one substream's frame, `number`, appending it to `out`. `carried`
 /// is its channels, a frame each; `index` is its encoder among `coder`'s
 /// for a codec that keeps one a substream.
@@ -837,13 +858,7 @@ pub(crate) fn code(
         Coder::Flac(encoder) => out.extend_from_slice(encoder.encode(number, carried)),
         #[cfg(feature = "opus")]
         Coder::Opus { encoders, scratch } => {
-            let scale = 1.0 / f64::from(1u32 << (bits - 1));
-            scratch.clear();
-            for i in 0..frame {
-                for channel in carried {
-                    scratch.push((f64::from(channel[i]) * scale) as f32);
-                }
-            }
+            opus_samples(scratch, carried, bits);
             let packet = encoders[index].encode(scratch).map_err(io::Error::other)?;
             out.extend_from_slice(packet);
         }
@@ -1216,6 +1231,39 @@ mod tests {
             frame: 256,
             headphones: Headphones::Stereo,
             presentation: Presentation::default(),
+        }
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_input_matches_sample_order_at_every_depth() {
+        let left = [
+            i32::MIN,
+            -8388608,
+            -32768,
+            -1,
+            0,
+            1,
+            32767,
+            8388607,
+            i32::MAX,
+        ];
+        let right = left.map(|x| !x);
+        let channels = [&left[..], &right[..]];
+        let mut scratch = vec![1.0; 2 * left.len()];
+        for count in [2, 1] {
+            let frame = &channels[..count];
+            for bits in [16, 24, 32] {
+                let mut expected = Vec::new();
+                let scale = 1.0 / f64::from(1u32 << (bits - 1));
+                for i in 0..left.len() {
+                    for channel in frame {
+                        expected.push((f64::from(channel[i]) * scale) as f32);
+                    }
+                }
+                opus_samples(&mut scratch, frame, bits);
+                assert_eq!(scratch, expected);
+            }
         }
     }
 
