@@ -145,7 +145,7 @@ impl Encoder {
         };
         let bitrate = settings.bitrate.min(i32::MAX as u32) as c_int;
         encoder.set("setting the bitrate", OPUS_SET_BITRATE_REQUEST, bitrate)?;
-        // Unconstrained VBR: a file, not a channel with a fixed pipe.
+        // VBR with libopus’s default constraint.
         encoder.set("setting VBR", OPUS_SET_VBR_REQUEST, 1)?;
         encoder.set("setting the complexity", OPUS_SET_COMPLEXITY_REQUEST, 10)?;
         encoder.set(
@@ -253,10 +253,156 @@ pub fn roll_distance(frame: usize) -> i16 {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires the matching libopus 1.6.1 build (scripts/opus-packets.sh)"]
+    fn native_audio_matches_libopus() {
+        use hz_opus::Profile::{Lfe, Mono, Stereo};
+        let mut bad = 0;
+        let mut packets = 0;
+        for (profile, bitrate, lfe) in [
+            (Mono, 96_000, false),
+            (Stereo, 192_000, false),
+            (Lfe, 24_000, true),
+        ] {
+            let channels = profile.channels();
+            let durations = [120, 240, 480, 960, 1920, 2880];
+            for duration in durations.into_iter().chain([0]) {
+                for kind in 0..12 {
+                    let mut reference = Encoder::new(Settings {
+                        channels,
+                        bitrate,
+                        lfe,
+                    })
+                    .unwrap();
+                    let mut native = hz_opus::Encoder::new(profile);
+                    let mut seed = 17u32;
+                    assert_eq!(native.lookahead(), reference.lookahead());
+                    let mut errors = 0;
+                    let mut time = 0;
+                    for index in 0..80 {
+                        let frame = if duration == 0 {
+                            durations[index % 6]
+                        } else {
+                            duration
+                        };
+                        let pcm: Vec<f32> = (0..frame * channels)
+                            .map(|p| {
+                                let t = time + p / channels;
+                                let c = p % channels;
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                let noise = (seed as i32 as f32) * 2.3283064e-10;
+                                let wave = (t as f64
+                                    * (if lfe {
+                                        0.008
+                                    } else {
+                                        0.0576 + c as f64 * 0.014
+                                    }))
+                                .sin() as f32;
+                                match kind {
+                                    0 => wave * 0.6,
+                                    1 => noise,
+                                    2 => {
+                                        if t % 997 == c {
+                                            0.8
+                                        } else {
+                                            0.
+                                        }
+                                    }
+                                    3 => {
+                                        if (5..15).contains(&index) {
+                                            wave * 0.4 + noise * 0.3
+                                        } else {
+                                            0.
+                                        }
+                                    }
+                                    4 => ((t % 113) as f32 / 113. - 0.5) * 0.63,
+                                    5 => wave * 0.000001,
+                                    6 => {
+                                        if c == 0 {
+                                            wave
+                                        } else {
+                                            0.
+                                        }
+                                    }
+                                    7 => {
+                                        if c == 0 {
+                                            ((t % 123) as f32 - 61.) * 0.01
+                                        } else {
+                                            (61. - (t % 123) as f32) * 0.01
+                                        }
+                                    }
+                                    8 => match index % 16 {
+                                        0..=3 => 0.,
+                                        4..=6 => noise * 0.5,
+                                        7..=10 => wave * 0.7,
+                                        _ => wave * 0.2 + noise * 0.03,
+                                    },
+                                    // A shared sweep with a decorrelated attack and decay.
+                                    9 => {
+                                        let u = (t % 8192) as f64;
+                                        let sweep = (0.017 * u + 0.00012 * u * u).sin() as f32;
+                                        let attack = (1. - (t % 4096) as f32 / 4096.).powi(8);
+                                        0.35 * sweep + attack * (0.1 * wave + noise)
+                                    }
+                                    // Exercise the 24-bit silence threshold.
+                                    10 => wave * if index % 8 < 4 { 4e-8 } else { 1.2e-7 },
+                                    _ => {
+                                        if (t / 511) % 2 == 0 {
+                                            0.45
+                                        } else {
+                                            -0.45
+                                        }
+                                    }
+                                }
+                            })
+                            .collect();
+                        time += frame;
+                        packets += 1;
+                        let actual = native.encode(&pcm).unwrap();
+                        let expected = reference.encode(&pcm).unwrap();
+                        assert_ne!(expected[0] & 0x80, 0, "reference left CELT mode");
+                        let diff = actual != expected;
+                        let offset = actual
+                            .iter()
+                            .zip(expected)
+                            .position(|(a, b)| a != b)
+                            .unwrap_or(actual.len().min(expected.len()));
+                        let range = reference_range(&reference);
+                        if diff || native.final_range() != range {
+                            if errors == 0 {
+                                eprintln!(
+                                    "{profile:?} frame={frame} kind={kind} index={index} offset={offset} range={range} rust={} bytes={diff}",
+                                    native.final_range()
+                                );
+                            }
+                            errors += 1;
+                        }
+                    }
+                    bad += errors;
+                }
+            }
+        }
+        assert_eq!(packets, 20_160);
+        assert_eq!(bad, 0);
+    }
+    fn reference_range(reference: &Encoder) -> u32 {
+        const OPUS_GET_FINAL_RANGE_REQUEST: c_int = 4031;
+        let mut range = 0u32;
+        // SAFETY: GET_FINAL_RANGE expects a writable opus_uint32 pointer.
+        let code = unsafe {
+            opus_encoder_ctl(
+                reference.raw,
+                OPUS_GET_FINAL_RANGE_REQUEST,
+                &mut range as *mut u32,
+            )
+        };
+        check("reading the final range", code).unwrap();
+        range
+    }
+
+    #[test]
     fn native_zero_streams_match_libopus() {
         use hz_opus::Profile::{Lfe, Mono, Stereo};
 
-        const OPUS_GET_FINAL_RANGE_REQUEST: c_int = 4031;
         for (profile, bitrate, lfe) in [
             (Mono, 96_000, false),
             (Stereo, 192_000, false),
@@ -280,16 +426,7 @@ mod tests {
                         actual, expected,
                         "{profile:?}, frame {frame}, packet {index}"
                     );
-                    let mut range = 0u32;
-                    // SAFETY: GET_FINAL_RANGE expects a writable opus_uint32 pointer.
-                    let code = unsafe {
-                        opus_encoder_ctl(
-                            reference.raw,
-                            OPUS_GET_FINAL_RANGE_REQUEST,
-                            &mut range as *mut u32,
-                        )
-                    };
-                    check("reading the final range", code).unwrap();
+                    let range = reference_range(&reference);
                     assert_eq!(
                         native.final_range(),
                         range,

@@ -28,13 +28,14 @@ Written by Jean-Marc Valin and Koen Vos */
 /* CELT silence flag: Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation,
 2008 Gregory Maxwell. Frame packing: Copyright (c) 2011 Xiph.Org Foundation.
 Both under the BSD terms above. */
-//! Work in progress: native 48 kHz Opus encoding for IAMF.
-//! The complete packet path covers streams of digital zero only. The
-//! non-silent transform and range coder can be tested independently.
+//! Stateful 48 kHz CELT encoding for IAMF music substreams.
+//! The default x86-64 arithmetic matches libopus with CPU dispatch.
+//! The `scalar` feature selects the portable, non-contracted reference.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod bands;
+mod celt;
 mod cwrs;
 mod fft;
 pub mod input;
@@ -44,14 +45,12 @@ pub mod pvq;
 pub mod range;
 mod tables;
 
-use range::RangeEncoder;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidFrame,
     InvalidSymbol,
     NoSpace,
-    AudioNotImplemented,
+    InvalidSample,
 }
 
 impl std::fmt::Display for Error {
@@ -60,7 +59,7 @@ impl std::fmt::Display for Error {
             Self::InvalidFrame => "invalid Opus frame size or channel layout",
             Self::InvalidSymbol => "invalid Opus entropy symbol",
             Self::NoSpace => "Opus payload does not fit",
-            Self::AudioNotImplemented => "nonzero PCM is not supported by the native encoder yet",
+            Self::InvalidSample => "invalid PCM amplitude",
         })
     }
 }
@@ -80,77 +79,42 @@ impl Profile {
     }
 }
 
-/// One independent substream. No native library or fallback.
+/// Stateful CELT-only encoder, one per 48 kHz IAMF substream.
 pub struct Encoder {
     profile: Profile,
-    packet: [u8; 8],
+    state: Box<celt::State>,
+    packet: [u8; 4000],
     final_range: u32,
 }
-
 impl Encoder {
     pub fn new(profile: Profile) -> Self {
         Self {
             profile,
-            packet: [0; 8],
+            state: Box::new(celt::State::new(profile)),
+            packet: [0; 4000],
             final_range: 0,
         }
     }
-
-    /// 4 ms of delay compensation plus the 2.5 ms CELT overlap at 48 kHz.
     pub fn lookahead(&self) -> usize {
         192 + 120
     }
-
     pub fn final_range(&self) -> u32 {
         self.final_range
     }
-
-    /// One packet from interleaved PCM. An unsupported input is rejected
-    /// before touching encoder state. Never substitute silence for audio.
+    /// Encode 2.5, 5, 10, 20, 40 or 60 ms of interleaved floating-point PCM.
+    /// Full scale is 1.0. Reject non-finite samples and magnitudes above
+    /// 2.0 before advancing either the analysis or the coding state.
     pub fn encode(&mut self, pcm: &[f32]) -> Result<&[u8], Error> {
         let channels = self.profile.channels();
-        let samples = pcm.len() / channels;
-        let (period, frames) = match samples {
-            120 => (0, 1),
-            240 => (1, 1),
-            480 => (2, 1),
-            960 => (3, 1),
-            1920 => (3, 2),
-            2880 => (3, 3),
-            _ => return Err(Error::InvalidFrame),
-        };
-        if samples * channels != pcm.len() {
+        let n = pcm.len() / channels;
+        if pcm.len() != n * channels || !matches!(n, 120 | 240 | 480 | 960 | 1920 | 2880) {
             return Err(Error::InvalidFrame);
         }
-        if pcm.iter().any(|&v| v != 0.0) {
-            return Err(Error::AudioNotImplemented);
+        if pcm.iter().any(|v| !v.is_finite() || v.abs() > 2.) {
+            return Err(Error::InvalidSample);
         }
-
-        // CELT-only TOC and equal-size frame packing (codes 0, 1, 3).
-        let band = if matches!(self.profile, Profile::Lfe) {
-            0
-        } else {
-            3
-        };
-        let code = match frames {
-            1 => 0,
-            2 => 1,
-            _ => 3,
-        };
-        self.packet[0] = 0x80 | (band << 5) | (period << 3) | ((channels as u8 - 1) << 2) | code;
-        let header = if frames == 3 {
-            self.packet[1] = 3;
-            2
-        } else {
-            1
-        };
-        let len = header + 2 * frames;
-        for payload in self.packet[header..len].chunks_exact_mut(2) {
-            let mut enc = RangeEncoder::new(payload);
-            enc.bit(true, 15)?;
-            self.final_range = enc.final_range();
-            enc.finish()?;
-        }
-        Ok(&self.packet[..len])
+        let (size, range) = self.state.packet(pcm, n, self.profile, &mut self.packet)?;
+        self.final_range = range;
+        Ok(&self.packet[..size])
     }
 }

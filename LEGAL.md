@@ -53,6 +53,7 @@ specifications.
 | `dca` crate (harletty-bridge) | Apache-2.0 | The DTS decoder used as the test oracle, behind the harness's `dca-oracle` feature; nothing ported from it. Its measurement notes, and the order in which its reader takes the DTS:X extension's fields, are where `hz-dca` read that extension's layouts from — the navigation word, the fold matrix, the height set — each checked against the reference streams and recorded in `docs/provenance.md` |
 | EBU ADM Renderer (`ear`) | BSD-3-Clause | The BS.2094 common-definition speaker positions, and the reference implementation both directions of the ADM support are checked against |
 | libopus (Xiph.Org) | BSD-3-Clause, with royalty-free patent licences | Linked statically in releases for IAMF. The native `hz-opus` encoder ports selected 1.6.1 routines and tables under the same BSD terms. See [the port status](docs/opus.md) |
+| [opus1 0.3.0](https://github.com/RealEffect/opus1/tree/13eee3ecfd9fc9b6932a4d10a72f1d24d0140627) | BSD-3-Clause | Adapted Rust CELT and analysis code in `hz-opus`. The source headers and [notice](LICENSES/opus1.txt) accompany the port. |
 
 **The DTS:X extension** has no published specification. What this project
 writes of it comes from measurements of streams, recorded alongside the `dca`

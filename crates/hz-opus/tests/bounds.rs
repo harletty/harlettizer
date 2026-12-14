@@ -1,20 +1,28 @@
 use hz_opus::{Encoder, Error, Profile, bands, input::Preemphasis, mdct, range::RangeEncoder};
 
 #[test]
-fn no_silent_fallback_or_invalid_frame() {
+fn invalid_input_does_not_change_encoder_state() {
     let mut enc = Encoder::new(Profile::Stereo);
     for n in [0, 120, 241, 1921, 5762] {
         assert_eq!(enc.encode(&vec![0.; n]), Err(Error::InvalidFrame));
     }
     let mut pcm = [0.; 1920];
-    for x in [1.0, -0.5, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN] {
+    for x in [2.1, -3., f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
         pcm[1919] = x;
-        assert_eq!(enc.encode(&pcm), Err(Error::AudioNotImplemented));
+        assert_eq!(enc.encode(&pcm), Err(Error::InvalidSample));
         assert_eq!(enc.final_range(), 0);
     }
     pcm[1919] = -0.;
     assert_eq!(enc.encode(&pcm).unwrap(), [0xfc, 0xff, 0xfe]);
     assert_eq!(enc.final_range(), 1 << 24);
+    let mut other = Encoder::new(Profile::Stereo);
+    other.encode(&pcm).unwrap();
+    pcm[0] = 0.5;
+    pcm[1] = -0.5;
+    let packet = enc.encode(&pcm).unwrap();
+    assert!(packet.len() > 3);
+    assert_eq!(packet, other.encode(&pcm).unwrap());
+    assert_eq!(enc.final_range(), other.final_range());
 }
 
 #[test]

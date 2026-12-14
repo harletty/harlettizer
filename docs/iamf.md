@@ -136,8 +136,8 @@ harlettizer iamf programme.atmos --out programme.iamf --codec opus [--bitrate 96
 ```
 
 The released encoder uses libopus through the optional `opus` feature.
-The [native Rust port](opus.md) is a test dependency while work continues
-on non-silent packets. The production C API is confined to
+The [native Rust port](opus.md) is a test dependency. Its CELT packets are
+checked against two reference builds of libopus 1.6.1. The production C API is confined to
 [`opus.rs`](../crates/hz-iamf/src/opus.rs). The default build stays pure Rust.
 
 **The released binaries have it**, with libopus linked statically — apt's
@@ -179,7 +179,7 @@ What IAMF fixes (§3.11.1), and what is chosen:
   object, the centre) has no joint stereo to lean on, and in an immersive
   render may well be heard alone, so it is held to the same margin as a pair.
   YouTube's IAMF streams carry about 46 a channel (sixteen mono substreams of
-  third-order ambisonics, in a capture of one). Unconstrained VBR,
+  third-order ambisonics, in a capture of one). VBR with the default constraint,
   complexity 10, music.
 
 On the same 71 s programme, at 64 a channel: 6.5 MB at 732 kbit/s against

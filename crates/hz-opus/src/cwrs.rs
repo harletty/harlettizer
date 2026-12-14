@@ -39,40 +39,44 @@ impl RangeEncoder<'_> {
     /// Write one unsplit pyramid vector. Reject a codebook that cannot
     /// be represented by the 32-bit uniform symbol coder.
     pub fn pulses(&mut self, y: &[i32]) -> Result<(), Error> {
-        if !(2..=MAX_N).contains(&y.len()) {
-            return Err(Error::InvalidSymbol);
-        }
-        let total: u64 = y.iter().map(|x| u64::from(x.unsigned_abs())).sum();
-        if !(1..=MAX_K as u64).contains(&total) {
-            return Err(Error::InvalidSymbol);
-        }
-        let mut row = [0u32; MAX_K + 2];
-        let u = &mut row[..total as usize + 2];
-        // U(1, k) = 1 for k > 0. Advance to the next dimension in
-        // place, retaining the old diagonal for the third summand.
-        u[1..].fill(1);
-        let (&last, rest) = y.split_last().unwrap();
-        let mut rank = u32::from(last < 0);
-        let mut k = last.unsigned_abs() as usize;
-        for &v in rest.iter().rev() {
-            let mut diagonal = 0;
-            for j in 1..u.len() {
-                let old = u[j];
-                u[j] = old
-                    .checked_add(u[j - 1])
-                    .and_then(|s| s.checked_add(diagonal))
-                    .ok_or(Error::InvalidSymbol)?;
-                diagonal = old;
-            }
-            rank = rank.checked_add(u[k]).ok_or(Error::InvalidSymbol)?;
-            k += v.unsigned_abs() as usize;
-            if v < 0 {
-                rank = rank.checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?;
-            }
-        }
-        self.uint(
-            rank,
-            u[k].checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?,
-        )
+        let (index, count) = rank(y)?;
+        self.uint(index, count)
     }
+}
+pub(crate) fn rank(y: &[i32]) -> Result<(u32, u32), Error> {
+    if !(2..=MAX_N).contains(&y.len()) {
+        return Err(Error::InvalidSymbol);
+    }
+    let total: u64 = y.iter().map(|x| u64::from(x.unsigned_abs())).sum();
+    if !(1..=MAX_K as u64).contains(&total) {
+        return Err(Error::InvalidSymbol);
+    }
+    let mut row = [0u32; MAX_K + 2];
+    let u = &mut row[..total as usize + 2];
+    // U(1, k) = 1 for k > 0. Advance to the next dimension in
+    // place, retaining the old diagonal for the third summand.
+    u[1..].fill(1);
+    let (&last, rest) = y.split_last().unwrap();
+    let mut rank = u32::from(last < 0);
+    let mut k = last.unsigned_abs() as usize;
+    for &v in rest.iter().rev() {
+        let mut diagonal = 0;
+        for j in 1..u.len() {
+            let old = u[j];
+            u[j] = old
+                .checked_add(u[j - 1])
+                .and_then(|s| s.checked_add(diagonal))
+                .ok_or(Error::InvalidSymbol)?;
+            diagonal = old;
+        }
+        rank = rank.checked_add(u[k]).ok_or(Error::InvalidSymbol)?;
+        k += v.unsigned_abs() as usize;
+        if v < 0 {
+            rank = rank.checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?;
+        }
+    }
+    Ok((
+        rank,
+        u[k].checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?,
+    ))
 }
