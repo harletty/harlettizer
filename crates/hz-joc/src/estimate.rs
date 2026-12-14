@@ -1443,6 +1443,8 @@ struct Prices {
     /// in bounds without a check. A run in range reads past the last step
     /// only in lanes past its end, which nothing reads back.
     steps: [f64; PRICES + RUN],
+    /// Cheapest nonzero step, for the zero-path bound.
+    nonzero: f64,
     /// Every price a step in range has is [`is_plain`].
     plain: bool,
 }
@@ -1455,26 +1457,45 @@ const _: () = assert!(PRICES > 2 * SPREAD as usize);
 impl Prices {
     fn new(lambda: f64) -> Self {
         // A step's code length is independent of both the frame and the price.
-        static LENGTHS: std::sync::OnceLock<[f64; PRICES + RUN]> = std::sync::OnceLock::new();
-        let lengths = LENGTHS.get_or_init(|| {
+        static LENGTHS: std::sync::OnceLock<([f64; PRICES + RUN], f64)> =
+            std::sync::OnceLock::new();
+        let (lengths, shortest) = LENGTHS.get_or_init(|| {
             let book = Codebook::get(Kind::Matrix { fine: true });
-            std::array::from_fn(|i| {
+            let lengths = std::array::from_fn(|i| {
                 if i <= 2 * SPREAD as usize {
                     book.length((i as i32 - SPREAD).rem_euclid(LEVELS) as u16) as f64
                 } else {
                     f64::NAN
                 }
-            })
+            });
+            // Nonzero steps map to exactly the nonzero codes modulo LEVELS.
+            let shortest = (1..LEVELS).map(|i| book.length(i as u16)).min().unwrap();
+            (lengths, shortest as f64)
         });
-        Self::from_steps(std::array::from_fn(|i| lambda * lengths[i]))
+        Self {
+            steps: std::array::from_fn(|i| lambda * lengths[i]),
+            nonzero: lambda * shortest,
+            // All code lengths in range are positive and finite.
+            plain: is_plain(lambda),
+        }
     }
 
-    /// Prices as given, and whether every one in range is plain.
+    /// The tests also exercise arbitrary tables unrelated to a codebook.
+    #[cfg(test)]
     fn from_steps(steps: [f64; PRICES + RUN]) -> Self {
         let plain = steps[..=2 * SPREAD as usize]
             .iter()
             .all(|&price| is_plain(price));
-        Self { steps, plain }
+        let nonzero = steps[..SPREAD as usize]
+            .iter()
+            .chain(&steps[SPREAD as usize + 1..=2 * SPREAD as usize])
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        Self {
+            steps,
+            plain,
+            nonzero,
+        }
     }
 
     fn of(&self, steps: i32) -> f64 {
@@ -1507,6 +1528,8 @@ struct Trellis {
     /// are each one level above the one before: the runs a trade costs at
     /// once.
     runs: [[u8; MOST]; BANDS],
+    /// Cost of level zero and the least error at any level, per band.
+    bounds: [(f64, f64); BANDS],
     /// Every error laid out is [`is_plain`].
     plain: bool,
 }
@@ -1528,14 +1551,21 @@ impl Trellis {
                 .chain(0..=0);
             let (levels, count) = (&mut self.levels[band], &mut self.counts[band]);
             *count = 0;
+            let mut zero = 0.0;
+            let mut least = f64::INFINITY;
             for q in near.filter(|q| (-96..=95).contains(q)) {
                 if !levels[..*count].contains(&q) {
                     levels[*count] = q;
-                    self.errors[band][*count] =
-                        weight[band] * (f64::from(q) * step - wanted[band]).powi(2);
+                    let error = weight[band] * (f64::from(q) * step - wanted[band]).powi(2);
+                    self.errors[band][*count] = error;
+                    if q == 0 {
+                        zero = error;
+                    }
+                    least = least.min(error);
                     *count += 1;
                 }
             }
+            self.bounds[band] = (zero, least);
             let mut run = 0;
             for s in (0..*count).rev() {
                 run = if s + 1 < *count && levels[s + 1] == levels[s] + 1 {
@@ -1565,10 +1595,33 @@ impl Trellis {
     /// overflows to +∞ is plain, and searched the faster way.
     fn trade(&self, prices: &Prices) -> [u16; BANDS] {
         if self.plain && prices.plain {
+            if self.zero_wins(prices) {
+                return [0; BANDS];
+            }
             self.trade_plain(prices)
         } else {
             self.trade_in_order(prices)
         }
+    }
+
+    /// Price the all-zero path exactly. A different path must take
+    /// its first nonzero step now or have taken one earlier. After
+    /// that it can do no better than the cheapest step and the least
+    /// error in each band. Add in the trellis order to preserve this
+    /// bound under rounding. Leave all possible ties to the full search.
+    fn zero_wins(&self, prices: &Prices) -> bool {
+        let stay = prices.of(0);
+        let cheapest = stay.min(prices.nonzero);
+        let mut zero = 0.0;
+        let mut other = f64::INFINITY;
+        for &(error, least) in &self.bounds {
+            other = (other + cheapest).min(zero + prices.nonzero) + least;
+            zero = (zero + stay) + error;
+            if zero >= other {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`Self::trade`] by its definition, every cost compared by
@@ -2867,6 +2920,31 @@ mod tests {
         for x in [-0.0, -1e-300, -1.0, f64::NEG_INFINITY, f64::NAN, -f64::NAN] {
             assert!(!is_plain(x), "{x:e}");
         }
+    }
+
+    #[test]
+    fn zero_path_needs_a_strict_win_even_after_rounding() {
+        let mut trellis = Trellis::default();
+        trellis.lay(&[0.0; BANDS], &[0.0; BANDS]);
+        let tied = Prices::new(0.0);
+        assert!(!trellis.zero_wins(&tied));
+        assert_eq!(trellis.trade(&tied), trellis.trade_in_order(&tied));
+        for lambda in [f64::from_bits(1), 0.125, 1.0, f64::MAX, f64::INFINITY] {
+            let prices = Prices::new(lambda);
+            let table = Prices::from_steps(prices.steps);
+            assert_eq!(prices.nonzero, table.nonzero);
+            assert_eq!(prices.plain, table.plain);
+            assert_eq!(trellis.trade(&prices), trellis.trade_in_order(&prices));
+        }
+        let prices = Prices::new(1.0);
+        assert!(trellis.zero_wins(&prices));
+        assert!(!trellis.zero_wins(&Prices::new(f64::MAX)));
+        // A final large error rounds distinct incoming costs together.
+        let mut wanted = [0.0; BANDS];
+        wanted[BANDS - 1] = 0.25 * f64::from(STEP);
+        trellis.lay(&wanted, &[1e40; BANDS]);
+        assert!(!trellis.zero_wins(&prices));
+        assert_eq!(trellis.trade(&prices), trellis.trade_in_order(&prices));
     }
 
     /// The trade takes the codes it took when every comparison was by
