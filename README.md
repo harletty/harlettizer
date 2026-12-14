@@ -109,9 +109,10 @@ cargo build --release -p hz-cli
 Rust 1.87 or later. The default build is pure Rust, with no C toolchain,
 vendor SDK or git dependency. Three features are optional.
 
-- `--features opus` adds the [Rust CELT encoder](docs/opus.md) for
-  48 kHz Opus at the default 96 kbit/s per channel.
-- `--features libopus` adds the [optional fallback](docs/iamf.md#opus).
+- `--features opus` enables `iamf --codec opus` with the
+  [Rust CELT encoder](docs/opus.md) at 48 kHz, without a system codec library.
+- `--features libopus` includes `opus` and adds the
+  [libopus fallback](docs/iamf.md#opus) for other configurations.
 - `--features hip` adds experimental Linux GPU acceleration for TrueHD,
   DTS and JOC. Encoding stays on CPU unless the command includes `--gpu hip`.
   See [GPU setup and verification](docs/gpu.md).
