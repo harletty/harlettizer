@@ -490,7 +490,7 @@ impl TonalityAnalysisState {
             self.info[slot] = self.info[prev_pos];
             return;
         }
-        transform::forward(&mut sc.fft, transform::factors(N));
+        transform::forward(&mut sc.fft);
         // A NaN in the input makes the whole output NaN, so one value is
         // enough to check (C 562).
         if sc.fft[0].0.is_nan() {
@@ -898,7 +898,8 @@ impl TonalityAnalysisState {
 
 pub(super) fn window_for_fft_scalar(inmem: &[f32; ANALYSIS_BUF_SIZE], fout: &mut [KissCpx; N]) {
     let scale = 1. / 480.;
-    let bitrev = |i| transform::reverse(i, transform::factors(N));
+    let order = transform::order(N);
+    let bitrev = |i: usize| usize::from(order[i]);
     for i in 0..N2 {
         let w = ANALYSIS_WINDOW[i];
         fout[bitrev(i)] = KissCpx(w * inmem[i] * scale, w * inmem[N2 + i] * scale);

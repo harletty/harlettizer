@@ -56,7 +56,7 @@ fn block(x: &[f32], out: &mut [f32], stride: usize) {
     let half = n / 2;
     let mut scratch = [Complex::default(); 480];
     let work = &mut scratch[..half];
-    let factors = fft::factors(half);
+    let order = fft::order(half);
     let offset = 1920 - 2 * n;
     let rot = &ROTATION[offset..offset + n];
     let scale = 1.0 / half as f32;
@@ -76,9 +76,9 @@ fn block(x: &[f32], out: &mut [f32], stride: usize) {
             Complex(x[r], x[l])
         };
         let phase = Complex(rot[i], rot[half + i]);
-        work[fft::reverse(i, factors)] = (folded * phase) * scale;
+        work[usize::from(order[i])] = (folded * phase) * scale;
     }
-    fft::forward(work, factors);
+    fft::forward(work);
     for (i, &Complex(re, im)) in work.iter().enumerate() {
         out[2 * i * stride] = im * rot[half + i] - re * rot[i];
         out[(n - 1 - 2 * i) * stride] = re * rot[half + i] + im * rot[i];

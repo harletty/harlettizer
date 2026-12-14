@@ -121,12 +121,21 @@ fn best_pulse(a: &[f32], twice: &[f32], xy: f32, yy: f32) -> usize {
 
 pub(super) fn search(x: &[f32], k: usize, y: &mut [i32]) -> Result<f32, crate::Error> {
     use crate::pvq::MAX_N;
+    if x.len() <= 32 {
+        search_band::<32>(x, k, y)
+    } else {
+        search_band::<MAX_N>(x, k, y)
+    }
+}
+
+// Most bands are short. Limit scratch initialisation to 32 entries for them.
+fn search_band<const CAP: usize>(x: &[f32], k: usize, y: &mut [i32]) -> Result<f32, crate::Error> {
     let n = x.len();
     let padded = n.next_multiple_of(4);
     // Keep 2*y as floats throughout the greedy loop. A negative sentinel
     // prevents the final partial group from winning a pulse.
-    let mut mag = [f32::NEG_INFINITY; MAX_N];
-    let mut twice = [0.; MAX_N];
+    let mut mag = [f32::NEG_INFINITY; CAP];
+    let mut twice = [0.; CAP];
     let a = &mut mag[..n];
     for (m, &v) in a.iter_mut().zip(x) {
         *m = v.abs();
@@ -135,8 +144,10 @@ pub(super) fn search(x: &[f32], k: usize, y: &mut [i32]) -> Result<f32, crate::E
     let (mut xy, mut yy) = (0., 0.);
     if k > n / 2 {
         let mut sums = [0.; 4];
-        for (i, &v) in a.iter().enumerate() {
-            sums[i % 4] += v;
+        for chunk in a.chunks(4) {
+            for (lane, &v) in sums.iter_mut().zip(chunk) {
+                *lane += v;
+            }
         }
         let mut total = sum(sums);
         if !(total > 1e-15 && total < 64.) {
@@ -147,13 +158,16 @@ pub(super) fn search(x: &[f32], k: usize, y: &mut [i32]) -> Result<f32, crate::E
         let scale = (k as f64 + 0.8) as f32 * reciprocal(total);
         let mut dots = [0.; 4];
         let mut energy = [0.; 4];
-        for i in 0..n {
-            let count = (a[i] * scale) as i32;
-            let v = count as f32;
-            left -= count as usize;
-            twice[i] = v + v;
-            dots[i % 4] += a[i] * v;
-            energy[i % 4] += v * v;
+        // Match the four accumulation chains, even for the final partial group.
+        for (x, y) in a.chunks(4).zip(twice.chunks_mut(4)) {
+            for (i, (&value, dst)) in x.iter().zip(y).enumerate() {
+                let count = (value * scale) as i32;
+                let v = count as f32;
+                left -= count as usize;
+                *dst = v + v;
+                dots[i] += value * v;
+                energy[i] += v * v;
+            }
         }
         xy = sum(dots);
         yy = sum(energy);
@@ -254,6 +268,28 @@ mod tests {
         let mut y = [0; 6];
         search(&[0., 1., 0., 0., -1., 1.], 1, &mut y).unwrap();
         assert_eq!(y, [0, 0, 0, 0, -1, 0]);
+    }
+
+    #[test]
+    fn short_scratch_matches_full_capacity_for_dense_and_sparse_bands() {
+        use crate::pvq::{MAX_K, MAX_N};
+        for n in 2..=32 {
+            let band: Vec<_> = (0..n).map(|i| ((i * 13 % 19) as f32 - 9.) / 16.).collect();
+            for k in [1, n / 2, n / 2 + 1, MAX_K] {
+                let mut expected = vec![0; n];
+                let mut actual = vec![0; n];
+                let norm = search_band::<MAX_N>(&band, k, &mut expected).unwrap();
+                assert_eq!(search(&band, k, &mut actual).unwrap(), norm);
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|x| x.unsigned_abs() as usize)
+                        .sum::<usize>(),
+                    k
+                );
+            }
+        }
     }
 
     #[test]
