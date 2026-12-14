@@ -1096,7 +1096,7 @@ impl Encoder {
             let itself = search_prediction(x, parameter_bits, segment_samples, search);
             set.residual[ch].copy_from_slice(&search.best);
             let against = search_prediction(&difference, parameter_bits, segment_samples, search);
-            set.cached[ch] = Some(if against.0 < itself.0 {
+            set.cached[ch] = Some(if against.bits < itself.bits {
                 x.copy_from_slice(&difference);
                 set.full &= !(1 << ch);
                 set.residual[ch].copy_from_slice(&search.best);
@@ -1682,8 +1682,23 @@ fn decorrelate(set: &mut Set, parameter_bits: u32, segment_samples: usize, searc
     let mut gain = [[(0i64, 0i8); 8]; 8];
     let mut alone = [0i64; 8];
     for (ch, slot) in alone.iter_mut().enumerate().take(n) {
-        *slot = fixed_bits(&set.samples[ch], segment_samples, parameter_bits, search) as i64;
+        // Pairing sees the winning core comparison in its original
+        // channel order. The four fixed predictors were already priced
+        // against exactly these samples before the adaptive search.
+        let bits = || fixed_bits(&set.samples[ch], segment_samples, parameter_bits, search);
+        *slot = set.cached[ch].map_or_else(bits, |p| p.fixed_bits) as i64;
+        #[cfg(test)]
+        if set.cached[ch].is_some() {
+            assert_eq!(
+                *slot,
+                fixed_bits(&set.samples[ch], segment_samples, parameter_bits, search) as i64
+            );
+        }
     }
+    // The dot product is symmetric. Keep each sum in sample order
+    // and reuse it for the reverse direction, whose energy differs.
+    // A silent channel contributes zero in both directions.
+    let mut cross = [[0.0; MAX_SET_CHANNELS]; MAX_SET_CHANNELS];
     let mut decorrelated = std::mem::take(&mut search.pair);
     for (a, row) in gain.iter_mut().enumerate().take(n) {
         let x = &set.samples[a];
@@ -1696,12 +1711,18 @@ fn decorrelate(set: &mut Set, parameter_bits: u32, segment_samples: usize, searc
                 continue;
             }
             let y = &set.samples[b];
-            let cross: f64 = x
-                .iter()
-                .zip(y)
-                .map(|(&u, &v)| f64::from(u) * f64::from(v))
-                .sum();
-            let c = (8.0 * cross / energy).round().clamp(-64.0, 63.0) as i32;
+            let product = if b > a {
+                let sum: f64 = x
+                    .iter()
+                    .zip(y)
+                    .map(|(&u, &v)| f64::from(u) * f64::from(v))
+                    .sum();
+                cross[b][a] = sum;
+                sum
+            } else {
+                cross[a][b]
+            };
+            let c = (8.0 * product / energy).round().clamp(-64.0, 63.0) as i32;
             if c == 0 {
                 continue;
             }
@@ -2025,7 +2046,15 @@ fn adaptive_batch(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
     Some(())
 }
 
-type Prediction = (u64, (u8, u8), [i8; MAX_ORDER]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prediction {
+    bits: u64,
+    adaptive: u8,
+    fixed: u8,
+    indices: [i8; MAX_ORDER],
+    /// Cost of the best fixed residual alone, before the order field.
+    fixed_bits: u64,
+}
 
 /// The cheapest predictor for `x`, fixed or adaptive: its bits — the
 /// samples' codes and the predictor's own fields — its adaptive and fixed
@@ -2042,13 +2071,15 @@ fn search_prediction(
     for order in 0..=3u8 {
         next_fixed(x, order, &mut search.work);
         zigzag_all(&search.work, &mut search.codes);
-        let bits = channel_bits(&search.codes, 0, segment_samples, parameter_bits) + 2;
+        let bits = channel_bits(&search.codes, 0, segment_samples, parameter_bits);
         if bits < best_bits {
             best_bits = bits;
             best = (0, order);
             search.best.copy_from_slice(&search.work);
         }
     }
+    let fixed_bits = best_bits;
+    best_bits += 2; // The fixed predictor order field.
     let max_order = MAX_ORDER.min(segment_samples);
     let mut k = [0.0f64; MAX_ORDER];
     let fitted = reflection(x, max_order, &search.window, &mut search.windowed, &mut k);
@@ -2098,7 +2129,13 @@ fn search_prediction(
             search.best.copy_from_slice(&search.work);
         }
     }
-    (best_bits, best, indices)
+    Prediction {
+        bits: best_bits,
+        adaptive: best.0,
+        fixed: best.1,
+        indices,
+        fixed_bits,
+    }
 }
 
 /// Choose coded channel `ch`'s predictor and leave its residual, zigzagged,
@@ -2133,7 +2170,12 @@ fn predict(
         );
         assert_eq!(set.residual[original], search.best);
     }
-    let (_, (adaptive, fixed), indices) = choice;
+    let Prediction {
+        adaptive,
+        fixed,
+        indices,
+        ..
+    } = choice;
     set.band.adaptive_orders[ch] = adaptive;
     set.band.fixed_orders[ch] = fixed;
     set.band.reflection[ch].clear();
