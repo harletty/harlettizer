@@ -599,6 +599,37 @@ fn the_core_gets_the_fold_a_first_set_decoder_presents() {
 }
 
 #[test]
+fn the_core_clips_composites_before_adding_signed_rears() {
+    for (layout, bits) in [
+        (Layout::SevenPointOne, 16),
+        (Layout::SevenPointOne, 24),
+        (Layout::SevenPointOneFour, 24),
+    ] {
+        let shift = 32 - bits;
+        let low = -(1 << (bits - 1));
+        let high = !low;
+        let mut pcm = signal(layout, bits, 1);
+        // Opposite extremes in the first two samples exercise both limits,
+        // including a height taking its corner past full scale.
+        pcm[..layout.channels()].fill(low << shift);
+        pcm[layout.channels()..2 * layout.channels()].fill(high << shift);
+        let c = mul(92682, 23170, 16);
+        for (code, coefficient) in [(0x100, 0), (217, -c), (0x100 | 217, c)] {
+            let mut config = Config::reference(layout, bits);
+            config.fold.rear = code;
+            let mut encoder = Encoder::new(config).unwrap();
+            for (n, core) in encoder.core_input(&pcm).chunks_exact(6).enumerate() {
+                let x = |ch| presented(layout, &pcm, n, ch, bits).clamp(low, high);
+                let side = |i: usize| x(6 + i) + mul(x(4 + i), coefficient, 15);
+                let expected = [x(0), x(1), x(2), x(3), side(0), side(1)]
+                    .map(|v| mul(v, 23170, 15).clamp(low, high) << shift);
+                assert_eq!(core, expected, "{layout:?} {bits} {code} at {n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_segment_count_outside_the_format_is_refused_not_shifted() {
     for segments_log2 in [0, 9, 62, 63, 64, 255] {
         let config = Config {
@@ -724,6 +755,20 @@ fn a_fold_past_24_bits_is_refused() {
         })
     );
     assert_eq!(encoder.frames(), 1);
+    // Two overflows at the same sample: report the first in WAV order.
+    pcm[300 * 12] = i32::MIN;
+    pcm[300 * 12 + 8] = i32::MIN;
+    assert_eq!(
+        encoder.check(&pcm),
+        Err(Refused::Fold {
+            frame: 1,
+            channel: 0,
+            sample: 300,
+            value: -(1 << 23) - 5_931_520,
+        })
+    );
+    pcm[300 * 12] = 0;
+    pcm[300 * 12 + 8] = 0;
     // The same at −3 dB fits.
     pcm[300 * 12 + 11] = ((1 << 22) - 1) << 8;
     pcm[300 * 12 + 5] = ((0.6 * f64::from(1 << 23)) as i32) << 8;
