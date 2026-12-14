@@ -6,8 +6,8 @@
 //! from a system directory such as `/usr/lib`, where the `pkg-config` crate
 //! links the shared library instead and says nothing. Or `OPUS_LIB_DIR`, a
 //! directory holding the library, linked statically under `OPUS_STATIC` — or
-//! the build fails — and dynamically otherwise: what the Linux release does
-//! with apt's library and the Windows one with vcpkg's.
+//! the build fails. The differential tests use OPUS_LIB_DIR to select
+//! the matching reference build. Release binaries use only Rust Opus.
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");

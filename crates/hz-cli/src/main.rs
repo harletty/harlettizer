@@ -461,9 +461,7 @@ enum Command {
         /// Opus only, in kbit/s per channel. A coupled pair is
         /// coded at twice it and the LFE at a quarter, so the default, 96,
         /// puts a 7.1.4 at about 1.08 Mbit/s. YouTube's IAMF streams run at
-        /// about 46. At 48 kHz, Rust supports 45–192 kbit/s for 20–60 ms
-        /// frames and 52–192 for 10 ms with LFE. The `libopus` feature adds
-        /// support for other rates.
+        /// about 46. Each Opus substream gets at least 12 kbit/s.
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
 

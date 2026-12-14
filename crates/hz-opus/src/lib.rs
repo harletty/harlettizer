@@ -28,7 +28,7 @@ Written by Jean-Marc Valin and Koen Vos */
 /* CELT silence flag: Copyright (c) 2007-2008 CSIRO, 2007-2010 Xiph.Org Foundation,
 2008 Gregory Maxwell. Frame packing: Copyright (c) 2011 Xiph.Org Foundation.
 Both under the BSD terms above. */
-//! Stateful 48 kHz CELT encoding for IAMF music substreams.
+//! Stateful 48 kHz Opus encoding for IAMF music substreams.
 //! The default x86-64 arithmetic matches libopus with CPU dispatch.
 //! The `scalar` feature selects the portable, non-contracted reference.
 
@@ -43,6 +43,7 @@ mod laplace;
 pub mod mdct;
 pub mod pvq;
 pub mod range;
+mod silk;
 mod tables;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ impl Profile {
     }
 }
 
-/// Stateful CELT-only encoder, one per 48 kHz IAMF substream.
+/// Stateful Opus encoder, one per 48 kHz IAMF substream.
 pub struct Encoder {
     profile: Profile,
     frame: Option<usize>,
@@ -101,35 +102,29 @@ impl Encoder {
         Self::configured(profile, profile.bitrate(), None)
     }
 
-    /// Build a fixed-duration IAMF encoder for a validated CELT allocation.
+    /// Build a fixed-duration IAMF encoder for an IAMF substream.
     /// The bitrate is for the whole substream in bits per second. Return
-    /// None when the reference may need another mode or bandwidth.
+    /// None below the 12 kbit/s substream floor or for unsupported durations.
     pub fn for_iamf(profile: Profile, bitrate: u32, frame: usize) -> Option<Self> {
         if !matches!(frame, 480 | 960 | 1920 | 2880) {
             return None;
         }
-        // For music, libopus can reduce bandwidth through 44 kbit/s
-        // per channel, and switch to SILK below 10 kbit/s. A 10 ms
-        // packet costs an extra 3 kbit/s in mono or 5 in stereo.
-        // Keep the upper bounds within the tested multiframe budgets.
-        let (min, overhead, max) = match profile {
-            Profile::Mono => (44_001, 3_000, 192_000),
-            Profile::Stereo => (88_001, 5_000, 384_000),
-            // IAMF allocates at least 12 kbit/s and forces narrowband.
-            Profile::Lfe => (10_000, 3_000, 48_000),
-        };
-        let min = if frame == 480 { min + overhead } else { min };
-        if !(min.max(12_000)..=max).contains(&bitrate) {
+        if bitrate < 12_000 {
             return None;
         }
-        Some(Self::configured(profile, bitrate, Some(frame)))
+        // OPUS_SET_BITRATE and the 4000-byte packet buffer both cap
+        // the allocation before Opus chooses its coding parameters.
+        let rate = bitrate
+            .min(750_000 * profile.channels() as u32)
+            .min(4000 * 8 * 48000 / frame as u32);
+        Some(Self::configured(profile, rate, Some(frame)))
     }
 
     fn configured(profile: Profile, bitrate: u32, frame: Option<usize>) -> Self {
         Self {
             profile,
             frame,
-            state: Box::new(celt::State::new(profile, bitrate as usize)),
+            state: Box::new(celt::State::new(profile, bitrate as usize, frame)),
             packet: [0; 4000],
             final_range: 0,
         }

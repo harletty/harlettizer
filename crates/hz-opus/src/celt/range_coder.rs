@@ -427,6 +427,21 @@ impl RangeCoder {
         }
     }
 
+    pub fn patch_initial_bits(&mut self, val: u32, nbits: u32) {
+        let shift = EC_SYM_BITS - nbits;
+        let mask = ((1u32 << nbits) - 1) << shift;
+        if self.offs > 0 {
+            self.buf[0] = ((self.buf[0] as u32 & !mask) | (val << shift)) as u8;
+        } else if self.rem >= 0 {
+            self.rem = ((self.rem as u32 & !mask) | (val << shift)) as i32;
+        } else if self.rng <= (EC_CODE_TOP >> nbits) {
+            let mask_shifted = mask << EC_CODE_SHIFT;
+            self.val = (self.val & !mask_shifted) | (val << (EC_CODE_SHIFT + shift));
+        } else {
+            self.error = -1;
+        }
+    }
+
     pub fn done(&mut self) {
         let ilog = 32 - self.rng.leading_zeros();
         let mut l = (EC_CODE_BITS - ilog) as i32;

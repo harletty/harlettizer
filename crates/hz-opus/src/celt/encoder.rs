@@ -1235,7 +1235,7 @@ pub struct CeltEncoder {
     analysis: AnalysisInfo,
     lfe: bool,
     energy_mask: Option<[f32; CELT_NB_X_CH]>,
-    stream_channels: usize,
+    pub(super) stream_channels: usize,
     disable_pf: bool,
     disable_inv: bool,
     force_intra: bool,

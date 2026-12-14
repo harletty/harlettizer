@@ -123,7 +123,7 @@ jobs:
           OPUS_NO_PKG_CONFIG: "1"
           RUSTFLAGS: -D warnings
 
-      - name: Optional libopus fallback and decoder
+      - name: Optional libopus reference and decoder
         run: |
           sudo apt-get update
           sudo apt-get install -y libopus-dev

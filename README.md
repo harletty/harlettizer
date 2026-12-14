@@ -110,9 +110,8 @@ Rust 1.87 or later. The default build is pure Rust, with no C toolchain,
 vendor SDK or git dependency. Available opt-in features include the following.
 
 - `--features opus` enables `iamf --codec opus` with the
-  [Rust CELT encoder](docs/opus.md) at 48 kHz, without a system codec library.
-- `--features libopus` includes `opus` and adds the
-  [libopus fallback](docs/iamf.md#opus) for other configurations.
+  [Rust Opus encoder](docs/opus.md) at 48 kHz, without a system codec library.
+- `--features libopus` also enables the C reference API for comparison tests.
 - `--features hip` (AMD) or `--features cuda` (NVIDIA) builds one experimental
   Linux GPU backend for TrueHD, DTS and JOC. Select it with `--gpu hip` or
   `--gpu cuda` for each encode. The CUDA port still needs hardware validation.
@@ -124,8 +123,7 @@ For a copy other tools can rely on, on Linux or macOS:
 scripts/install-local.sh   # build main with Opus, install ~/.local/bin/harlettizer
 ```
 
-It builds with `--features opus` by default. Set `HZ_LIBOPUS=1` for the
-fallback. The script puts the release binary in
+It builds with `--features opus` and puts the release binary in
 `$PREFIX/bin` (`PREFIX` is `~/.local` unless set), replacing the old copy only
 once the new one starts. Something that names that copy keeps working when a
 checkout's `target/` is cleaned or rebuilt. It installs `main` and nothing else
@@ -136,7 +134,7 @@ macOS archive (Apple silicon), run the **Release** workflow with **Build only
 the optional macOS archive** selected. For a tagged version, use
 `gh workflow run release.yml --ref <tag> -f macos_only=true`. Download the
 archive from that run's artifacts. Manual builds leave releases unchanged.
-Each archive includes the licences and a binary with libopus linked statically.
+Each archive includes the licences and a binary with native Opus encoding.
 
 ## Usage
 
@@ -292,9 +290,8 @@ Either way the mix presentation states the loudness measured on 7.1.4 and on
 the stereo pair a decoder folds to. FLAC (default) and LPCM are lossless, at
 16 or 24 bits (32 for LPCM); Opus (`--codec opus`, `--bitrate`, in kbit/s a
 channel, 96 by default) needs a build with the `opus` feature, which the
-release binaries have. At 48 kHz, Rust covers 45–192 kbit/s per channel
-with 20, 40 or 60 ms frames and 52–192 with 10 ms frames and an LFE.
-Releases use libopus for substreams outside the native range.
+release binaries have. The Rust encoder covers 10, 20, 40 and 60 ms
+packets at 48 kHz, including low-bitrate LFE substreams.
 An `--out` ending in `.mka` or `.mkv` writes the
 sequence as the one `A_IAMF` track of a Matroska file, following the draft
 mapping proposed to the CELLAR working group; anything else is a standalone
@@ -421,8 +418,8 @@ libiamf's test vectors (BSD-3-Clause-Clear), and the Matroska mapping drafted
 in Omniphony (GPL-3.0) — is recorded file by file in
 [docs/provenance.md](docs/provenance.md), and [LEGAL.md](LEGAL.md) says which
 sources are open to this project and which are closed. `hz-opus` includes
-code adapted from libopus and opus1 (both BSD-3-Clause). Builds with the
-`libopus` feature also link libopus. Releases include both notices.
+code adapted from libopus, opus1 and rusty-opus (BSD-3-Clause).
+Releases include all three notices.
 
 **Patents.** The formats implemented here are covered by patents held by their
 format owners. Writing and distributing an independent implementation is

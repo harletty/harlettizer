@@ -111,24 +111,19 @@ fn reject_oversized_codebooks() {
 fn iamf_mode_boundaries_and_fixed_frame_size() {
     use Profile::{Lfe, Mono, Stereo};
 
-    for (profile, short_min, long_min, max) in [
-        (Mono, 47_001, 44_001, 192_000),
-        (Stereo, 93_001, 88_001, 384_000),
-        (Lfe, 13_000, 12_000, 48_000),
-    ] {
-        for (frame, min) in [(480, short_min), (960, long_min)] {
-            assert!(Encoder::for_iamf(profile, min - 1, frame).is_none());
-            assert!(Encoder::for_iamf(profile, max + 1, frame).is_none());
-            assert!(Encoder::for_iamf(profile, max, frame).is_some());
-            let mut enc = Encoder::for_iamf(profile, min, frame).unwrap();
+    for profile in [Mono, Stereo, Lfe] {
+        for frame in [480, 960, 1920, 2880] {
+            assert!(Encoder::for_iamf(profile, 11_999, frame).is_none());
+            assert!(Encoder::for_iamf(profile, u32::MAX, frame).is_some());
+            let mut enc = Encoder::for_iamf(profile, 12_000, frame).unwrap();
             assert_eq!(
-                enc.encode(&vec![0.; 1920 * profile.channels()]),
+                enc.encode(&vec![0.; 240 * profile.channels()]),
                 Err(Error::InvalidFrame)
             );
             assert_eq!(enc.final_range(), 0);
             enc.encode(&vec![0.; frame * profile.channels()]).unwrap();
         }
-        assert!(Encoder::for_iamf(profile, max, 240).is_none());
+        assert!(Encoder::for_iamf(profile, 96_000, 240).is_none());
     }
 }
 

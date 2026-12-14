@@ -30,7 +30,7 @@ clap.workspace = true
 rayon.workspace = true
 
 [features]
-# Use native CELT alone or include libopus for other configurations.
+# Native Opus. The legacy libopus feature enables the reference API in hz-iamf.
 opus = ["hz-iamf/opus"]
 libopus = ["opus", "hz-iamf/libopus"]
 

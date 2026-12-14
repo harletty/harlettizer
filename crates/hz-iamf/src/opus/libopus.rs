@@ -1,4 +1,4 @@
-//! Optional libopus fallback and reference for differential tests.
+//! Optional libopus reference for differential tests.
 use super::{SAMPLE_RATE, Settings, is_frame_size};
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;
@@ -211,19 +211,18 @@ mod tests {
         let mut bad = 0;
         let mut packets = 0;
         for rate in [
-            48_000, 64_000, 80_000, 96_000, 112_000, 128_000, 160_000, 192_000,
+            12_000u32, 13_000, 16_000, 24_000, 32_000, 44_000, 48_000, 64_000, 80_000, 96_000,
+            112_000, 128_000, 160_000, 192_000, 255_000, 512_000, 750_000,
         ] {
             for (profile, bitrate, lfe) in [
                 (Mono, rate, false),
                 (Stereo, 2 * rate, false),
-                (Lfe, rate / 4, true),
+                (Lfe, (rate / 4).max(12_000), true),
             ] {
                 let channels = profile.channels();
                 let durations = [120, 240, 480, 960, 1920, 2880];
                 for duration in durations.into_iter().chain([0]) {
-                    if rate != 96_000
-                        && (duration < 480 || (lfe && rate == 48_000 && duration == 480))
-                    {
+                    if rate != 96_000 && duration < 480 {
                         continue;
                     }
                     for kind in 0..12 {
@@ -323,7 +322,7 @@ mod tests {
                             packets += 1;
                             let actual = native.encode(&pcm).unwrap();
                             let expected = reference.encode(&pcm).unwrap();
-                            assert_ne!(expected[0] & 0x80, 0, "reference left CELT mode");
+                            assert_eq!(expected[0] & 0x80 == 0, frame == 480 && bitrate < 13_000);
                             let diff = actual != expected;
                             let offset = actual
                                 .iter()
@@ -346,9 +345,78 @@ mod tests {
                 }
             }
         }
-        assert_eq!(packets, 99_840);
+        assert_eq!(packets, 204_480);
         assert_eq!(bad, 0);
     }
+    #[test]
+    #[ignore = "requires the matching libopus 1.6.1 build (scripts/opus-packets.sh)"]
+    fn native_silk_matches_libopus() {
+        for rate in [12_000u32, 12_250, 12_500, 12_750, 12_999] {
+            for profile in [
+                hz_opus::Profile::Mono,
+                hz_opus::Profile::Lfe,
+                hz_opus::Profile::Stereo,
+            ] {
+                let channels = profile.channels();
+                for kind in 0..6 {
+                    let mut reference = Encoder::new(Settings {
+                        channels,
+                        bitrate: rate,
+                        lfe: matches!(profile, hz_opus::Profile::Lfe),
+                    })
+                    .unwrap();
+                    let mut enc = hz_opus::Encoder::for_iamf(profile, rate, 480).unwrap();
+                    let mut seed = rate + 3;
+                    let mut pcm = vec![0.; 480 * channels];
+                    let mut phase = 0f64;
+                    for k in 0..1000 {
+                        for (p, sample) in pcm.iter_mut().enumerate() {
+                            let t = (k * 480 + p / channels) as f64;
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            let noise = seed as i32 as f32 * 4.656613e-10;
+                            phase += (0.026 + 0.023 * (t * 0.00007).sin()) / channels as f64;
+                            *sample = match kind {
+                                0 => noise * 0.9,
+                                1 => {
+                                    (phase.sin() * 0.43
+                                        + (phase * 2.).sin() * 0.1
+                                        + (phase * 3.1).cos() * 0.1)
+                                        as f32
+                                }
+                                2 => {
+                                    (noise * 0.2 + phase.sin() as f32 * 0.7)
+                                        * (t * 0.0005).sin() as f32
+                                }
+                                3 => {
+                                    if k % 43 < 20 {
+                                        0.
+                                    } else {
+                                        noise * 0.00001
+                                    }
+                                }
+                                4 => {
+                                    if p % 71 == 0 {
+                                        0.8 * noise
+                                    } else {
+                                        0.
+                                    }
+                                }
+                                _ => {
+                                    ((phase.sin() * 1.5).clamp(-1., 1.) as f32) * (k % 31) as f32
+                                        / 31.
+                                }
+                            };
+                        }
+                        let x = enc.encode(&pcm).unwrap();
+                        let y = reference.encode(&pcm).unwrap();
+                        assert_eq!(x, y, "{profile:?} {rate} kind={kind} k={k}");
+                        assert_eq!(enc.final_range(), reference_range(&reference));
+                    }
+                }
+            }
+        }
+    }
+
     /// Sweep every whole CLI bitrate in the native range, including
     /// allocations that are not whole bytes per CELT frame.
     #[test]
@@ -356,20 +424,16 @@ mod tests {
     fn native_bitrate_sweep() {
         use hz_opus::Profile::{Lfe, Mono, Stereo};
         let mut packets = 0;
-        for kbps in 45..=192 {
+        for kbps in 0u32..=750 {
             let rate = kbps * 1000;
-            for (profile, bitrate, lfe, min_short) in [
-                (Mono, rate, false, 48),
-                (Stereo, rate * 2, false, 47),
-                (Lfe, (rate / 4).max(12_000), true, 52),
+            for (profile, bitrate, lfe) in [
+                (Mono, rate.max(12_000), false),
+                (Stereo, (rate * 2).max(12_000), false),
+                (Lfe, (rate / 4).max(12_000), true),
             ] {
                 let channels = profile.channels();
                 for frame in [480, 960, 1920, 2880] {
                     let native = hz_opus::Encoder::for_iamf(profile, bitrate, frame);
-                    if frame == 480 && kbps < min_short {
-                        assert!(native.is_none());
-                        continue;
-                    }
                     let mut native = native.unwrap();
                     let mut reference = Encoder::new(Settings {
                         channels,
@@ -400,7 +464,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(packets, (148 * 3 * 4 - 12) * 8);
+        assert_eq!(packets, 751 * 3 * 4 * 8);
     }
 
     fn reference_range(reference: &Encoder) -> u32 {
