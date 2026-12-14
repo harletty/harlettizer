@@ -453,6 +453,49 @@ fn trial_windows(samples: &[i32], taps: &[f64], out: &mut [[f64; FIT_WINDOW]; GR
     }
 }
 
+/// Sliding fits for one interval of a channel. Only the prefilter
+/// depends solely on the input. Coding and residual history still
+/// advance one block at a time.
+pub(crate) struct FitWindows {
+    windows: [[f64; FIT_WINDOW]; GROUP],
+    next: usize,
+}
+
+impl FitWindows {
+    pub(crate) fn new() -> Self {
+        Self {
+            windows: [[0.0; FIT_WINDOW]; GROUP],
+            next: GROUP,
+        }
+    }
+
+    /// Called in order after the split restart unit. Leave short
+    /// contexts, other frame sizes and incomplete groups to choose_prepared.
+    pub(crate) fn take(
+        &mut self,
+        second: Option<usize>,
+        context: &[i32],
+        remaining: &[i32],
+        width: usize,
+    ) -> Option<&[f64]> {
+        let design = second?;
+        if self.next == GROUP {
+            if width != TRIAL_SIZE || context.len() < FIT_CONTEXT || remaining.len() < GROUP * width
+            {
+                return None;
+            }
+            let mut input = [0; FIT_CONTEXT + GROUP * TRIAL_SIZE];
+            input[..FIT_CONTEXT].copy_from_slice(&context[context.len() - FIT_CONTEXT..]);
+            input[FIT_CONTEXT..].copy_from_slice(&remaining[..GROUP * width]);
+            trial_windows(&input, SECOND_FILTERS[design], &mut self.windows);
+            self.next = 0;
+        }
+        let window = &self.windows[self.next];
+        self.next += 1;
+        Some(window)
+    }
+}
+
 /// The widest residual the uncompressed coding can carry.
 ///
 /// A residual is written in `huff_lsbs` bits and the field holds five, but a
@@ -507,7 +550,7 @@ pub fn choose_with(
     choose_prepared(second, context, state, samples, residuals, in_force, None)
 }
 
-fn choose_prepared(
+pub(crate) fn choose_prepared(
     second: Option<usize>,
     context: &[i32],
     state: State,
@@ -1770,6 +1813,59 @@ mod tests {
                     counter.bits(),
                     "order {order}, {coeff_bits} bits shifted {coeff_shift}, history {}",
                     taps.state.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interval_windows_match_single_fits_across_group_boundaries() {
+        let signal = tone(FIT_CONTEXT + 12 * TRIAL_SIZE, 17.3, 5_000_000.0);
+        for (design, taps) in SECOND_FILTERS.iter().enumerate() {
+            let mut fits = FitWindows::new();
+            let at = FIT_CONTEXT - 1;
+            assert!(
+                fits.take(Some(design), &signal[..at], &signal[at..], TRIAL_SIZE)
+                    .is_none()
+            );
+            assert!(
+                fits.take(
+                    None,
+                    &signal[..FIT_CONTEXT],
+                    &signal[FIT_CONTEXT..],
+                    TRIAL_SIZE
+                )
+                .is_none()
+            );
+            assert!(
+                fits.take(
+                    Some(design),
+                    &signal[..FIT_CONTEXT],
+                    &signal[FIT_CONTEXT..],
+                    TRIAL_SIZE * 2
+                )
+                .is_none()
+            );
+            for unit in 1..12 {
+                let at = FIT_CONTEXT + unit * TRIAL_SIZE;
+                let window = fits.take(Some(design), &signal[..at], &signal[at..], TRIAL_SIZE);
+                if unit > 8 {
+                    assert!(window.is_none());
+                    continue;
+                }
+                let input: Vec<_> = signal[at - FIT_CONTEXT..at + TRIAL_SIZE]
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .collect();
+                let mut expected = [0.0; FIT_WINDOW];
+                prefilter(&input, taps, &mut expected);
+                assert!(
+                    window
+                        .unwrap()
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
                 );
             }
         }
