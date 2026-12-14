@@ -251,6 +251,23 @@ pub fn quantise(coefficients: &[f64], order: usize) -> Option<Quantised> {
 /// taps have to fit the coefficient field at that shift too, and they are
 /// larger than one.
 pub fn quantise_within(coefficients: &[f64], order: usize, max_shift: u32) -> Option<Quantised> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: this CPU supports the vector build.
+        return unsafe { quantise_sse41(coefficients, order, max_shift) };
+    }
+    quantise_inner(coefficients, order, max_shift)
+}
+
+// SSE4.1 allows the compiler to inline round on the carried-error path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+fn quantise_sse41(coefficients: &[f64], order: usize, max_shift: u32) -> Option<Quantised> {
+    quantise_inner(coefficients, order, max_shift)
+}
+
+#[inline(always)]
+fn quantise_inner(coefficients: &[f64], order: usize, max_shift: u32) -> Option<Quantised> {
     if order == 0 || order > MAX_ORDER || max_shift < MIN_SHIFT {
         return None;
     }
@@ -462,6 +479,32 @@ mod tests {
     /// asking for something the format cannot always give: the shift has four
     /// bits, so a coefficient far below one runs out of shift before it runs
     /// out of field, and there is nothing to be done about that.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn hardware_rounding_matches_portable_with_carried_error() {
+        if !std::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        let mut seed = 41u32;
+        for cap in MIN_SHIFT..=MAX_SHIFT {
+            for order in 1..=MAX_ORDER {
+                for _ in 0..256 {
+                    // Exact half steps, including negative ties and the
+                    // neighbouring representable values on either side.
+                    let coefficients: [f64; MAX_ORDER] = std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let tap = f64::from((seed >> 19) as i32 - 4096) + 0.5;
+                        let bits = (tap / f64::from(1u32 << cap)).to_bits();
+                        f64::from_bits(bits + u64::from(seed % 3) - 1)
+                    });
+                    // SAFETY: the CPU feature was checked above.
+                    let actual = unsafe { quantise_sse41(&coefficients, order, cap) };
+                    assert_eq!(actual, quantise_inner(&coefficients, order, cap));
+                }
+            }
+        }
+    }
+
     #[test]
     fn quantising_spends_the_precision_it_is_given() {
         for scale in [0.002, 0.02, 0.2, 1.0, 1.8] {
