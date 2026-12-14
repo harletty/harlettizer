@@ -45,7 +45,7 @@ pub(super) struct Gpu {
     stats: std::sync::Arc<Stats>,
 }
 // SAFETY: the unique owner controls an explicit stream. No thread-local
-// handles or Rust pointers are kept by HIP between calls.
+// handles or Rust pointers are kept by the runtime between calls.
 unsafe impl Send for Gpu {}
 impl Gpu {
     pub fn new(ch: usize, objects: usize, verify: bool) -> Option<Self> {
@@ -162,7 +162,8 @@ impl Drop for Gpu {
             return;
         }
         eprintln!(
-            "HIP JOC frames={} prefetched={} demand={} blocked={} wait={:?} verify={}",
+            "{} JOC frames={} prefetched={} demand={} blocked={} wait={:?} verify={}",
+            env!("HZ_BACKEND"),
             self.frames,
             self.prefetched,
             self.stats.demand.load(Ordering::Relaxed),
@@ -258,7 +259,7 @@ impl Store {
 
         if !unsafe { joc_store(&mut p, m as i32, count as i32) } {
             unsafe { joc_release(p) };
-            panic!("HIP JOC allocation failed");
+            panic!("GPU JOC allocation failed");
         }
         Self {
             p,

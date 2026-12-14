@@ -322,6 +322,8 @@ pub struct Encoder {
     /// Threads that search for predictors beside this one, when there are
     /// any ([`Encoder::with_search_threads`]).
     searchers: Option<Searchers>,
+    #[cfg(hz_gpu)]
+    predictors: Option<gpu::Predictors>,
     writer: BitWriter,
 }
 
@@ -599,6 +601,8 @@ impl Encoder {
         Ok(Self {
             adpcm: config.adpcm.then(|| Arc::new(Adpcm::new())),
             searchers: None,
+            #[cfg(hz_gpu)]
+            predictors: None,
             config,
             state,
             mdct: Mdct::new(),
@@ -743,7 +747,12 @@ impl Encoder {
     fn allocate_and_write(&mut self, out: &mut Vec<u8>) {
         let s = &mut *self.state;
         if let Some(adpcm) = &self.adpcm {
-            s.adpcm_analysis(adpcm, self.searchers.as_mut());
+            s.adpcm_analysis(
+                adpcm,
+                self.searchers.as_mut(),
+                #[cfg(hz_gpu)]
+                self.predictors.as_mut(),
+            );
         }
         s.assign_bits();
         if s.lfe_channel {
@@ -1334,24 +1343,40 @@ impl State {
     }
 
     /// The predictor of every subband, here or on `searchers`.
-    fn adpcm_analysis(&mut self, adpcm: &Adpcm, searchers: Option<&mut Searchers>) {
+    fn adpcm_analysis(
+        &mut self,
+        adpcm: &Adpcm,
+        searchers: Option<&mut Searchers>,
+        #[cfg(hz_gpu)] predictors: Option<&mut gpu::Predictors>,
+    ) {
         self.consumed_adpcm_bits = 0;
         let bands = self.fullband_channels * SUBBANDS;
         let mut found: [Found; MAX_CHANNELS * SUBBANDS] =
             [(None, [0; SUBBAND_SAMPLES]); MAX_CHANNELS * SUBBANDS];
         let found = &mut found[..bands];
         let subbands = self.subband.iter().flatten().take(bands);
-        match searchers {
-            Some(searchers) => {
-                let mut inputs = [[0; ADPCM_COEFFS + SUBBAND_SAMPLES]; MAX_CHANNELS * SUBBANDS];
-                for (input, subband) in inputs.iter_mut().zip(subbands) {
-                    *input = *subband;
+        #[cfg(hz_gpu)]
+        let searched = if let Some(gpu) = predictors {
+            gpu.search(&self.subband, found, adpcm);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(hz_gpu))]
+        let searched = false;
+        if !searched {
+            match searchers {
+                Some(searchers) => {
+                    let mut inputs = [[0; ADPCM_COEFFS + SUBBAND_SAMPLES]; MAX_CHANNELS * SUBBANDS];
+                    for (input, subband) in inputs.iter_mut().zip(subbands) {
+                        *input = *subband;
+                    }
+                    searchers.search(&inputs[..bands], found);
                 }
-                searchers.search(&inputs[..bands], found);
-            }
-            None => {
-                for ((vq, diff), subband) in found.iter_mut().zip(subbands) {
-                    *vq = adpcm.subband_analysis(subband, diff);
+                None => {
+                    for ((vq, diff), subband) in found.iter_mut().zip(subbands) {
+                        *vq = adpcm.subband_analysis(subband, diff);
+                    }
                 }
             }
         }
@@ -2883,7 +2908,12 @@ pub(crate) mod tests {
                 }
                 s.calc_masking(mdct);
                 if let Some(adpcm) = adpcm {
-                    s.adpcm_analysis(adpcm, None);
+                    s.adpcm_analysis(
+                        adpcm,
+                        None,
+                        #[cfg(hz_gpu)]
+                        None,
+                    );
                 }
                 s.find_peaks();
                 let mut was = s.clone();

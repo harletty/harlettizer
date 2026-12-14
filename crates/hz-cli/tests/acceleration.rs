@@ -14,6 +14,7 @@ fn encode(master: &Path, args: &[&str], extra: &[&str]) -> (Vec<u8>, String) {
     if extra.is_empty() {
         // An old experiment's environment must never opt in.
         cmd.env("HIP_VISIBLE_DEVICES", "-1")
+            .env("CUDA_VISIBLE_DEVICES", "-1")
             .env("HZ_GPU", "16")
             .env("HZ_VERIFY", "1");
     }
@@ -40,34 +41,47 @@ fn cpu_is_the_default_even_without_a_visible_device() {
     let dir = fixtures::scratch("acceleration", "default");
     let master = fixtures::master(&dir, 6879);
     let (_, log) = encode(&master, &["encode", "--cluster", "16"], &[]);
-    assert!(!log.contains("HIP "), "{log}");
+    assert!(!log.contains("HIP ") && !log.contains("CUDA "), "{log}");
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(hz_gpu)]
 #[test]
-#[ignore = "requires a supported AMD GPU"]
-fn hip_matches_cpu() {
+#[ignore = "requires a GPU matching the selected backend"]
+fn gpu_matches_cpu() {
+    let backend = env!("HZ_BACKEND").to_ascii_lowercase();
     let dir = fixtures::scratch("acceleration", "hardware");
-    let master = fixtures::master(&dir, 54319);
+    // Fill and reuse all six slots, then close an incomplete pair.
+    let master = fixtures::master(&dir, 410_137);
     for (args, marker) in [
-        (&["encode", "--cluster", "16"][..], "HIP MLP units="),
-        (&["encode", "--cluster", "16", "--fast"], "HIP MLP units="),
-        (&["dts"], "HIP DTS frames="),
+        (&["encode", "--cluster", "16"][..], "MLP units="),
+        (&["encode", "--cluster", "16", "--fast"], "MLP units="),
+        (
+            &["encode", "--cluster", "12", "--presentations"],
+            "MLP units=",
+        ),
+        (&["dts"], "DTS frames="),
+        (&["dts", "--adpcm"], "DTS frames="),
         (
             &["ac3", "--eac3", "--joc", "--bitrate", "768"],
-            "HIP JOC frames=",
+            "JOC frames=",
         ),
     ] {
         let (reference, _) = encode(&master, args, &[]);
-        for extra in [&["--gpu", "hip"][..], &["--gpu", "hip", "--gpu-verify"]] {
+        for extra in [
+            &["--gpu", backend.as_str()][..],
+            &["--gpu", backend.as_str(), "--gpu-verify"],
+        ] {
             let (bytes, log) = encode(&master, args, extra);
             assert!(
                 reference == bytes,
                 "different stream for {args:?} {extra:?}"
             );
             if extra.contains(&"--gpu-verify") {
-                assert!(log.contains(marker), "{log}");
+                assert!(
+                    log.contains(&format!("{} {marker}", env!("HZ_BACKEND"))),
+                    "{log}"
+                );
                 if args[0] == "encode" {
                     assert!(
                         log.split_whitespace().any(|field| field
@@ -79,6 +93,38 @@ fn hip_matches_cpu() {
                 }
             }
         }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(hz_gpu)]
+#[test]
+fn unavailable_device_preserves_output() {
+    let dir = fixtures::scratch("acceleration", "unavailable");
+    let master = fixtures::master(&dir, 6879);
+    let path = dir.join("existing.bin");
+    fs::write(&path, b"preserve").unwrap();
+    let backend = env!("HZ_BACKEND").to_ascii_lowercase();
+    for args in [
+        &["encode", "--cluster", "16"][..],
+        &["dts"],
+        &["ac3", "--eac3", "--joc", "--bitrate", "768"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+            .env("HIP_VISIBLE_DEVICES", "-1")
+            .env("ROCR_VISIBLE_DEVICES", "")
+            .env("CUDA_VISIBLE_DEVICES", "-1")
+            .args(args)
+            .args(["--gpu", &backend, "--config", "/dev/null"])
+            .arg(&master)
+            .arg("--out")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {log}");
+        assert!(log.contains("GPU"), "{args:?} {log}");
+        assert_eq!(fs::read(&path).unwrap(), b"preserve");
     }
     fs::remove_dir_all(dir).unwrap();
 }

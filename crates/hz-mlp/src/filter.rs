@@ -254,7 +254,7 @@ const TRIAL_MARGIN: usize = 0;
 /// The design [`Effort::Fast`] tries: the shipped stream's own pair, which is
 /// the one taken most often when all four are offered. Worth 0.25 % of a
 /// programme at that effort over the order-two design that used to stand here.
-const FAST_DESIGN: usize = 3;
+pub(crate) const FAST_DESIGN: usize = 3;
 
 /// How hard the encoder searches.
 ///
