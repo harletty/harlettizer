@@ -40,6 +40,17 @@ Validate the hardware test and compare your own streams before relying on
 this backend. The test that hides all devices exercises failure handling
 and preservation of an existing output file.
 
+### Optional TrueHD graph replay
+
+Build with `--features hip,gpu-graphs` or `--features cuda,gpu-graphs` to
+experiment with graph replay. This requires graph capture and instantiation
+support in the selected toolkit. It remains off in ordinary backend builds.
+The device kernels of a complete 12-interval batch can be recorded once
+per slot and effort. Transfers into the slot and the completion event stay
+outside capture. Short or irregular batches use direct submission, as
+does a slot where capture or instantiation failed. Replay can add overhead,
+especially on short files. Measure both builds on the target GPU.
+
 ### Selection
 
 Use `--features opus,hip` or `--features opus,cuda` to include Opus.
@@ -57,10 +68,19 @@ features. The CLI enables the selected backend for all three together.
   histories, selects filters, reconstructs the winning residuals and packs
   the entropy payload. Results are published in mapped host buffers after
   a completion event. The CPU schedules intervals and writes the stream.
-  Full search can queue 36 extra intervals (3.84 s at 48 kHz), in batches
-  of up to 12. This trades memory and first-output latency for throughput.
-  Fast effort limits the extra queue to two. An unusable packet causes
-  the whole interval to be recomputed on CPU.
+  Both efforts can queue 36 extra restart intervals (3.84 s of audio at
+  48 kHz), in batches of up to 12. This trades memory and first-output
+  latency for throughput. Each slot holds its own pinned input, device
+  workspace and mapped results. Slots are reused only after all readers
+  have finished.
+* Full search compares five choices per eligible interval. With
+  `encode --fast`, an even restart compares the unfiltered mode with the
+  fourth design. Its odd neighbour inherits that choice on the device.
+  Both possible fits can be prepared for the neighbour before the choice
+  is known. A short tail or effort change can split a pair. The CPU can
+  reconstruct the choice from the saved training samples in that case.
+  An unusable packet causes the whole interval to be recomputed on CPU.
+  Matrix decisions, framing, checksums and output remain on CPU.
 * DTS batches core masking calculations. The CPU still encodes frames.
 * JOC overlaps QMF and fitting calculations with the CPU. Stepped fits
   can fetch the synthesis basis on demand. Plain AC-3 and E-AC-3 without
@@ -76,6 +96,7 @@ of complete streams, including both normal and verification modes, run
 
 ```sh
 cargo test --locked --release -p hz-cli --features hip --test acceleration -- --ignored --test-threads=1
+cargo test --locked --release -p hz-mlp --features hip --lib gpu_effort_changes -- --ignored --test-threads=1
 ```
 
 When qualifying a device or compiler, encode identical inputs with identical

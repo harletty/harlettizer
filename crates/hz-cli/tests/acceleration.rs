@@ -51,11 +51,17 @@ fn cpu_is_the_default_even_without_a_visible_device() {
 fn gpu_matches_cpu() {
     let backend = env!("HZ_BACKEND").to_ascii_lowercase();
     let dir = fixtures::scratch("acceleration", "hardware");
-    let master = fixtures::master(&dir, 54319);
+    // Fill and reuse all six slots, then close an incomplete pair.
+    let master = fixtures::master(&dir, 410_137);
     for (args, marker) in [
         (&["encode", "--cluster", "16"][..], "MLP units="),
         (&["encode", "--cluster", "16", "--fast"], "MLP units="),
+        (
+            &["encode", "--cluster", "12", "--presentations"],
+            "MLP units=",
+        ),
         (&["dts"], "DTS frames="),
+        (&["dts", "--adpcm"], "DTS frames="),
         (
             &["ac3", "--eac3", "--joc", "--bitrate", "768"],
             "JOC frames=",

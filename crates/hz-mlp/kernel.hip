@@ -31,15 +31,15 @@ struct Plan {
 struct Pick {
   short q[8];
   int prev, older;
-  unsigned token, trial;
+  unsigned token;
 };
-static_assert(sizeof(Pick) == 32);
+static_assert(sizeof(Pick) == 28);
 constexpr unsigned capacity_words = 48;
 struct Layout {
   int channels, streams, ends[4];
 };
 struct Lpc {
-  Pick *picks{}, *output{};
+  Pick *picks{};
   Plan *plans{};
   unsigned *codes{}, *books{}, *mapped{};
   Layout layout{};
@@ -47,21 +47,31 @@ struct Lpc {
   Fit *seed{};
   unsigned *costs{};
   Transfer io;
+  Replay fast, full;
 
   int *data{}, channels{}, capacity{};
   double *win{};
   Fit *dest{};
 };
+// Full tries modes 0..4, fast tries only plain and the fourth design.
+__device__ inline int design_mode(int m, int count) {
+  return count == 2 ? m * 4 : m;
+}
 // One independent sliding fit per thread. Keep all nine sums and the last
 // eight windowed samples in registers. Feedback starts from rest per fit.
 template <bool restart = false>
 __global__ void lags(const int *data, const double *win, Fit *dest, int units,
                      int start, int length) {
-  int k = blockIdx.x * blockDim.x + threadIdx.x, ch = blockIdx.y;
+  // Group the independent restart fits instead of launching one wave per
+  // channel.
+  int item = blockIdx.x * blockDim.x + threadIdx.x;
+  int k = restart ? 0 : item, ch = restart ? item : blockIdx.y;
+  if (restart && ch >= length)
+    return;
   if (k >= length)
     return;
   const int *base = data + ch * (513 + units * 40);
-  int mode = gridDim.z == 1 ? (*base & 7) : int(blockIdx.z);
+  int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   double a = mode ? win[552 + 2 * (mode - 1)] : 0,
          b = mode ? win[553 + 2 * (mode - 1)] : 0;
   double prev = 0, older = 0, h[8] = {}, r[9] = {};
@@ -90,7 +100,7 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   // records silence (-1) or the number of completed recursions.
   auto &entry = dest[restart ? ch
                              : fit_index(ch, start + k, gridDim.y, units, mode,
-                                         start != 0 || gridDim.z == 5)];
+                                         start != 0 || gridDim.z > 1)];
   double *out = entry.r;
 
   double error = r[0], cur[8] = {};
@@ -288,10 +298,10 @@ __global__ void score(Plan *plans, const int *data, const double *win,
     return;
   int ch = blockIdx.y;
   const int *base = data + ch * (513 + units * 40);
-  int mode = gridDim.z == 1 ? (*base & 7) : int(blockIdx.z);
+  int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   const int *x = base + 1 + 512 + (start + k) * 40;
   Fit &fit = fits[fit_index(ch, start + k, gridDim.y, units, mode,
-                            start != 0 || gridDim.z == 5)];
+                            start != 0 || gridDim.z > 1)];
   int *row = rows + lane;
   int id = lane & 7;
   if (id == 0) {
@@ -337,14 +347,19 @@ __device__ inline unsigned least(unsigned value) {
 template <bool trial, bool full>
 __global__ void histories(const int *data, const double *win, Fit *fits,
                           const Plan *plans, int units, const Fit *seed,
-                          unsigned *costs, Pick *picks) {
+                          unsigned *costs, Pick *picks, int width) {
   __shared__ int rows[40 * 16];
   const int lane = threadIdx.x, id = lane & 15;
   const int ch = blockIdx.x;
 
-  const int mode =
-      gridDim.y == 1 ? (data[ch * (513 + units * 40)] & 7) : int(blockIdx.y);
-  const int stream = (full ? mode : 0) * gridDim.x + ch;
+  // The second restart in a fast pair inherits the preceding choice.
+  if (trial && gridDim.y == 2 && (ch / width) % 2)
+    return;
+  if (!trial && (data[ch * (513 + units * 40)] & 16))
+    return;
+  const int mode = gridDim.y == 1 ? (data[ch * (513 + units * 40)] & 7)
+                                  : design_mode(blockIdx.y, gridDim.y);
+  const int stream = blockIdx.y * gridDim.x + ch;
   int *row = rows + lane;
   const int taps = mode == 0 ? 0 : mode == 1 ? 1 : 2;
 
@@ -464,7 +479,6 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
       out.token = (best >> 5) | (unsigned(rank) << 10) |
                   (((coding >> 10) & 127) << 15) | (unsigned(shift) << 22) |
                   (unsigned(mode) << 26) | (1u << 29);
-      out.trial = 0;
     }
     prev = lane_read(p, winner);
     older = lane_read(o, winner);
@@ -484,39 +498,22 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
 // the raw mode and then the first design in a tie. Missing training
 // scores invalidate the whole channel so the CPU can redo the search.
 __global__ void choose(int *data, const unsigned *costs, int units,
-                       int channels) {
+                       int channels, int modes, int width) {
   int ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= channels)
     return;
+  int source = modes == 2 && (ch / width) % 2 ? ch - width : ch;
   unsigned low = ~0u;
   int chosen = 0;
 #pragma unroll
-  for (int m = 0; m < 5; ++m) {
-    unsigned v = costs[2 * (m * channels + ch)];
+  for (int m = 0; m < modes; ++m) {
+    unsigned v = costs[2 * (m * channels + source)];
     if (v < low) {
       low = v;
-      chosen = m;
+      chosen = v ? design_mode(m, modes) : 16;
     }
   }
   data[ch * (513 + units * 40)] = chosen;
-}
-__global__ void finish(const Pick *picks, const unsigned *costs, Pick *out,
-                       int units, int modes) {
-  int ch = blockIdx.x, k = threadIdx.x;
-  if (k >= units)
-    return;
-  bool valid = true;
-  if (modes == 5) {
-#pragma unroll
-    for (int m = 0; m < 5; ++m)
-      valid &= costs[2 * (m * gridDim.x + ch)] != 0;
-  }
-  Pick p = {};
-  if (valid && k < costs[ch * 2 + 1])
-    p = picks[ch * units + k];
-  if (modes == 5 && k < 5)
-    p.trial = costs[2 * (k * gridDim.x + ch)];
-  out[ch * units + k] = p;
 }
 static bool prepare(Lpc *c, int units, int start, int length, int modes) {
   if (!length)
@@ -553,13 +550,17 @@ __device__ unsigned symbol(int r, unsigned desc, const unsigned *books) {
 // samples back. Check the reconstructed boundary against the next winner.
 __global__ void encode_winners(const int *data, const double *win, Pick *picks,
                                unsigned *codes, const unsigned *books,
-                               int units, int count) {
+                               int units, int count, const unsigned *costs) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= count)
     return;
   int k = idx % units, ch = idx / units;
   const int *x = data + ch * (513 + units * 40) + 513 + 40 * k;
-  const Pick p = picks[idx];
+  // A trial that failed to finish leaves a zero cost. Never read a
+  // stale winner on that path, including the neighbour's IIR history.
+  bool valid = costs[2 * ch + 1] == units;
+
+  const Pick p = valid ? picks[idx] : Pick{};
   unsigned t = p.token;
   unsigned rank = (t >> 10) & 31, mode = (t >> 26) & 7, shift = (t >> 22) & 15;
   if (!(t & (1u << 29))) {
@@ -634,7 +635,7 @@ __global__ void encode_winners(const int *data, const double *win, Pick *picks,
 
 __global__ void pack_stream(const Pick *picks, const unsigned *codes,
                             unsigned *out, int units, int count, Layout layout,
-                            int modes) {
+                            int modes, const unsigned *costs) {
   int i = threadIdx.x, k = blockIdx.x, s = blockIdx.y;
   int first = s ? layout.ends[s - 1] : 0, n = layout.ends[s] - first;
   int ch = blockIdx.z * layout.channels + first;
@@ -694,10 +695,9 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
           buf[pos++] = codes[42 * count + j];
         }
       }
-      if (!k) {
-        if (modes == 5)
-          for (int m = 0; m < 5; m++)
-            buf[pos++] = picks[j + m].trial;
+      if (!k && modes == 5) {
+        for (int m = 0; m < 5; m++)
+          buf[pos++] = costs[2 * (m * (count / units) + ch + c)];
       }
     }
     meta = pos;
@@ -731,42 +731,58 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
     dst[j] = buf[j];
 }
 
-static bool launch(Lpc *c, int units, int modes) {
+static bool kernels(Lpc *c, int units, int modes) {
   int n = c->channels;
   auto stream = c->io.stream;
   CHECK(hipMemsetAsync(c->costs, 0, n * modes * 2 * sizeof(unsigned), stream));
-  if (modes == 5) {
-    if (!prepare(c, units, 0, 44, 5))
+  if (modes > 1) {
+    if (!prepare(c, units, 0, 44, modes))
       return false;
-    histories<true, true><<<dim3(n, 5), 16, 0, stream>>>(
-        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
+    histories<true, true><<<dim3(n, modes), 16, 0, stream>>>(
+        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks,
+        c->layout.channels);
     CHECK(hipGetLastError());
-    choose<<<(n + 63) / 64, 64, 0, stream>>>(c->data, c->costs, units, n);
+    choose<<<(n + 63) / 64, 64, 0, stream>>>(c->data, c->costs, units, n, modes,
+                                             c->layout.channels);
     CHECK(hipGetLastError());
     if (!prepare(c, units, 44, units - 44, 1))
       return false;
   } else if (!prepare(c, units, 0, units, 1))
     return false;
   lags<true>
-      <<<dim3(1, n), 1, 0, stream>>>(c->data, c->win, c->seed, units, 0, 1);
+      <<<(n + 31) / 32, 32, 0, stream>>>(c->data, c->win, c->seed, units, 0, n);
   CHECK(hipGetLastError());
-  if (modes == 5)
-    histories<false, true><<<n, 16, 0, stream>>>(
-        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
+  if (modes > 1)
+    histories<false, true>
+        <<<n, 16, 0, stream>>>(c->data, c->win, c->dest, c->plans, units,
+                               c->seed, c->costs, c->picks, c->layout.channels);
   else
-    histories<false, false><<<n, 16, 0, stream>>>(
-        c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks);
-  CHECK(hipGetLastError());
-  finish<<<n, 128, 0, stream>>>(c->picks, c->costs, c->output, units, modes);
+    histories<false, false>
+        <<<n, 16, 0, stream>>>(c->data, c->win, c->dest, c->plans, units,
+                               c->seed, c->costs, c->picks, c->layout.channels);
   CHECK(hipGetLastError());
   int count = n * units;
   encode_winners<<<(count + 63) / 64, 64, 0, stream>>>(
-      c->data, c->win, c->output, c->codes, c->books, units, count);
+      c->data, c->win, c->picks, c->codes, c->books, units, count, c->costs);
   CHECK(hipGetLastError());
   pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64, 0,
-                stream>>>(c->output, c->codes, c->mapped, units, count,
-                          c->layout, modes);
+                stream>>>(c->picks, c->codes, c->mapped, units, count,
+                          c->layout, modes, c->costs);
   CHECK(hipGetLastError());
+  return true;
+}
+static bool launch(Lpc *c, int units, int modes) {
+  auto stream = c->io.stream;
+  auto work = [&] { return kernels(c, units, modes); };
+#ifdef HZ_GPU_GRAPHS
+  const bool regular = units == 128 && modes > 1 && c->channels == c->capacity;
+  Replay &cache = modes == 5 ? c->full : c->fast;
+  if (!(regular ? cache.run(stream, work) : work()))
+    return false;
+#else
+  if (!work())
+    return false;
+#endif
   // Request visibility to the host before it first polls the batch.
   CHECK(hipEventRecord(c->done, stream));
   return true;
@@ -785,6 +801,8 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
       layout[1] < 1 || layout[1] > 4 ||
       !c->io.init(a, channels * 128 * capacity_words * sizeof(unsigned), true))
     return false;
+  // Rust borrows this initialized storage while the slot is idle.
+  memset(c->io.host_in, 0, a);
   CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
   c->layout.channels = layout[0];
   c->layout.streams = layout[1];
@@ -798,7 +816,6 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipMalloc(&c->data, a));
   CHECK(hipMalloc(&c->dest, b));
   CHECK(hipMalloc(&c->picks, channels * 128 * sizeof(Pick)));
-  CHECK(hipMalloc(&c->output, channels * 128 * sizeof(Pick)));
   CHECK(
       hipMalloc(&c->plans, channels * capacity_per_channel * 8 * sizeof(Plan)));
   CHECK(hipMalloc(&c->seed, channels * sizeof(Fit)));
@@ -809,20 +826,25 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
     return false;
   return true;
 }
-extern "C" bool lpc_start(Lpc *c, int units, const int *data, int channels) {
-  if (channels < 1 || channels > c->capacity)
+extern "C" int *lpc_input(Lpc *c) { return static_cast<int *>(c->io.host_in); }
+
+extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes) {
+  if (channels < 1 || channels > c->capacity || channels % c->layout.channels ||
+      (modes != 1 && modes != 2 && modes != 5) ||
+      units < (modes == 1 ? 1 : 44) || units > 128)
     return false;
   c->channels = channels;
-  if (units < 1 || units > 128)
-    return false;
-  if (!c->io.send(c->data, data, c->channels * (513 + units * 40) * 4))
-    return false;
-  return launch(c, units, 1);
+  CHECK(hipMemcpyAsync(c->data, c->io.host_in,
+                       channels * (513 + units * 40) * sizeof(int),
+                       hipMemcpyHostToDevice, c->io.stream));
+  return launch(c, units, modes);
 }
 extern "C" void lpc_free(Lpc *c) {
   if (!c)
     return;
   c->io.close();
+  c->fast.close();
+  c->full.close();
   if (c->done)
     (void)hipEventDestroy(c->done);
 
@@ -840,8 +862,6 @@ extern "C" void lpc_free(Lpc *c) {
     (void)hipFree(c->plans);
   if (c->picks)
     (void)hipFree(c->picks);
-  if (c->output)
-    (void)hipFree(c->output);
   if (c->dest)
     (void)hipFree(c->dest);
   if (c->win)
@@ -849,18 +869,6 @@ extern "C" void lpc_free(Lpc *c) {
   delete c;
 }
 
-// All five mode trials share the same PCM. The tail runs only in the winning
-// mode.
-extern "C" bool lpc_trials(Lpc *c, int units, const int *data, int channels) {
-  if (channels < 1 || channels > c->capacity)
-    return false;
-  c->channels = channels;
-  if (units < 44 || units > 128)
-    return false;
-  if (!c->io.send(c->data, data, c->channels * (513 + units * 40) * 4))
-    return false;
-  return launch(c, units, 5);
-}
 extern "C" bool lpc_view(Lpc *c, const unsigned **ptr, bool *blocked,
                          bool wait) {
   auto state = hipEventQuery(c->done);

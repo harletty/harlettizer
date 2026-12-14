@@ -35,6 +35,9 @@ fn main() {
     } else {
         hip()
     };
+    if env::var_os("CARGO_FEATURE_GPU_GRAPHS").is_some() {
+        compiler.arg("-DHZ_GPU_GRAPHS");
+    }
     let library = env!("CARGO_PKG_NAME").replace('-', "_");
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let obj = dir.join("kernel.o");

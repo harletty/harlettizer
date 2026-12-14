@@ -53,6 +53,44 @@ inline bool upload_table(void *dst, const void *src, size_t bytes,
   return true;
 }
 
+// Cache one fixed-shape command list per stream. The stream and every
+// pointer in the captured commands belong to the same slot. Transfers into
+// pinned input and the host-visible completion event stay outside capture.
+struct Replay {
+  hipGraphExec_t exec{};
+  bool disabled{};
+  template <class Submit> bool run(hipStream_t stream, Submit submit) {
+    if (disabled)
+      return submit();
+    if (!exec) {
+      auto rc = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
+      if (rc != hipSuccess) {
+        (void)hipGetLastError();
+        disabled = true;
+        return submit();
+      }
+      hipGraph_t graph{};
+      bool ok = submit();
+      rc = hipStreamEndCapture(stream, &graph);
+      if (ok && rc == hipSuccess && graph)
+        rc = hipGraphInstantiateWithFlags(&exec, graph, 0);
+      if (graph)
+        (void)hipGraphDestroy(graph);
+      if (!ok || rc != hipSuccess || !exec) {
+        (void)hipGetLastError();
+        disabled = true;
+        return submit();
+      }
+    }
+    CHECK(hipGraphLaunch(exec, stream));
+    return true;
+  }
+  void close() {
+    if (exec)
+      (void)hipGraphExecDestroy(exec);
+  }
+};
+
 struct Transfer {
   hipStream_t stream{};
   void *host_in{}, *host_out{};
