@@ -1163,14 +1163,25 @@ impl Fitter {
             // The ramp: (1 − w)·h + w·c at slot t, w = (t + 1)/24, then c.
             // Its system is the band's; the right-hand side is the object's.
             let mut rhs = [0f64; MAX_CHANNELS];
+            let mut before = [0f64; SLOTS + 1];
             for t in 0..SPAN {
                 let (w, a, g) = (
                     ramp_weight(t),
                     &frame.slot_gram[cell(t)],
                     &self.slot_rhs[cell(t)],
                 );
+                // The ramp and the held prefix use the same matrix
+                // times the held gains. Share each row's dot product.
+                let rows = project(a, &h, n);
+                let mut quadratic = 0.0;
                 for i in 0..n {
-                    rhs[i] += w * (g[i] - (1.0 - w) * (0..n).map(|j| a[i][j] * h[j]).sum::<f64>());
+                    let row = rows[i];
+                    rhs[i] += w * (g[i] - (1.0 - w) * row);
+                    quadratic += h[i] * row;
+                }
+                if t < SLOTS {
+                    before[t + 1] = before[t]
+                        + error_from_quadratic(g, self.slot_energy[cell(t)], &h, n, quadratic);
                 }
             }
             let c = snap(steep.ramp.solve(rhs, n));
@@ -1199,17 +1210,6 @@ impl Fitter {
                     self.slot_energy[cell(t)],
                     n,
                 );
-            }
-            let mut before = [0f64; SLOTS + 1];
-            for t in 0..SLOTS {
-                before[t + 1] = before[t]
-                    + error(
-                        &frame.slot_gram[cell(t)],
-                        &self.slot_rhs[cell(t)],
-                        self.slot_energy[cell(t)],
-                        &h,
-                        n,
-                    );
             }
             let mut rest = [([0f64; MAX_CHANNELS], 0f64); SLOTS + 1];
             for split in (1..=SLOTS).rev() {
@@ -1996,10 +1996,39 @@ fn error(
     mix: &[f64; MAX_CHANNELS],
     n: usize,
 ) -> f64 {
+    let rows = project(a, mix, n);
     let mut quadratic = 0.0;
     for i in 0..n {
-        quadratic += mix[i] * (0..n).map(|j| a[i][j] * mix[j]).sum::<f64>();
+        quadratic += mix[i] * rows[i];
     }
+    error_from_quadratic(g, e, mix, n, quadratic)
+}
+
+// Each slot matrix and every sum of slot matrices is symmetric.
+// Walk each row once. Column i then accumulates the same terms as
+// row i in the same order, including the initial value of f64::sum.
+#[inline(always)]
+fn project(
+    a: &[[f64; MAX_CHANNELS]; MAX_CHANNELS],
+    mix: &[f64; MAX_CHANNELS],
+    n: usize,
+) -> [f64; MAX_CHANNELS] {
+    let mut rows = [std::iter::empty::<f64>().sum::<f64>(); MAX_CHANNELS];
+    for (row, &gain) in a.iter().zip(mix).take(n) {
+        for (sum, &x) in rows.iter_mut().zip(row) {
+            *sum += x * gain;
+        }
+    }
+    rows
+}
+
+fn error_from_quadratic(
+    g: &[f64; MAX_CHANNELS],
+    e: f64,
+    mix: &[f64; MAX_CHANNELS],
+    n: usize,
+    quadratic: f64,
+) -> f64 {
     (e - 2.0 * (0..n).map(|i| mix[i] * g[i]).sum::<f64>() + quadratic).max(0.0)
 }
 
@@ -3756,6 +3785,21 @@ mod tests {
         }
     }
 
+    // Keep the original row-by-row products independent of the shared calculation.
+    fn scalar_error(
+        a: &[[f64; MAX_CHANNELS]; MAX_CHANNELS],
+        g: &[f64; MAX_CHANNELS],
+        e: f64,
+        mix: &[f64; MAX_CHANNELS],
+        n: usize,
+    ) -> f64 {
+        let mut quadratic = 0.0;
+        for i in 0..n {
+            quadratic += mix[i] * (0..n).map(|j| a[i][j] * mix[j]).sum::<f64>();
+        }
+        (e - 2.0 * (0..n).map(|i| mix[i] * g[i]).sum::<f64>() + quadratic).max(0.0)
+    }
+
     /// An object's ramp and steps weighed as each object weighed them for
     /// itself, before the systems were the band's.
     #[allow(clippy::needless_range_loop)] // matrices indexed as matrices
@@ -3814,7 +3858,7 @@ mod tests {
                 let w = weight(t);
                 let mix: [f64; MAX_CHANNELS] =
                     std::array::from_fn(|ch| (1.0 - w) * h[ch] + w * c[ch]);
-                ramped += error(
+                ramped += scalar_error(
                     &frame.slot_gram[cell(t)],
                     &slot_rhs[cell(t)],
                     slot_energy[cell(t)],
@@ -3830,7 +3874,7 @@ mod tests {
             let mut before = [0f64; SLOTS + 1];
             for t in 0..SLOTS {
                 before[t + 1] = before[t]
-                    + error(
+                    + scalar_error(
                         &frame.slot_gram[cell(t)],
                         &slot_rhs[cell(t)],
                         slot_energy[cell(t)],
@@ -3844,7 +3888,7 @@ mod tests {
                     accumulate(&mut system, &mut rhs, &mut energy, cell(t));
                 }
                 let c = ridged_beside(system, rhs, n, ridge);
-                stepped[split] += before[split] + error(&system, &rhs, energy, &c, n);
+                stepped[split] += before[split] + scalar_error(&system, &rhs, energy, &c, n);
             }
         }
         (ramped, stepped, slot_rhs, slot_energy)
