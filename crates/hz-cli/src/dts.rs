@@ -54,6 +54,8 @@ use std::path::{Path, PathBuf};
 
 /// What `dts` was asked to do.
 pub struct Config {
+    /// Whether to check accelerated results against CPU, when requested.
+    pub gpu: Option<bool>,
     pub input: PathBuf,
     pub out: PathBuf,
     pub frames: Option<u64>,
@@ -320,9 +322,16 @@ fn encode_on(config: Config, threads: usize) -> Result<()> {
 
     let mut dca = DcaConfig::reference(config.layout, config.bits);
     dca.core.adpcm = config.adpcm;
-    let mut encoder = Encoder::new(dca)
-        .map_err(|e| Error::unsupported(&config.out, e.0))?
-        .with_threads(threads);
+    let encoder = Encoder::new(dca).map_err(|e| Error::unsupported(&config.out, e.0))?;
+    let mut encoder = match config.gpu {
+        #[cfg(hz_gpu)]
+        Some(verify) => encoder
+            .with_accelerated_threads(threads.max(1), verify)
+            .map_err(|e| Error::unsupported(&config.out, e.0))?,
+        #[cfg(not(hz_gpu))]
+        Some(_) => unreachable!("GPU options require a backend"),
+        None => encoder.with_threads(threads),
+    };
     let mut sink = Sink::create(&config.out, config.layout, config.bits)?;
 
     let total = config
@@ -783,6 +792,7 @@ mod tests {
             let out = input.with_file_name(if mka { "cut.mka" } else { "cut.dts" });
             let coded = |threads: usize| {
                 let config = Config {
+                    gpu: None,
                     input: input.clone(),
                     out: out.clone(),
                     frames: None,

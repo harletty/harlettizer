@@ -19,3 +19,6 @@ rayon = { workspace = true, optional = true }
 # holds for it against the downmix the frame shares, and every sum is taken
 # in the order one thread takes it.
 parallel = ["dep:rayon"]
+
+# Optional offline acceleration. The default build needs no GPU SDK.
+hip = []

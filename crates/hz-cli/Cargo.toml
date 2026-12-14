@@ -32,3 +32,6 @@ rayon.workspace = true
 [features]
 # `iamf --codec opus`, through the system's libopus; see hz-iamf.
 opus = ["hz-iamf/opus"]
+
+# Optional offline acceleration. The default build needs no GPU SDK.
+hip = ["hz-dca/hip", "hz-joc/hip", "hz-mlp/hip"]

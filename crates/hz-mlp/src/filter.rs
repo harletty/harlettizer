@@ -233,7 +233,7 @@ pub struct Coding {
 /// The set is the best three of a grid measured over three fixtures: 0.19 bit
 /// a sample off the residuals, where the shipped stream's own pair scored
 /// 0.18 on its own.
-const SECOND_FILTERS: [&[f64]; 4] = [&[0.83], &[1.5, 0.6], &[1.8, 0.85], &[1.72, 0.77]];
+pub(crate) const SECOND_FILTERS: [&[f64]; 4] = [&[0.83], &[1.5, 0.6], &[1.8, 0.85], &[1.72, 0.77]];
 
 /// The most trials [`pick_second`] runs for one channel: the mode with no
 /// second filter, and every design. What the narrowest pool is sized to.
@@ -365,6 +365,71 @@ pub(crate) fn cheapest_second(candidates: &[usize], costs: &[usize]) -> Option<u
         }
     }
     best
+}
+
+// Unpacked side information. Ten reserved low bits, followed
+// by rank (5), width (5), Huffman book (2), shift (4), mode (3), valid.
+#[cfg(hz_gpu)]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(crate) struct Pick {
+    pub(crate) q: [i16; 8],
+    pub(crate) input: [i32; 2],
+    pub(crate) token: u32,
+    pub trial: u32,
+}
+#[cfg(hz_gpu)]
+const _: () = assert!(TRIAL_MARGIN == 0);
+
+#[cfg(hz_gpu)]
+impl Pick {
+    pub(crate) fn mode(&self) -> Option<usize> {
+        let mode = ((self.token >> 26) & 7) as usize;
+        (self.token & (1 << 29) != 0 && mode <= 4).then_some(mode)
+    }
+
+    // For packed results only the side information is needed. The GPU already
+    // propagated the winning residuals and checked the next IIR boundary.
+    #[cfg(hz_gpu)]
+    pub(crate) fn parameters(&self, second: Option<usize>, held: Filter) -> Coding {
+        assert_eq!(self.mode(), Some(second.map_or(0, |m| m + 1)));
+        let rank = ((self.token >> 10) & 31) as usize;
+        let shift = (self.token >> 22) & 15;
+        let filter = match rank {
+            0 => Filter::default(),
+            1 => {
+                assert_eq!(held.shift, shift);
+                held
+            }
+            _ => {
+                let taps = second.map(|i| SECOND_FILTERS[i]).unwrap_or(&[]);
+                assert!(rank / 2 + taps.len() <= MAX_ORDER && shift >= 8);
+                let mut f = Filter {
+                    fir: describe(&self.q.map(i32::from), rank / 2),
+                    shift,
+                    ..Filter::default()
+                };
+                if !taps.is_empty() {
+                    let mut q = [0; MAX_ORDER];
+                    for (dst, t) in q.iter_mut().zip(taps) {
+                        *dst = (t * f64::from(1u32 << shift)).round() as i32;
+                    }
+                    f.iir = describe(&q, taps.len());
+                    if rank & 1 != 0 {
+                        let mut raw = [0; MAX_IIR_ORDER];
+                        raw[..2].copy_from_slice(&self.input);
+                        f.iir.state = Some(install(&raw, taps.len()));
+                    }
+                }
+                f
+            }
+        };
+        Coding {
+            filter,
+            codebook: ((self.token >> 20) & 3) as u8,
+            huff_lsbs: (self.token >> 15) & 31,
+        }
+    }
 }
 
 /// What the last blocks of `history` cost coded in one mode, as the block
@@ -1378,6 +1443,34 @@ fn signed_width(value: i32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(hz_gpu)]
+    #[test]
+    fn packed_side_information_installs_only_transmitted_history() {
+        let mut p = Pick {
+            token: (1 << 29) | (2 << 26) | (12 << 22) | (3 << 10),
+            input: [-1234567, 891234],
+            ..Pick::default()
+        };
+        p.q[0] = 2046;
+        let f = p.parameters(Some(1), Filter::default()).filter;
+        assert_eq!(f.fir.order, 1);
+        assert_eq!(f.iir.state, Some(install(&[-1234567, 891234, 0, 0], 2)));
+        let mut retained = f;
+        retained.iir.state = None;
+        p.token = (1 << 29) | (2 << 26) | (12 << 22) | (1 << 10);
+        assert_eq!(p.parameters(Some(1), retained).filter, retained);
+    }
+    #[test]
+    fn wide_plain_samples_can_still_use_huffman() {
+        for value in [1 << 23, -(1 << 23) - 1, 1 << 24] {
+            let mut input = [0; 40];
+            input[7] = value;
+            let (coding, cost) = plain(&input, &mut [0; 40]);
+            assert_ne!(coding.codebook, huffman::NONE);
+            assert_ne!(cost, usize::MAX);
+        }
+    }
 
     #[test]
     fn short_feedback_matches_the_general_rings() {

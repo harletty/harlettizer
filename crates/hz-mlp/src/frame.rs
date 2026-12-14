@@ -105,11 +105,48 @@ pub(crate) struct Block<'a> {
     pub write_params: &'a [bool],
 }
 
+#[cfg(hz_gpu)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Part {
+    pub start: usize,
+    pub bits: usize,
+}
+#[cfg(hz_gpu)]
+#[derive(Debug)]
+pub(crate) struct Payload {
+    pub streams: usize,
+    pub parts: Vec<Part>,
+    pub words: Vec<u32>,
+    pub first: Vec<u32>,
+    pub verify: bool,
+}
+#[cfg(hz_gpu)]
+impl Payload {
+    pub fn part(&self, k: usize, stream: usize) -> Part {
+        self.parts[k * self.streams + stream]
+    }
+    fn emit(&self, writer: &mut BitWriter, p: Part) {
+        let full = p.bits / 32;
+        let words = &self.words[p.start..p.start + p.bits.div_ceil(32)];
+        writer.pack(|sink| {
+            for &word in &words[..full] {
+                sink.put(32, word);
+            }
+            let rem = (p.bits & 31) as u32;
+            if rem > 0 {
+                sink.put(rem, words[full] >> (32 - rem));
+            }
+        });
+    }
+}
+
 /// What changes from one access unit to the next.
 pub(crate) struct Unit<'a> {
     /// Residuals, channel-major: `samples[channel][frame]`. Equal to the
     /// samples themselves for a channel whose filter is order zero.
     pub samples: &'a [Vec<i32>],
+    #[cfg(hz_gpu)]
+    pub packed: Option<(&'a Payload, usize)>,
     /// The blocks this unit is written as, in order.
     pub blocks: &'a [Block<'a>],
     /// The primitive matrices a decoder applies after filtering, in order.
@@ -541,6 +578,31 @@ fn substream(coded: &Coded, unit: &Unit<'_>, index: usize, model: &mut DecoderMo
             which == 0,
             model,
         );
+        #[cfg(hz_gpu)]
+        if let Some((payload, k)) = unit.packed {
+            let part = payload.part(if which == 0 && unit.restart { 0 } else { k + 1 }, index);
+            if payload.verify {
+                let mut reference = BitWriter::new();
+                write_block_data(&mut reference, unit, block, &range);
+                assert_eq!(
+                    reference.bit_position(),
+                    part.bits,
+                    "length unit {k} stream {index}"
+                );
+                reference.align_to(32);
+                for (j, chunk) in reference.bytes().chunks_exact(4).enumerate() {
+                    assert_eq!(
+                        u32::from_be_bytes(chunk.try_into().unwrap()),
+                        payload.words[part.start + j],
+                        "entropy unit {k} stream {index} block {which} word {j}"
+                    );
+                }
+            }
+            payload.emit(&mut writer, part);
+        } else {
+            write_block_data(&mut writer, unit, block, &range);
+        }
+        #[cfg(not(hz_gpu))]
         write_block_data(&mut writer, unit, block, &range);
         writer.put(1, u32::from(which + 1 == unit.blocks.len()));
     }
@@ -1092,6 +1154,60 @@ fn write_block_data<S: BitSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(hz_gpu)]
+    #[test]
+    fn packed_entropy_preserves_every_partial_byte_and_word() {
+        let p = Payload {
+            streams: 1,
+            parts: Vec::new(),
+            first: Vec::new(),
+            verify: false,
+            words: vec![0xdeadbeef, 0x80000001, 0x0000ffff, 0xc0ffeed1],
+        };
+        for prefix in 0..8 {
+            for bits in 0..=96 {
+                let mut a = BitWriter::new();
+                let mut b = BitWriter::new();
+                a.put(prefix, 0xb5);
+                b.put(prefix, 0xb5);
+                p.emit(&mut a, Part { start: 1, bits });
+                for k in 0..bits {
+                    b.put(1, p.words[1 + k / 32] >> (31 - k % 32));
+                }
+                a.put(7, 95);
+                b.put(7, 95);
+                assert_eq!(a.bit_position(), b.bit_position());
+                a.align_to(8);
+                b.align_to(8);
+                assert_eq!(a.bytes(), b.bytes(), "prefix {prefix} length {bits}");
+            }
+        }
+    }
+
+    #[cfg(hz_gpu)]
+    #[test]
+    fn restart_parts_have_no_alignment_between_insertions() {
+        let p = Payload {
+            streams: 2,
+            verify: false,
+            first: Vec::new(),
+            parts: vec![
+                Part::default(),
+                Part { start: 0, bits: 3 },
+                Part::default(),
+                Part { start: 1, bits: 5 },
+            ],
+            words: vec![0xa0000000, 0x68000000],
+        };
+        let mut w = BitWriter::new();
+        p.emit(&mut w, p.part(0, 1));
+        w.put(2, 3);
+        p.emit(&mut w, p.part(1, 1));
+        assert_eq!(w.bit_position(), 10);
+        w.align_to(8);
+        assert_eq!(w.bytes(), &[0xbb, 0x40]);
+    }
 
     /// The extra data block of the reference stream's first access unit is 78
     /// bytes: two that state its length, and 38 words after them. Its
