@@ -1,14 +1,9 @@
 //! Opus packets, as an IA sequence carries them (IAMF §3.11.1), through
 //! libopus.
 //!
-//! The one codec in this crate that is not written here. A lossy coder is
-//! judged by ear and by years of tuning, and libopus is the reference
-//! encoder the format was tuned with; the pure-Rust ports in circulation are
-//! young, and an encoder that sounds worse is not one to ship for the sake of
-//! a toolchain. So this module is behind the `opus` feature, links the
-//! system's libopus through `pkg-config`, and is the only `unsafe` in the
-//! crate: five functions of a C API, wrapped so that nothing outside this
-//! file can misuse them.
+//! Production packets still come from libopus. Development tests use this
+//! wrapper as the independent reference for the native hz-opus encoder.
+//! The optional opus feature keeps the C API confined to this module.
 //!
 //! IAMF's constraints are few. Each audio frame is one Opus packet of one or
 //! two channels at 48 kHz; the codec config is the Ogg Opus identification
@@ -257,6 +252,53 @@ pub fn roll_distance(frame: usize) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_zero_streams_match_libopus() {
+        use hz_opus::Profile::{Lfe, Mono, Stereo};
+
+        const OPUS_GET_FINAL_RANGE_REQUEST: c_int = 4031;
+        for (profile, bitrate, lfe) in [
+            (Mono, 96_000, false),
+            (Stereo, 192_000, false),
+            (Lfe, 24_000, true),
+        ] {
+            let channels = profile.channels();
+            for frame in [120, 240, 480, 960, 1920, 2880] {
+                let mut reference = Encoder::new(Settings {
+                    channels,
+                    bitrate,
+                    lfe,
+                })
+                .unwrap();
+                let mut native = hz_opus::Encoder::new(profile);
+                assert_eq!(native.lookahead(), reference.lookahead());
+                let pcm = vec![0.0; frame * channels];
+                for index in 0..8 {
+                    let actual = native.encode(&pcm).unwrap();
+                    let expected = reference.encode(&pcm).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{profile:?}, frame {frame}, packet {index}"
+                    );
+                    let mut range = 0u32;
+                    // SAFETY: GET_FINAL_RANGE expects a writable opus_uint32 pointer.
+                    let code = unsafe {
+                        opus_encoder_ctl(
+                            reference.raw,
+                            OPUS_GET_FINAL_RANGE_REQUEST,
+                            &mut range as *mut u32,
+                        )
+                    };
+                    check("reading the final range", code).unwrap();
+                    assert_eq!(
+                        native.final_range(),
+                        range,
+                        "{profile:?}, frame {frame}, packet {index}"
+                    );
+                }
+            }
+        }
+    }
 
     /// libopus's own decoder, for the round trip. Not independent of the
     /// encoder's library, but independent of everything this file decides —

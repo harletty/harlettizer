@@ -135,13 +135,10 @@ cargo build --release -p hz-cli --features opus
 harlettizer iamf programme.atmos --out programme.iamf --codec opus [--bitrate 96]
 ```
 
-The one codec here that is not written here. A lossy coder is judged by ear
-and by years of tuning, and libopus is the encoder the format was tuned with;
-the pure-Rust ports on crates.io are young, and one that sounds worse is no
-trade for a toolchain. So Opus is behind the `opus` feature, links the system's
-libopus through `pkg-config`, and is the only `unsafe` in `hz-iamf` — five
-functions of its C API in [`opus.rs`](../crates/hz-iamf/src/opus.rs). The
-default build stays pure Rust.
+The released encoder uses libopus through the optional `opus` feature.
+The [native Rust port](opus.md) is a test dependency while work continues
+on non-silent packets. The production C API is confined to
+[`opus.rs`](../crates/hz-iamf/src/opus.rs). The default build stays pure Rust.
 
 **The released binaries have it**, with libopus linked statically — apt's
 build on Linux, Homebrew's on macOS, vcpkg's on Windows — so nothing has to
