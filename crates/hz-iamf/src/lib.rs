@@ -5,7 +5,7 @@
 //! or (from v2.0) objects, coded by an ordinary codec one or two channels at
 //! a time and described by a handful of small descriptors. What this crate
 //! writes is a channel bed — losslessly as LPCM or as FLAC through an encoder
-//! of its own, or as Opus through libopus behind the `opus` feature — under
+//! of its own, or as Opus behind the `opus` feature — under
 //! the v1.1 simple profile, which is what browsers and televisions decode
 //! today.
 //!

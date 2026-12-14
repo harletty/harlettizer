@@ -1,4 +1,4 @@
-//! Links libopus when the `opus` feature asks for it, and does nothing
+//! Links libopus when the `libopus` feature asks for it, and does nothing
 //! otherwise.
 //!
 //! Two ways to find it. `pkg-config`, the default, which is how Linux and
@@ -13,11 +13,11 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=OPUS_LIB_DIR");
     println!("cargo::rerun-if-env-changed=OPUS_STATIC");
-    #[cfg(feature = "opus")]
+    #[cfg(feature = "libopus")]
     link_opus();
 }
 
-#[cfg(feature = "opus")]
+#[cfg(feature = "libopus")]
 fn link_opus() {
     if let Some(dir) = std::env::var_os("OPUS_LIB_DIR") {
         let kind = if std::env::var_os("OPUS_STATIC").is_some() {
@@ -35,7 +35,7 @@ fn link_opus() {
         .probe("opus")
     {
         panic!(
-            "the `opus` feature links libopus, and pkg-config could not find it ({e}); \
+            "the `libopus` feature links libopus, and pkg-config could not find it ({e}); \
              install libopus and its development files (`libopus-dev`, `opus`), or point \
              OPUS_LIB_DIR at a directory holding the library"
         );

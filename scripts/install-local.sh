@@ -7,9 +7,8 @@
 #   scripts/install-local.sh               build main and install it
 #   scripts/install-local.sh --any-branch  install the current branch anyway
 #
-# Built in release with the `opus` feature, for `iamf --codec opus`: it links
-# the system's libopus, which needs its development files to build (see
-# docs/iamf.md#opus; OPUS_LIB_DIR and OPUS_STATIC reach the build as they are).
+# Builds native Opus in release. Set HZ_LIBOPUS=1 to include the optional
+# fallback for other rates (needs libopus development files, see docs/iamf.md).
 # python3 reads Cargo's build messages, to find where it put the program.
 #
 # Installs into $PREFIX (default ~/.local):
@@ -57,7 +56,11 @@ command -v python3 >/dev/null || {
   echo "python3 is needed to read Cargo's build messages" >&2
   exit 1
 }
-messages="$(cargo build --release --locked -p hz-cli --features opus \
+opus_feature=opus
+if [ "${HZ_LIBOPUS:-0}" = 1 ]; then
+  opus_feature=libopus
+fi
+messages="$(cargo build --release --locked -p hz-cli --features "$opus_feature" \
   --message-format=json-render-diagnostics)"
 built=""
 IFS= read -r -d '' built < <(

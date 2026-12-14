@@ -22,6 +22,7 @@ members = [
     "crates/hz-matroska",
     "crates/hz-meta",
     "crates/hz-mlp",
+    "crates/hz-opus",
     "crates/hz-programme",
     "crates/hz-render",
     "xtask",
@@ -47,6 +48,7 @@ hz-io = { path = "crates/hz-io" }
 hz-matroska = { path = "crates/hz-matroska" }
 hz-meta = { path = "crates/hz-meta" }
 hz-mlp = { path = "crates/hz-mlp" }
+hz-opus = { path = "crates/hz-opus" }
 hz-programme = { path = "crates/hz-programme" }
 hz-render = { path = "crates/hz-render" }
 serde = { version = "1.0", features = ["derive"] }
