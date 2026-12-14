@@ -135,15 +135,24 @@ cargo build --release -p hz-cli --features opus
 harlettizer iamf programme.atmos --out programme.iamf --codec opus [--bitrate 96]
 ```
 
-The one codec here that is not written here. A lossy coder is judged by ear
-and by years of tuning, and libopus is the encoder the format was tuned with;
-the pure-Rust ports on crates.io are young, and one that sounds worse is no
-trade for a toolchain. So Opus is behind the `opus` feature, links the system's
-libopus through `pkg-config`, and is the only `unsafe` in `hz-iamf` — five
-functions of its C API in [`opus.rs`](../crates/hz-iamf/src/opus.rs). The
-default build stays pure Rust.
+The `opus` feature builds [the Rust CELT encoder](opus.md) without libopus
+or pkg-config. The sample rate is **48 kHz** for both beds and objects.
+The CLI sets the bitrate in **kbit/s per channel**, with 96 as the default.
+Each substream keeps its encoder through the final flush.
 
-**The released binaries have it**, with libopus linked statically — apt's
+| Frame duration | Native CLI bitrate per channel |
+| --- | --- |
+| 20, 40 or 60 ms | 45–192 kbit/s |
+| 10 ms | 48–192 kbit/s for mono, 47–192 for coupled pairs, 52–192 with LFE |
+
+The `libopus` feature includes `opus` and adds a fallback per substream.
+For example, at 48 kbit/s with 10 ms frames, Rust handles mono and stereo
+while libopus encodes the 12 kbit/s LFE in SILK. A native-only build
+rejects an unsupported configuration before opening the output. It never substitutes
+a different bitrate. The C API is confined to
+[`libopus.rs`](../crates/hz-iamf/src/opus/libopus.rs).
+
+**The released binaries include the fallback**, with libopus linked statically — apt's
 build on Linux, Homebrew's on macOS, vcpkg's on Windows — so nothing has to
 be installed beside them; the release job checks the binary depends on no
 libopus and encodes a few seconds of Opus with it before packaging, and
@@ -151,7 +160,7 @@ libopus's notice ships in `LICENSES/`. To build the same:
 
 ```bash
 OPUS_LIB_DIR=$(pkg-config --variable=libdir opus) OPUS_STATIC=1 \
-  cargo build --release -p hz-cli --features opus
+  cargo build --release -p hz-cli --features libopus
 ```
 
 Through `OPUS_LIB_DIR`, because the `pkg-config` crate will not link a
@@ -176,13 +185,13 @@ What IAMF fixes (§3.11.1), and what is chosen:
   the overhang trimmed off the end. What a decoder keeps is the programme,
   sample for sample in length and in time.
 - **Bitrate** is per channel, 96 kbit/s unless asked: a coupled pair at twice
-  it, the LFE at a quarter and band-limited to narrowband, which is all it
+  it, the LFE at a quarter (minimum 12 kbit/s) and band-limited to narrowband, which is all it
   carries — about 1.08 Mbit/s for a 7.1.4. At 64 a channel CELT keeps 16 to
   20 kHz only as folded energy; at 96 it codes it. A mono substream (an
   object, the centre) has no joint stereo to lean on, and in an immersive
   render may well be heard alone, so it is held to the same margin as a pair.
   YouTube's IAMF streams carry about 46 a channel (sixteen mono substreams of
-  third-order ambisonics, in a capture of one). Unconstrained VBR,
+  third-order ambisonics, in a capture of one). VBR with the default constraint,
   complexity 10, music.
 
 On the same 71 s programme, at 64 a channel: 6.5 MB at 732 kbit/s against

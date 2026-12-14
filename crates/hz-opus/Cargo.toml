@@ -1,0 +1,13 @@
+[package]
+name = "hz-opus"
+description = "Native Opus encoding primitives for harlettizer"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# Match libopus configured with --disable-intrinsics on x86-64.
+scalar = []

@@ -181,9 +181,11 @@ impl Crew {
                         .collect()
                 })
                 .collect();
+            // Reserve packet space per substream for either backend. The
+            // payload can still grow if a future encoder needs more.
             let capacity = match &coder {
                 #[cfg(feature = "opus")]
-                Coder::Opus { .. } if depth > 1 => crate::opus::MAX_PACKET * substreams_of.len(),
+                Coder::Opus { .. } if depth > 1 => 4096 * substreams_of.len(),
                 _ => 0,
             };
             let share = Share {

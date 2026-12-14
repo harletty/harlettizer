@@ -998,7 +998,8 @@ fn run_overlay(
             channels: engine_channels,
             bounds: options.bounds,
             beds_first: options.beds_first,
-            report: options.report.as_deref(),
+            // The writer opens both outputs after validating all encoders.
+            report: None,
             seconds_a_block: block as f64 / f64::from(sample_rate),
         },
     )?;
@@ -2181,7 +2182,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
         bed_width,
         bed,
         mut carried,
-        feed,
+        mut feed,
         programme,
         lines,
         overlay: overlay_summary,
@@ -2231,8 +2232,13 @@ fn drive(job: Drive<'_>) -> Result<()> {
             anchor: Some(hz_iamf::Anchor::Dialogue),
         },
     };
-    let writer = iamf::open_presenting(config, sample_rate, elements.clone(), presentation)?
-        .with_opus_batch(iamf::coding_threads(threads), config.opus_batch);
+    let overlay = match &mut feed {
+        Feed::Overlaid(state) => Some(&mut state.overlaid),
+        _ => None,
+    };
+    let writer =
+        iamf::open_presenting(config, sample_rate, elements.clone(), presentation, overlay)?
+            .with_opus_batch(iamf::coding_threads(threads), config.opus_batch);
     let delay = writer.delay() as i64;
 
     // The measurement renders what a decoder is handed, on 7.1.4: the bed
