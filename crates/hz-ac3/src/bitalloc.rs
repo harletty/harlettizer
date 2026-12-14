@@ -210,10 +210,54 @@ pub fn bap(
     floor: i32,
     bap: &mut [u8; COEFS],
 ) {
+    bap_and_cost(mask, psd, start, end, snr_offset, floor, bap);
+}
+
+// Each PSD address gives one contribution to the block total.
+// The low 16 bits count ungrouped bits. The other three fields count
+// mantissas with pointers 1, 2 and 4, grouped across channel boundaries.
+// The encoder bounds the total so no field carries into the next.
+const CHARGE: [u64; 64] = {
+    let mut table = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        table[i] = match BAP[i] {
+            1 => 1 << 16,
+            2 => 1 << 32,
+            4 => 1 << 48,
+            _ => BAP_BITS[BAP[i] as usize] as u64,
+        };
+        i += 1;
+    }
+    table
+};
+
+/// Round each group only after adding every channel in the block.
+#[inline]
+pub(crate) fn block_bits(total: u64) -> usize {
+    let direct = total as u16;
+    let ones = (total >> 16) as u16;
+    let twos = (total >> 32) as u16;
+    let fours = (total >> 48) as u16;
+    usize::from(direct + ones.div_ceil(3) * 5 + (twos.div_ceil(3) + fours.div_ceil(2)) * 7)
+}
+
+/// Write the pointers and return the packed cost for this channel.
+#[inline]
+pub(crate) fn bap_and_cost(
+    mask: &[i16; BANDS],
+    psd: &[i16; COEFS],
+    start: usize,
+    end: usize,
+    snr_offset: i32,
+    floor: i32,
+    bap: &mut [u8; COEFS],
+) -> u64 {
     if snr_offset == -960 {
         bap.fill(0);
-        return;
+        return 0;
     }
+    let mut cost = 0;
     let mut bin = start;
     let mut band = usize::from(BIN_TO_BAND[start]);
     loop {
@@ -223,12 +267,14 @@ pub fn bap(
         while bin < band_end {
             let address = ((i32::from(psd[bin]) - m) >> 5).clamp(0, 63) as usize;
             bap[bin] = BAP[address];
+            cost += CHARGE[address];
             bin += 1;
         }
         if end <= band_end {
             break;
         }
     }
+    cost
 }
 
 /// Mantissa counts per pointer for one block, primed so that the grouped
@@ -257,6 +303,19 @@ pub fn mantissa_bits(counts: &[u16; 16]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_cost_matches_the_histogram_for_every_address() {
+        for address in 0..BAP.len() {
+            let mut counts = primed_counts();
+            let mut total = 0;
+            for _ in 0..7 * COEFS {
+                counts[usize::from(BAP[address])] += 1;
+                total += CHARGE[address];
+                assert_eq!(block_bits(total), mantissa_bits(&counts));
+            }
+        }
+    }
 
     /// A flat spectrum: every bin the same exponent, so every band's
     /// integrated density is its own bin count's log sum — one bin adds
