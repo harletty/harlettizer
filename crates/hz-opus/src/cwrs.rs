@@ -43,40 +43,94 @@ impl RangeEncoder<'_> {
         self.uint(index, count)
     }
 }
+
+/// Only the prefix of each U(n, k) row for which V(n,k) = U(n,k) +
+/// U(n,k+1) fits the uniform coder is needed. Pack those prefixes together.
+/// With the CELT limits they occupy 2009 cells instead of 175 * 130.
+struct Codebooks {
+    start: [usize; MAX_N + 2],
+    cells: [u32; 2048],
+}
+
+static BOOKS: Codebooks = {
+    let mut books = Codebooks {
+        start: [0; MAX_N + 2],
+        cells: [0; 2048],
+    };
+    let mut row = [1u32; MAX_K + 2];
+    row[0] = 0;
+    let mut end = 0;
+    let mut n = 2;
+    while n <= MAX_N {
+        books.start[n] = end;
+        let mut diagonal = 0;
+        let mut j = 1;
+        // The valid prefix can only shrink when the dimension increases.
+        // Keep the first excluded value in row as a saturated sentinel.
+        while j < row.len() {
+            let old = row[j];
+            row[j] = old.saturating_add(row[j - 1]).saturating_add(diagonal);
+            if row[j].checked_add(row[j - 1]).is_none() {
+                break;
+            }
+            books.cells[end + j] = row[j];
+            diagonal = old;
+            j += 1;
+        }
+        end += j;
+        n += 1;
+    }
+    books.start[n] = end;
+    books
+};
+
 pub(crate) fn rank(y: &[i32]) -> Result<(u32, u32), Error> {
-    if !(2..=MAX_N).contains(&y.len()) {
+    let n = y.len();
+    if !(2..=MAX_N).contains(&n) {
         return Err(Error::InvalidSymbol);
     }
     let total: u64 = y.iter().map(|x| u64::from(x.unsigned_abs())).sum();
-    if !(1..=MAX_K as u64).contains(&total) {
+    let start = BOOKS.start[n];
+    if total == 0 || total + 1 >= (BOOKS.start[n + 1] - start) as u64 {
         return Err(Error::InvalidSymbol);
     }
-    let mut row = [0u32; MAX_K + 2];
-    let u = &mut row[..total as usize + 2];
-    // U(1, k) = 1 for k > 0. Advance to the next dimension in
-    // place, retaining the old diagonal for the third summand.
-    u[1..].fill(1);
     let (&last, rest) = y.split_last().unwrap();
     let mut rank = u32::from(last < 0);
     let mut k = last.unsigned_abs() as usize;
-    for &v in rest.iter().rev() {
-        let mut diagonal = 0;
-        for j in 1..u.len() {
-            let old = u[j];
-            u[j] = old
-                .checked_add(u[j - 1])
-                .and_then(|s| s.checked_add(diagonal))
-                .ok_or(Error::InvalidSymbol)?;
-            diagonal = old;
-        }
-        rank = rank.checked_add(u[k]).ok_or(Error::InvalidSymbol)?;
+    // Every partial vector belongs to a smaller, representable codebook.
+    for (&v, &offset) in rest.iter().rev().zip(&BOOKS.start[2..]) {
+        rank += BOOKS.cells[offset + k];
         k += v.unsigned_abs() as usize;
         if v < 0 {
-            rank = rank.checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?;
+            rank += BOOKS.cells[offset + k + 1];
         }
     }
-    Ok((
-        rank,
-        u[k].checked_add(u[k + 1]).ok_or(Error::InvalidSymbol)?,
-    ))
+    Ok((rank, BOOKS.cells[start + k] + BOOKS.cells[start + k + 1]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_rows_cover_exactly_the_representable_codebooks() {
+        // Count signed vectors directly using V instead of summing two U
+        // entries. Stop the count at 2^32, the first invalid alphabet size.
+        let mut counts = [2u64; MAX_K + 1];
+        counts[0] = 1;
+        let mut y = [0; MAX_N];
+        for n in 2..=MAX_N {
+            let mut diagonal = 1;
+            for k in 1..=MAX_K {
+                let old = counts[k];
+                counts[k] = (old + diagonal + counts[k - 1]).min(1 << 32);
+                diagonal = old;
+                y[0] = k as i32;
+                let expected = u32::try_from(counts[k])
+                    .map(|size| (0, size))
+                    .map_err(|_| Error::InvalidSymbol);
+                assert_eq!(rank(&y[..n]), expected, "N={n} K={k}");
+            }
+        }
+    }
 }

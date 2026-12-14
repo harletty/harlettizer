@@ -55,6 +55,22 @@ use analysis::{AnalysisPcm, TonalityAnalysisState};
 use encoder::CeltEncoder;
 use range_coder::RangeCoder;
 
+#[inline]
+fn reject_dc<const CHANNELS: usize>(input: &[f32], output: &mut [f32], state: &mut [f32; 2]) {
+    let coef = 6.3f32 * 3. / 48000.;
+    let mut dc = *state;
+    for (src, dst) in input
+        .chunks_exact(CHANNELS)
+        .zip(output.chunks_exact_mut(CHANNELS))
+    {
+        for c in 0..CHANNELS {
+            dst[c] = src[c] - dc[c];
+            dc[c] = coef * src[c] + 1e-30 + (1. - coef) * dc[c];
+        }
+    }
+    *state = dc;
+}
+
 pub(super) struct State {
     encoder: CeltEncoder,
     analysis: TonalityAnalysisState,
@@ -126,11 +142,12 @@ impl State {
             let delay = 192 * ch;
             let mut filtered = [0.; 2304];
             filtered[..delay].copy_from_slice(&self.history[..delay]);
-            let coef = 6.3f32 * 3. / 48000.;
-            for (j, &v) in input.iter().enumerate() {
-                let mem = &mut self.dc[j % ch];
-                filtered[delay + j] = v - *mem;
-                *mem = coef * v + 1e-30 + (1. - coef) * *mem;
+            // Keep each DC filter's history in a register across the frame.
+            let dst = &mut filtered[delay..delay + input.len()];
+            if ch == 1 {
+                reject_dc::<1>(input, dst, &mut self.dc);
+            } else {
+                reject_dc::<2>(input, dst, &mut self.dc);
             }
             self.history[..delay].copy_from_slice(&filtered[input.len()..][..delay]);
             // For long packets libopus limits each 20 ms payload to its

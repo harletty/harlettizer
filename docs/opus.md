@@ -28,8 +28,9 @@ The implementation adapts the analysis and CELT encoder from
 [opus1 0.3.0](https://github.com/RealEffect/opus1/tree/13eee3ecfd9fc9b6932a4d10a72f1d24d0140627)
 to the local FFT, MDCT, pulse ranking and Rust packet writer. See the
 [provenance ledger](provenance.md) and [BSD notice](../LICENSES/opus1.txt).
-Two x86-64 SSE intrinsics reproduce libopus reciprocal estimates. The
-`scalar` feature selects portable arithmetic on all targets.
+The x86-64 build uses SSE2 for pulse scoring and runtime detection of
+AVX2 and FMA for correlation. The `scalar` feature selects portable
+arithmetic on all targets.
 
 ## Reproduce the packet comparison
 
@@ -96,3 +97,68 @@ little-endian Linux host with a C compiler and GNU-compatible linker.
 ```sh
 bash scripts/opus-reference.sh /path/to/opus-1.6.1
 ```
+
+## First optimisation pass
+
+The baseline is `bd73289`. Measurements used a Ryzen 9 9950X, one pinned
+thread, Rust 1.99 release defaults and the x86-64 libopus 1.6.1 build above.
+The unit is median thread CPU time in microseconds per 20 ms packet.
+The harness alternated encoder order over ten trials, each with a fresh
+encoder, 240 ms warm-up and 3.6 s timed PCM. It excluded generation, file
+I/O, rendering and muxing. The synthetic mono signal combines pitched
+notes, attacks, noise and a sweep. A recorded voice was measured separately.
+
+| Cumulative change | Mono | Voice | Reduction vs previous mono step |
+| --- | ---: | ---: | ---: |
+| Baseline | 172.05 | 162.09 | |
+| AVX2 correlation with explicit FMA | 77.07 | 73.22 | 55.2% |
+| Score four PVQ candidates together | 65.54 | 63.02 | 15.0% |
+| Four independent inner-product lanes | 55.14 | 54.91 | 15.9% |
+| Precompute packed CWRS rows | 46.52 | 46.27 | 15.6% |
+| Keep doubled pulse counts and reduce indices in SSE2 | 44.51 | 44.05 | 4.3% |
+| Specialise DC rejection by channel count | 40.42 | 40.75 | 9.2% |
+
+The initial mono profile attributed 58.9% of user cycles to correlation
+and the two scalar FMA symbols. The new AVX2 path preserves the eight
+partial sums per lag and the original reduction tree. The last group of
+lags still uses the four-lane dot product. The PVQ search preserves the
+first maximum per lane and the largest winning index across lanes.
+CWRS generates the representable prefixes of U at compile time. Tables
+and DC rejection are shared with the scalar build.
+
+A separate confirmation ran the old and new binaries in A/B/B/A order
+with five trials per block. The C column comes from the trials paired
+with the final Rust build. Each row covers one temporal unit. The last
+two rows measure serial encoding of all substreams.
+
+| 20 ms input | Initial Rust | Final Rust | libopus x86-64 | Rust speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Mono | 174.79 | 41.72 | 47.25 | 4.19× |
+| Recorded voice | 166.84 | 42.28 | 45.98 | 3.95× |
+| Stereo | 276.46 | 98.33 | 105.85 | 2.81× |
+| LFE | 100.66 | 26.85 | 28.81 | 3.75× |
+| Digital zero, mono | 18.92 | 16.93 | 14.66 | 1.12× |
+| 7.1.4 bed | 1675.52 | 574.59 | 619.63 | 2.92× |
+| 13 mono objects and LFE | 2369.46 | 576.24 | 644.23 | 4.11× |
+
+All six stages passed the live x86 packet and final-range comparison.
+The final build also passed the portable reference. The 26 benchmark cases
+added 13,410 packet byte checks per binary. Results depend on input and CPU.
+Digital zero still costs more than in the C reference. The next exact
+candidates are the FFT and MDCT, together about 19% of the final mono
+profile, and the remaining pulse search.
+
+### Later experiments outside the bit-exact path
+
+- Try explicit FMA in complex FFT products and MDCT rotations where
+  the current reference rounds twice. Check quiet tonal passages and
+  impulses for changes in energy decisions and pulse allocation.
+- Try wider partial sums in pitch and band-energy reductions. A different
+  sum can move a close pitch decision across a threshold and influence
+  subsequent packets. Check tones, bass and transitions to silence.
+
+Neither experiment is enabled or proven inaudible. Before accepting
+either, measure CPU savings, bitrate, aligned decoded differences and
+distortion against the input using a common decoder. Inspect the worst
+short windows as well as file averages and use blind listening tests.
+Keep the bit-exact comparisons unchanged.
