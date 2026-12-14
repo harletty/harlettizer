@@ -503,7 +503,7 @@ impl Estimator {
             }
         }
         if stepping {
-            self.steep_systems();
+            self.steep_systems(cpu || self.ridge != 1e-5);
         }
         // Each object is fitted from what the decoder holds for it, against
         // the downmix's side of the equations the frame's objects share: so
@@ -599,12 +599,12 @@ impl Estimator {
     }
 
     /// Each band's systems for the steep decision, from the slots' matrices.
-    fn steep_systems(&mut self) {
+    fn steep_systems(&mut self, steps: bool) {
         self.steep.resize_with(BANDS, SteepBand::default);
         let (n, ridge, slot_gram) = (self.channels, f64::from(self.ridge), &self.slot_gram);
         each_mut!(self.steep)
             .enumerate()
-            .for_each(|(band, steep)| steep.lay(slot_gram, band, n, ridge));
+            .for_each(|(band, steep)| steep.lay(slot_gram, band, n, ridge, steps));
     }
 
     /// The frame's payload around its objects; the sequence count steps on.
@@ -957,6 +957,7 @@ impl SteepBand {
         band: usize,
         n: usize,
         ridge: f64,
+        steps: bool,
     ) {
         let cell = |t: usize| &slot_gram[t * BANDS + band];
         let mut system = [[0f64; MAX_CHANNELS]; MAX_CHANNELS];
@@ -969,6 +970,9 @@ impl SteepBand {
             }
         }
         self.ramp = Eliminated::ridged(system, n, ridge);
+        if !steps {
+            return;
+        }
         let mut system = [[0f64; MAX_CHANNELS]; MAX_CHANNELS];
         for t in SLOTS..SPAN {
             add(&mut system, cell(t), n);
@@ -1140,13 +1144,7 @@ impl Fitter {
             // past it — or on all of the window if that starts later.
             let from = (split * SUBBANDS + DELAY - 1).saturating_sub(start);
             if from > 0 {
-                let (mut gram, mut factor) = (
-                    std::mem::take(&mut self.steep_gram),
-                    std::mem::take(&mut self.steep_factor),
-                );
-                synthesis_system(frame.basis(), from, n, frame.ridge, &mut gram, &mut factor);
-                self.solve(frame, &gram, &factor, from);
-                (self.steep_gram, self.steep_factor) = (gram, factor);
+                self.refit(frame, split, from);
             }
         }
         let x = &self.solution;
@@ -1195,6 +1193,33 @@ impl Fitter {
         self.solution.copy_from_slice(&self.rhs);
         cholesky_solve(factor, m, &mut self.solution);
         self.hold_to_bounds(gram, m);
+    }
+
+    fn refit(&mut self, frame: &Frame, _split: usize, from: usize) {
+        let build = |g: &mut [f64], l: &mut [f64]| {
+            synthesis_system(frame.basis(), from, frame.channels, frame.ridge, g, l)
+        };
+        #[cfg(hz_gpu)]
+        if let Some(p) = frame.plan {
+            let (gram, factor) = p.refit(_split, build);
+            if p.verify {
+                build(&mut self.steep_gram, &mut self.steep_factor);
+                for (a, b) in gram
+                    .iter()
+                    .chain(factor)
+                    .zip(self.steep_gram.iter().chain(&self.steep_factor))
+                {
+                    assert_eq!(a.to_bits(), b.to_bits(), "refit split {_split}");
+                }
+            }
+            self.solve(frame, gram, factor, from);
+            return;
+        }
+        let mut gram = std::mem::take(&mut self.steep_gram);
+        let mut factor = std::mem::take(&mut self.steep_factor);
+        build(&mut gram, &mut factor);
+        self.solve(frame, &gram, &factor, from);
+        (self.steep_gram, self.steep_factor) = (gram, factor);
     }
 
     /// Whether object `o`'s gains are better stepped than ramped this frame,
@@ -1329,6 +1354,20 @@ impl Fitter {
                     n,
                 );
             }
+            // A custom ridge still uses the general CPU systems. Always
+            // re-evaluate the snapped winner in the original forward order.
+            #[cfg(hz_gpu)]
+            let scores = frame.plan.filter(|_| frame.ridge == 1e-5).map(|p| {
+                let i = (self.object * BANDS + band) * SLOTS;
+                (&p.scores[i..i + SLOTS], p.verify)
+            });
+            #[cfg(hz_gpu)]
+            if let Some((costs, false)) = scores {
+                for split in 1..=SLOTS {
+                    stepped[split] += before[split] + costs[split - 1];
+                }
+                continue;
+            }
             // The steps: the held gains on the slots before the split, the
             // least-squares gains on the rest, the split from late to early so
             // that the rest's sums build up — the systems the band's, built
@@ -1367,8 +1406,16 @@ impl Fitter {
                 for (s, c) in gains.iter().enumerate() {
                     let split = first + s;
                     let (rhs, energy) = &rest[split];
-                    stepped[split] +=
-                        before[split] + error(&steep.steps[split], rhs, *energy, c, n);
+                    let cost = error(&steep.steps[split], rhs, *energy, c, n);
+                    #[cfg(hz_gpu)]
+                    if let Some((costs, true)) = scores {
+                        assert_eq!(
+                            cost.to_bits(),
+                            costs[split - 1].to_bits(),
+                            "step {split} band {band}"
+                        );
+                    }
+                    stepped[split] += before[split] + cost;
                 }
             }
         }
@@ -3886,7 +3933,7 @@ mod tests {
                 estimator.push(&core_refs, &[&object], &[true]);
             }
             estimator.slot_matrices();
-            estimator.steep_systems();
+            estimator.steep_systems(true);
             let ridge = f64::from(estimator.ridge);
             for band in 0..BANDS {
                 let steep = &estimator.steep[band];
@@ -4066,7 +4113,7 @@ mod tests {
             estimator.slot_matrices();
             for ridge in [estimator.ridge, 1e-3] {
                 estimator.ridge = ridge;
-                estimator.steep_systems();
+                estimator.steep_systems(true);
                 let frame = super::Frame {
                     #[cfg(hz_gpu)]
                     plan: None,

@@ -82,7 +82,22 @@ const fn table16(poly: u16) -> [u16; 256] {
     table
 }
 
-static TABLE_SUBSTREAM: [u8; 256] = table8(POLY8_SUBSTREAM);
+const TABLE_SUBSTREAM: [u8; 256] = table8(POLY8_SUBSTREAM);
+// Row j gives the contribution of a byte followed by j zero bytes.
+// The register update is linear over XOR. Keep the final byte separate.
+static SLICE: [[u8; 256]; 8] = {
+    let mut rows = [TABLE_SUBSTREAM; 8];
+    let mut j = 1;
+    while j < 8 {
+        let mut i = 0;
+        while i < 256 {
+            rows[j][i] = TABLE_SUBSTREAM[rows[j - 1][i] as usize];
+            i += 1;
+        }
+        j += 1;
+    }
+    rows
+};
 static TABLE_RESTART: [u8; 256] = table8(POLY8_RESTART);
 static TABLE_MAJOR_SYNC: [u16; 256] = table16(POLY16);
 
@@ -134,7 +149,19 @@ pub fn major_sync(data: &[u8]) -> [u8; 2] {
 pub fn substream(data: &[u8]) -> u8 {
     assert!(!data.is_empty(), "the substream checksum needs a byte");
     let split = data.len() - 1;
-    crc8(&TABLE_SUBSTREAM, SUBSTREAM_INIT, &data[..split]) ^ data[split]
+    let mut crc = SUBSTREAM_INIT;
+    let mut chunks = data[..split].chunks_exact(8);
+    for c in &mut chunks {
+        crc = SLICE[7][(crc ^ c[0]) as usize]
+            ^ SLICE[6][c[1] as usize]
+            ^ SLICE[5][c[2] as usize]
+            ^ SLICE[4][c[3] as usize]
+            ^ SLICE[3][c[4] as usize]
+            ^ SLICE[2][c[5] as usize]
+            ^ SLICE[1][c[6] as usize]
+            ^ SLICE[0][c[7] as usize];
+    }
+    crc8(&TABLE_SUBSTREAM, crc, chunks.remainder()) ^ data[split]
 }
 
 /// The restart header's checksum, over `bits` bits starting two bits into
@@ -286,6 +313,17 @@ mod tests {
                 restart_header(&data, bits),
                 first,
                 "the two leading bits changed the checksum"
+            );
+        }
+    }
+
+    #[test]
+    fn substream_slices_match_serial() {
+        let bytes: Vec<_> = (0..1024).map(|i| (i * 197 + i / 7) as u8).collect();
+        for (i, &last) in bytes.iter().enumerate() {
+            assert_eq!(
+                substream(&bytes[..=i]),
+                crc8(&TABLE_SUBSTREAM, SUBSTREAM_INIT, &bytes[..i]) ^ last
             );
         }
     }

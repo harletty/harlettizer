@@ -71,8 +71,13 @@ features. The CLI enables the selected backend for all three together.
   Both efforts can queue 36 extra restart intervals (3.84 s of audio at
   48 kHz), in batches of up to 12. This trades memory and first-output
   latency for throughput. Each slot holds its own pinned input, device
-  workspace and mapped results. Slots are reused only after all readers
-  have finished.
+  workspace and mapped results. A complete batch uploads one 512-sample
+  history per channel. Later intervals read their histories from the
+  previous PCM planes on the same stream. A short tail or a change of
+  effort starts a fresh upload. Filter-specific kernels stop accumulating
+  after the last usable lag. Groups of 32 lanes compute packet offsets.
+  The writer reads validated packet spans directly from the mapped slot.
+  The last reader releases the slot, including on an early writer drop.
 * Full search compares five choices per eligible interval. With
   `encode --fast`, an even restart compares the unfiltered mode with the
   fourth design. Its odd neighbour inherits that choice on the device.
@@ -81,15 +86,26 @@ features. The CLI enables the selected backend for all three together.
   reconstruct the choice from the saved training samples in that case.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
+  Ranking accumulates four independent source correlations together,
+  retaining chronological sample order and source order for ties. The
+  substream CRC processes eight bytes at a time after framing.
 * DTS batches core masking calculations. With `dts --adpcm` the device also
   evaluates 4096 predictors per band on a separate stream and returns 160
   indices per 5.1 core frame (640 bytes). Equal scores favour the lower
   index. The CPU tests the prediction gain, allocates bits and reconstructs
   the history for the next frame. That dependency requires one completion
   per frame on the ADPCM path. XLL stays on the CPU.
-* JOC overlaps QMF and fitting calculations with the CPU. Stepped fits
-  can fetch the synthesis basis on demand. Plain AC-3 and E-AC-3 without
-  JOC do not accept this option.
+* JOC overlaps QMF and fitting calculations with the CPU. The GPU scores
+  all 24 suffixes per band and object without waiting for the previous
+  gains. The CPU adds the held prefix and checks the snapped winner.
+  A non-default ridge uses the CPU step systems. When a refit needs the
+  synthesis basis, the device sends the original 60 float columns before
+  windowing (360 KiB). The host reapplies the same double-precision roots
+  and restores the padding. A frame's objects can reuse completed Gram
+  matrices and Cholesky factors for the same split. A concurrent fit can
+  compute its own copy to avoid waiting inside a nested Rayon job. Budget
+  search remains on the CPU. Plain AC-3 and E-AC-3 without JOC do not
+  accept this option.
 
 An explicit request with a missing backend or unsupported initial
 configuration fails. A device or allocation failure during encoding can

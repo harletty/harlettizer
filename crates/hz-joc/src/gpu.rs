@@ -12,28 +12,23 @@ unsafe extern "C" {
         b: *const i32,
         r: *const f64,
     ) -> bool;
-    fn joc_start(
-        p: *mut c_void,
-        slots: *const f32,
-        fit: bool,
-        w: *mut c_void,
-        prefetch: bool,
-    ) -> bool;
+    fn joc_input(p: *mut c_void) -> *mut f32;
+    fn joc_start(p: *mut c_void, fit: bool, w: *mut c_void, prefetch: bool) -> bool;
     fn joc_wait(
         p: *mut c_void,
         w: *mut f64,
         g: *mut f64,
         cells: *mut f64,
+        scores: *mut f64,
         blocked: *mut bool,
     ) -> bool;
     fn joc_store(p: *mut *mut c_void, m: i32, count: i32) -> bool;
     fn joc_release(p: *mut c_void);
-    fn joc_fetch(p: *mut c_void, out: *mut f64, n: i32) -> bool;
+    fn joc_fetch(p: *mut c_void, out: *mut f64, n: i32, roots: *const f64) -> bool;
     fn joc_free(p: *mut c_void);
 }
 pub(super) struct Gpu {
     p: *mut c_void,
-    slots: Vec<f32>,
     m: usize,
     objects: usize,
     pub verify: bool,
@@ -47,13 +42,18 @@ pub(super) struct Gpu {
 // SAFETY: the unique owner controls an explicit stream. No thread-local
 // handles or Rust pointers are kept by the runtime between calls.
 unsafe impl Send for Gpu {}
+fn roots() -> &'static [f64; 1536] {
+    static ROOTS: std::sync::OnceLock<[f64; 1536]> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        std::array::from_fn(|i| (std::f64::consts::PI * (i as f64 + 0.5) / 1536.0).sin())
+    })
+}
 impl Gpu {
     pub fn new(ch: usize, objects: usize, verify: bool) -> Option<Self> {
         if ch != 5 || !(1..=15).contains(&objects) {
             return None;
         }
-        let roots: [f64; 1536] =
-            std::array::from_fn(|i| (std::f64::consts::PI * (i as f64 + 0.5) / 1536.0).sin());
+        let roots = roots();
         let bands: [i32; 64] = std::array::from_fn(|i| band_of(i) as i32);
         let t = crate::qmf::gpu_tables();
         let mut p = std::ptr::null_mut();
@@ -77,7 +77,6 @@ impl Gpu {
             p,
             m,
             objects,
-            slots: vec![0.0; ch * 1536 + objects * 1536],
             verify,
             frames: 0,
             last_reads: 0,
@@ -95,10 +94,22 @@ impl Gpu {
         weights: &mut Store,
     ) {
         assert_eq!(slots.len() * 12, self.m);
-        for (dst, s) in self.slots.chunks_exact_mut(1536).zip(slots) {
+        assert_eq!(weights.n, 1536 * wide(self.m));
+        // The normal recycling path has already taken the previous result.
+        // A caller discarding a plan must still fence its pinned input.
+        if weights.in_flight {
+            weights.wait();
+        }
+        assert_eq!(self.objects, weights.count);
+        // SAFETY: joc_store initializes exactly this many floats. Exclusive
+        // access and the fence above prevent overlap with an upload.
+        let input = unsafe {
+            std::slice::from_raw_parts_mut(joc_input(weights.p), (5 + self.objects) * 1536)
+        };
+        for (dst, s) in input.chunks_exact_mut(1536).zip(slots) {
             dst.copy_from_slice(s);
         }
-        let tail = &mut self.slots[slots.len() * 1536..];
+        let tail = &mut input[slots.len() * 1536..];
         if signals.is_empty() {
             tail.fill(0.0);
         } else {
@@ -107,13 +118,9 @@ impl Gpu {
                 dst.copy_from_slice(s);
             }
         }
-        assert_eq!(weights.n, 1536 * wide(self.m));
-        // The normal recycling path has already taken the previous result.
-        // A caller discarding a plan must still fence its pinned input.
-        if weights.in_flight {
-            weights.wait();
+        if let Some(v) = weights.cache.take() {
+            *weights.spare.get_mut().unwrap() = v;
         }
-        weights.cache.take();
         // Feedback changes only the timing of the identical copy. At least
         // eight reads per 32 submissions justify prefetch.
         if self.frames.is_multiple_of(32) {
@@ -123,7 +130,7 @@ impl Gpu {
         }
         weights.prefetched = fit && self.prefetch;
         self.prefetched += usize::from(weights.prefetched);
-        assert!(unsafe { joc_start(self.p, self.slots.as_ptr(), fit, weights.p, self.prefetch) });
+        assert!(unsafe { joc_start(self.p, fit, weights.p, self.prefetch) });
         self.frames += 1;
         weights.in_flight = true;
         if !fit {
@@ -132,7 +139,17 @@ impl Gpu {
     }
 }
 impl Plan {
+    pub(super) fn refit(
+        &self,
+        split: usize,
+        build: impl FnOnce(&mut [f64], &mut [f64]),
+    ) -> &System {
+        self.refits[split].get(self.gram.len(), build)
+    }
     pub(super) fn take(&mut self) {
+        for entry in &mut self.refits {
+            entry.recycle();
+        }
         let t = Instant::now();
         // Only the result associated with this frame is needed. The next frame
         // may already be executing on the same stream.
@@ -143,6 +160,7 @@ impl Plan {
                 self.rhs.as_mut_ptr(),
                 self.gram.as_mut_ptr(),
                 self.cells.as_mut_ptr(),
+                self.scores.as_mut_ptr(),
                 &mut blocked,
             )
         });
@@ -182,13 +200,60 @@ struct Stats {
     demand: AtomicU64,
     blocked: AtomicU64,
 }
+// A split determines the entire normal matrix, independent of the object.
+// Recycle the storage, never the values.
+type System = (Vec<f64>, Vec<f64>);
+#[derive(Default)]
+struct Refit {
+    ready: std::sync::OnceLock<System>,
+    spare: std::sync::Mutex<System>,
+}
+impl Refit {
+    fn get(&self, len: usize, build: impl FnOnce(&mut [f64], &mut [f64])) -> &System {
+        if let Some(result) = self.ready.get() {
+            return result;
+        }
+        // Building the matrix can itself run Rayon jobs, including another
+        // fit of this split on this very thread. Publish only after the
+        // parallel work returns. A racing reader can finish its own copy.
+        let (mut gram, mut factor) = std::mem::take(&mut *self.spare.lock().unwrap());
+        gram.resize(len, 0.);
+        factor.resize(len, 0.);
+        build(&mut gram, &mut factor);
+        self.ready.get_or_init(|| (gram, factor))
+    }
+    fn recycle(&mut self) {
+        if let Some(v) = self.ready.take() {
+            *self.spare.get_mut().unwrap() = v;
+        }
+    }
+}
+
+#[test]
+fn nested_refit_can_publish_first_and_storage_is_invalidated() {
+    let mut entry = Refit::default();
+    let result = entry.get(4, |_, _| {
+        entry.get(4, |g, l| {
+            g.fill(2.);
+            l.fill(3.);
+        });
+    });
+    assert_eq!(result.0, [2.; 4]);
+    assert_eq!(result.1, [3.; 4]);
+    entry.get(4, |_, _| panic!("computed twice"));
+    entry.recycle();
+    assert_eq!(entry.get(4, |g, _| g.fill(4.)).0, [4.; 4]);
+}
+
 /// One reusable device result. Return it to the same producer after the fit.
 pub struct Plan {
+    refits: [Refit; super::SLOTS + 1],
     stats: std::sync::Arc<Stats>,
     pub(super) w: Box<Store>,
     pub(super) rhs: Vec<f64>,
     pub(super) gram: Vec<f64>,
 
+    pub(super) scores: Vec<f64>,
     pub(super) cells: Vec<f64>,
     pub(super) verify: bool,
 }
@@ -209,11 +274,13 @@ impl Ahead {
     pub fn prepare(&mut self, input: &[&[f32]], signals: &[Vec<f32>], out: &mut Option<Plan>) {
         let m = self.gpu.m;
         let plan = out.get_or_insert_with(|| Plan {
+            refits: Default::default(),
             stats: self.gpu.stats.clone(),
             w: Box::new(Store::new(m, self.gpu.objects, self.gpu.stats.clone())),
             rhs: vec![0.0; self.gpu.objects * m],
             gram: vec![0.0; m * m],
 
+            scores: vec![0.; self.gpu.objects * 12 * 24],
             cells: vec![0.; 36 * 12 * (15 + 6 * self.gpu.objects)],
             verify: self.gpu.verify,
         });
@@ -233,6 +300,8 @@ pub(super) struct Store {
     p: *mut c_void,
     n: usize,
     stats: std::sync::Arc<Stats>,
+    count: usize,
+    spare: std::sync::Mutex<Vec<f64>>,
     cache: std::sync::OnceLock<Vec<f64>>,
 }
 // SAFETY: submission requires exclusive access. An event fences the
@@ -244,6 +313,7 @@ impl Store {
         assert!(unsafe {
             joc_wait(
                 self.p,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -267,6 +337,8 @@ impl Store {
             stats,
             in_flight: false,
             prefetched: false,
+            count,
+            spare: Default::default(),
             cache: Default::default(),
         }
     }
@@ -276,8 +348,9 @@ impl Store {
             if !self.prefetched {
                 self.stats.demand.fetch_add(1, Ordering::Relaxed);
             }
-            let mut x = vec![0.0; self.n];
-            assert!(unsafe { joc_fetch(self.p, x.as_mut_ptr(), self.n as i32) });
+            let mut x = std::mem::take(&mut *self.spare.lock().unwrap());
+            x.resize(self.n, 0.0);
+            assert!(unsafe { joc_fetch(self.p, x.as_mut_ptr(), self.n as i32, roots().as_ptr()) });
             x
         })
     }

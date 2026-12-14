@@ -59,6 +59,32 @@ __device__ inline int design_mode(int m, int count) {
 }
 // One independent sliding fit per thread. Keep all nine sums and the last
 // eight windowed samples in registers. Feedback starts from rest per fit.
+template <bool restart, int taps>
+__device__ __forceinline__ void correlate(const int *base, const double *win,
+                                          int k, int start, double a, double b,
+                                          double *r) {
+  double prev = 0, older = 0, h[8] = {};
+  // At stream start, the prefix is storage padding only. The CPU
+  // fits a shorter Welch window over the real context.
+  int skip = (*base & 8) ? max(0, 512 - 40 * (k + start)) : 0;
+  int weights = skip ? 1104 + 552 * (restart ? 0 : k + 1) : (restart ? 560 : 0);
+  for (int i = skip; i < (restart ? 544 : 552); i++) {
+    double y = base[1 + (k + start) * 40 + i + (restart && i >= 512 ? 8 : 0)];
+    if (taps)
+      y -= prev * a;
+    if (taps > 1)
+      y -= older * b;
+    older = prev;
+    prev = y;
+    double v = y * win[weights + i - skip];
+    r[0] += v * v;
+#pragma unroll
+    for (int j = 7 - taps; j >= 0; j--) {
+      r[j + 1] += v * h[j];
+      h[j] = j ? h[j - 1] : v;
+    }
+  }
+}
 template <bool restart = false>
 __global__ void lags(const int *data, const double *win, Fit *dest, int units,
                      int start, int length) {
@@ -74,27 +100,15 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   double a = mode ? win[552 + 2 * (mode - 1)] : 0,
          b = mode ? win[553 + 2 * (mode - 1)] : 0;
-  double prev = 0, older = 0, h[8] = {}, r[9] = {};
-  // At stream start, the prefix is storage padding only. The CPU
-  // fits a shorter Welch window over the real context.
-  int skip = (*base & 8) ? max(0, 512 - 40 * (k + start)) : 0;
-  int weights = skip ? 1104 + 552 * (restart ? 0 : k + 1) : (restart ? 560 : 0);
-  for (int i = skip; i < (restart ? 544 : 552); i++) {
-    double y = base[1 + (k + start) * 40 + i + (restart && i >= 512 ? 8 : 0)];
-    if (mode)
-      y -= prev * a;
-    if (mode > 1)
-      y -= older * b;
-    older = prev;
-    prev = y;
-    double v = y * win[weights + i - skip];
-    r[0] += v * v;
-#pragma unroll
-    for (int j = 7; j >= 0; j--) {
-      r[j + 1] += v * h[j];
-      h[j] = j ? h[j - 1] : v;
-    }
-  }
+  double r[9] = {};
+  // FIR order plus IIR taps cannot exceed eight. Specialise the
+  // recurrence so the unused high lags do not consume FP64 operations.
+  if (mode > 1)
+    correlate<restart, 2>(base, win, k, start, a, b, r);
+  else if (mode)
+    correlate<restart, 1>(base, win, k, start, a, b, r);
+  else
+    correlate<restart, 0>(base, win, k, start, 0, 0, r);
   // Keep the autocorrelations on device. Return only the reflection
   // coefficients, not the triangular set of predictors. The leading word
   // records silence (-1) or the number of completed recursions.
@@ -642,7 +656,7 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
   int base = ch * units + k;
   // Channel ranges partition [0,channels). Each packet occupies n slots.
   unsigned *dst = out + capacity_words * (ch * units + n * k);
-  __shared__ unsigned buf[capacity_words * 64], scan[64], bad, meta;
+  __shared__ unsigned buf[capacity_words * 64], scan[2], bad, meta;
   if (i == 0)
     bad = 0;
   for (int j = i; j < capacity_words * n; j += 64)
@@ -657,7 +671,7 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
       len += nbits(v ? v : 1) - 1;
     }
   }
-  scan[i] = len;
+
   __syncthreads();
   if (bad) {
     if (!i)
@@ -666,13 +680,30 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
   }
   // Inclusive scan of the lengths of 40 frames. The first eight frames
   // of a restart are separated by a parameter header on the wire.
-  for (int step = 1; step < 40; step *= 2) {
-    unsigned d = i >= step ? scan[i - step] : 0;
-    __syncthreads();
-    scan[i] += d;
-    __syncthreads();
+  // Partition both HIP wave sizes and CUDA warps into groups of 32.
+  // Share the first group's total and both segment endpoints.
+  unsigned prefix = len;
+  for (int step = 1; step < 32; step *= 2) {
+#ifdef HZ_CUDA
+    unsigned d = __shfl_up_sync(0xffffffffu, prefix, step, 32);
+#else
+    unsigned d = __shfl_up(prefix, step, 32);
+#endif
+    if ((i & 31) >= step)
+      prefix += d;
   }
-  unsigned head = k ? 0 : scan[7], tail = scan[39] - head;
+  if (i == 7)
+    scan[0] = prefix;
+  if (i == 31)
+    scan[1] = prefix;
+  __syncthreads();
+  if (i >= 32)
+    prefix += scan[1];
+  __shared__ unsigned total;
+  if (i == 39)
+    total = prefix;
+  __syncthreads();
+  unsigned head = k ? 0 : scan[0], tail = total - head;
   unsigned gap = (-head) & 31;
   if (i == 0) {
     // 16-bit packet length and 16-bit bit count, followed at restart
@@ -712,7 +743,7 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
     return;
   }
   if (i < 40) {
-    unsigned bit = scan[i] - len + (i >= 8 ? gap : 0);
+    unsigned bit = prefix - len + (i >= 8 ? gap : 0);
     for (int c = 0; c < n; c++) {
       unsigned v = codes[i * count + base + c * units], bits = nbits(v) - 1;
       if (bits) {
@@ -731,9 +762,34 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
     dst[j] = buf[j];
 }
 
+// The first interval has full headers and histories. Later planes
+// reuse the last 512 samples of the previous interval on the same lane.
+// The plan workspace is idle until score() runs on this stream.
+static_assert(capacity_per_channel * 8 * sizeof(Plan) >=
+              (513 + 128 * 40) * sizeof(int));
+__global__ void expand_planes(const int *src, int *dst, int width) {
+  constexpr int samples = 128 * 40, stride = samples + 513;
+  int ch = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= stride)
+    return;
+  int j = ch * stride + i;
+  if (ch < width) {
+    dst[j] = src[j];
+    return;
+  }
+  int pcm = width * 513 + ch * samples;
+  int end =
+      ch < 2 * width ? (ch - width + 1) * stride : pcm - (width - 1) * samples;
+  dst[j] = i == 0 ? 0 : i < 513 ? src[end - 513 + i] : src[pcm + i - 513];
+}
 static bool kernels(Lpc *c, int units, int modes) {
   int n = c->channels;
   auto stream = c->io.stream;
+  if (n > c->layout.channels) {
+    expand_planes<<<dim3((5633 + 255) / 256, n), 256, 0, stream>>>(
+        reinterpret_cast<const int *>(c->plans), c->data, c->layout.channels);
+    CHECK(hipGetLastError());
+  }
   CHECK(hipMemsetAsync(c->costs, 0, n * modes * 2 * sizeof(unsigned), stream));
   if (modes > 1) {
     if (!prepare(c, units, 0, 44, modes))
@@ -803,6 +859,8 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
     return false;
   // Rust borrows this initialized storage while the slot is idle.
   memset(c->io.host_in, 0, a);
+  // A read lease spans padding too, even though no consumer emits it.
+  memset(c->io.host_out, 0, channels * 128 * capacity_words * sizeof(unsigned));
   CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
   c->layout.channels = layout[0];
   c->layout.streams = layout[1];
@@ -834,8 +892,13 @@ extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes) {
       units < (modes == 1 ? 1 : 44) || units > 128)
     return false;
   c->channels = channels;
-  CHECK(hipMemcpyAsync(c->data, c->io.host_in,
-                       channels * (513 + units * 40) * sizeof(int),
+  const bool compact = channels > c->layout.channels;
+  if (compact && (units != 128 || modes == 1))
+    return false;
+  int *upload = compact ? reinterpret_cast<int *>(c->plans) : c->data;
+  CHECK(hipMemcpyAsync(upload, c->io.host_in,
+                       (c->layout.channels * 513 + channels * units * 40) *
+                           sizeof(int),
                        hipMemcpyHostToDevice, c->io.stream));
   return launch(c, units, modes);
 }
