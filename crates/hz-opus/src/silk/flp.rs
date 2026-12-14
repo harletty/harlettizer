@@ -56,23 +56,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 */
 
-//! Floating-point SILK analysis — a faithful port of libopus `silk/float/`.
+//! Floating-point SILK analysis for 10 ms IAMF frames.
 //!
-//! libopus ships two SILK encoders that share one bitstream: a fixed-point one
-//! (`silk/fixed/`, which we already have) and a floating-point one
-//! (`silk/float/`). They differ only in the *analysis* — pitch estimation,
-//! Burg LPC, LTP, noise shaping, gains — while the noise-shaping quantizer
-//! (NSQ) that actually produces the excitation is fixed-point in *both* builds.
+//! This module estimates pitch, prediction coefficients, noise shaping and
+//! gains. It converts the results to fixed-point values for the noise-shaping
+//! quantizer (NSQ), following libopus's `silk_NSQ_wrapper_FLP`.
+//! For each frame, `silk::encode_frame` runs the NSQ once, then entropy-codes
+//! the side information and excitation pulses.
 //!
-//! This module ports the float analysis. The output is written into the same
-//! Q-format [`SilkEncoderControl`] and `SideInfoIndices` the fixed path
-//! fills, so the rest of `enc_api` (bitrate loop, NSQ, entropy coding) runs
-//! unchanged. The float→Q conversion at the NSQ boundary mirrors
-//! `silk_NSQ_wrapper_FLP` in `wrappers_FLP.c`.
-//!
-//! Numeric fidelity to libopus: accumulators that C keeps in `double`
-//! (inner products, energies, Schur, Burg, warped autocorrelation, the pitch
-//! core) are kept in `f64` here; `silk_float` values are `f32`.
+//! To match libopus, the analysis uses `f64` for accumulators declared as
+//! `double` in `silk/float/` and `f32` for `silk_float` values.
 
 use crate::silk::define::*;
 use crate::silk::gain_quant::{silk_gains_quant, silk_quant_ltp_gains};
@@ -1762,10 +1755,8 @@ fn process_gains(ps_enc: &mut SilkEncoderState, ctrl: &mut EncCtrlFlp, cond_codi
 // Orchestration + float->Q NSQ boundary.
 // ---------------------------------------------------------------------------
 
-/// Runs the float SILK analysis for one frame and fills the fixed-point
-/// [`SilkEncoderControl`] the NSQ / entropy coder consume. `input` is the new
-/// frame's samples (as the fixed path receives it). Mirrors the analysis half
-/// of `silk_encode_frame_FLP` up to (not including) the bitrate loop.
+/// Analyzes one frame from `ps_enc.s_cmn.x_buf`, updates the side information
+/// indices and fills [`SilkEncoderControl`] for the fixed-point quantizer.
 pub fn silk_encode_frame_flp_analysis(
     ps_enc: &mut SilkEncoderState,
     s_enc_ctrl: &mut SilkEncoderControl,
@@ -1834,7 +1825,7 @@ pub fn silk_encode_frame_flp_analysis(
     s_enc_ctrl.pitch_l = ctrl.pitch_l;
     s_enc_ctrl.gains_unq_q16 = ctrl.gains_unq_q16;
     s_enc_ctrl.last_gain_index_prev = ctrl.last_gain_index_prev;
-    // input/coding quality (Q14) — used by later logic and LBRR.
+    // Input and coding quality in Q14.
     s_enc_ctrl.input_quality_q14 = float2int(ctrl.input_quality * 16384.0);
     s_enc_ctrl.coding_quality_q14 = float2int(ctrl.coding_quality * 16384.0);
     s_enc_ctrl.ltp_red_cod_gain_q7 = float2int(ctrl.ltp_red_cod_gain * 128.0);

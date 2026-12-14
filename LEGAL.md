@@ -67,8 +67,9 @@ Ported code must carry the original copyright line and license notice in
 the file header, and the port must be recorded in `docs/provenance.md`
 (file, upstream revision, what was changed). Licences that require their
 text to travel with the source — the EBU ADM Renderer's BSD 3-Clause, the
-`truehd` crate's Apache-2.0 — are reproduced in `LICENSES/`, as is libopus's,
-whose notice has to travel with the binaries it is linked into.
+`truehd` crate's Apache-2.0 — are reproduced in `LICENSES/`.
+Binaries that include the routines or tables ported from libopus into
+`hz-opus` must ship with the [libopus notice](LICENSES/libopus.txt).
 
 ## 3. Forbidden sources
 
