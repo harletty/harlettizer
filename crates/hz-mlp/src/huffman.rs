@@ -247,7 +247,7 @@ pub const SHORTEST: [usize; 4] = [
 /// `None`, and without the early return that keeps a loop from vectorising.
 /// It is the inner loop of the whole filter search, which is why it earns a
 /// second copy.
-#[inline]
+#[inline(always)]
 pub fn cost_fitting(codebook: u8, lsb_bits: u32, residuals: &[i32]) -> usize {
     let raw = residuals.len() * lsb_bits as usize;
     if codebook == NONE {

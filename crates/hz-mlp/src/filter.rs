@@ -1021,6 +1021,24 @@ fn best_entropy(residuals: &[i32]) -> Option<(u8, u32, usize)> {
 /// wider field in this codebook can be kept, and the sweep moves on to the
 /// next. Nothing skipped could have been kept, so what is kept is the same.
 fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
+    // Keep the entire sweep in one build so the reduction and each
+    // cost loop can use the same vector width, including short blocks.
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: this CPU supports AVX2.
+        return unsafe { entropy_avx2(residuals, budget) };
+    }
+    entropy_inner(residuals, budget)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn entropy_avx2(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
+    entropy_inner(residuals, budget)
+}
+
+#[inline(always)]
+fn entropy_inner(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
     /// How far above the narrowest usable width to look. Beyond this the
     /// symbols have all collapsed onto the middle of the table and the raw
     /// bits are pure loss.
@@ -1636,10 +1654,16 @@ mod tests {
             assert_eq!(best_entropy(&block), full, "{block:?}");
             let cost = full.map_or(0, |(_, _, bits)| bits);
             for budget in [0, cost.saturating_sub(1), cost, cost + 1, usize::MAX] {
+                let expected = full.filter(|(_, _, bits)| *bits < budget);
                 assert_eq!(
                     best_entropy_within(&block, budget),
-                    full.filter(|(_, _, bits)| *bits < budget),
+                    expected,
                     "budget {budget}, {block:?}"
+                );
+                assert_eq!(
+                    entropy_inner(&block, budget),
+                    expected,
+                    "portable, budget {budget}, {block:?}"
                 );
             }
         }
