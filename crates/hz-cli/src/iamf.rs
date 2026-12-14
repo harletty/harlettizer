@@ -136,6 +136,24 @@ pub(crate) fn open_presenting(
     })
 }
 
+/// Keep the six nonzero terms per side in layout order. A layout
+/// change that alters the count must fail at compile time.
+const fn stereo_taps(side: usize) -> [(usize, f64); 6] {
+    let gains = hz_iamf::layout::SEVEN_ONE_FOUR.stereo;
+    let mut taps = [(0, 0.0); 6];
+    let (mut i, mut n) = (0, 0);
+    while i < gains.len() {
+        let gain = gains[i][side];
+        if gain != 0.0 {
+            taps[n] = (i, gain);
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == taps.len());
+    taps
+}
+
 /// The loudness of what a decoder hands back, measured as it goes: a 7.1.4
 /// bed, and the stereo pair it folds to the decoder's way.
 pub(crate) struct Measure {
@@ -168,23 +186,45 @@ impl Measure {
 
     /// Interleaved 7.1.4 frames, full scale ±1.
     pub(crate) fn push(&mut self, bed: &[f32]) {
-        let coded = hz_iamf::layout::SEVEN_ONE_FOUR;
         const WIDTH: usize = hz_iamf::layout::SEVEN_ONE_FOUR.labels.len();
-        let mut peaks = [0.0f64; WIDTH];
+        let whole = &bed[..bed.len() / WIDTH * WIDTH];
         self.stereo.resize((bed.len() / WIDTH) * 2, 0.0);
-        for (frame, stereo) in bed.chunks_exact(WIDTH).zip(self.stereo.chunks_exact_mut(2)) {
-            let (mut left, mut right) = (0.0f64, 0.0f64);
-            // Independent maxima keep the twelve channels off a single
-            // dependency chain. The stereo sums still follow layout order.
-            for ((&x, gains), peak) in frame.iter().zip(coded.stereo).zip(&mut peaks) {
-                *peak = peak.max(f64::from(x).abs());
-                left += f64::from(x) * gains[0];
-                right += f64::from(x) * gains[1];
+        // Absolute f32 bit patterns sort by magnitude. Any infinity or
+        // NaN sorts above every finite value and needs the full matrix.
+        let peak = f32::from_bits(whole.iter().map(|x| x.abs().to_bits()).max().unwrap_or(0));
+        if peak.is_finite() {
+            self.peak = self.peak.max(f64::from(peak));
+            const LEFT: [(usize, f64); 6] = stereo_taps(0);
+            const RIGHT: [(usize, f64); 6] = stereo_taps(1);
+            for (f, stereo) in whole
+                .chunks_exact(WIDTH)
+                .zip(self.stereo.chunks_exact_mut(2))
+            {
+                let mut left = 0.0;
+                let mut right = 0.0;
+                for ((l, a), (r, b)) in LEFT.into_iter().zip(RIGHT) {
+                    left += f64::from(f[l]) * a;
+                    right += f64::from(f[r]) * b;
+                }
+                self.stereo_peak = self.stereo_peak.max(left.abs()).max(right.abs());
+                stereo.copy_from_slice(&[left as f32, right as f32]);
             }
-            self.stereo_peak = self.stereo_peak.max(left.abs()).max(right.abs());
-            stereo.copy_from_slice(&[left as f32, right as f32]);
+        } else {
+            // A zero gain still propagates NaN or infinity through the product.
+            for (frame, stereo) in whole
+                .chunks_exact(WIDTH)
+                .zip(self.stereo.chunks_exact_mut(2))
+            {
+                let (mut left, mut right) = (0.0f64, 0.0f64);
+                for (&x, gains) in frame.iter().zip(hz_iamf::layout::SEVEN_ONE_FOUR.stereo) {
+                    self.peak = self.peak.max(f64::from(x).abs());
+                    left += f64::from(x) * gains[0];
+                    right += f64::from(x) * gains[1];
+                }
+                self.stereo_peak = self.stereo_peak.max(left.abs()).max(right.abs());
+                stereo.copy_from_slice(&[left as f32, right as f32]);
+            }
         }
-        self.peak = peaks.into_iter().fold(self.peak, f64::max);
         self.meter.push(bed);
         self.true_peak.push(bed);
         self.stereo_meter.push(&self.stereo);
@@ -598,6 +638,54 @@ mod tests {
     use super::*;
     use crate::fixtures;
     use std::path::Path;
+
+    #[test]
+    fn stereo_and_peaks_match_the_full_matrix_across_pushes() {
+        let layout = hz_iamf::layout::SEVEN_ONE_FOUR;
+        let width = layout.labels.len();
+        let mut measure = Measure::new(48_000);
+        let (mut peak, mut stereo_peak) = (0.0f64, 0.0f64);
+        let mut compare = |bed: &[f32]| {
+            let mut expected = Vec::new();
+            for frame in bed.chunks_exact(width) {
+                let (mut left, mut right) = (0.0f64, 0.0f64);
+                for (&x, gain) in frame.iter().zip(layout.stereo) {
+                    peak = peak.max(f64::from(x).abs());
+                    left += f64::from(x) * gain[0];
+                    right += f64::from(x) * gain[1];
+                }
+                stereo_peak = stereo_peak.max(left.abs()).max(right.abs());
+                expected.extend([left as f32, right as f32]);
+            }
+            measure.push(bed);
+            assert_eq!(measure.peak.to_bits(), peak.to_bits());
+            assert_eq!(measure.stereo_peak.to_bits(), stereo_peak.to_bits());
+            assert_eq!(measure.stereo.len(), expected.len());
+            for (&actual, want) in measure.stereo.iter().zip(expected) {
+                if want.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), want.to_bits());
+                }
+            }
+        };
+        compare(&[-0.0; 12]);
+        for channel in 0..width {
+            let mut frame = [0.0; 12];
+            frame[channel] = -1.0;
+            compare(&frame);
+        }
+        let mut samples: Vec<_> = (0..width * 257)
+            .map(|i| ((i * 331 % 997) as f32 - 498.0) / 491.0)
+            .collect();
+        samples.extend([f32::INFINITY, f32::NAN]); // Incomplete frame.
+        compare(&samples);
+        compare(&[]);
+        for value in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            samples[3] = value; // Both gains are zero.
+            compare(&samples);
+        }
+    }
 
     /// A third of a second and some: sixteen units of 1024 and a short one
     /// to end on, seventeen of Opus's 960.
