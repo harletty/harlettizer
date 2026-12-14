@@ -4697,6 +4697,58 @@ mod tests {
         assert!(reference == actual);
     }
 
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_entropy_boundaries_match_cpu() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        for effort in [Effort::Full, Effort::Fast] {
+            let mut cpu = Encoder::new(config()).unwrap();
+            let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+            cpu.set_effort(effort);
+            gpu.set_effort(effort);
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            // Alternate silence, sparse peaks at codebook boundaries and
+            // correlated samples. Cover both 32- and 40-sample decisions,
+            // paired intervals, and the last unpaired restart.
+            let mut unit = [0i32; 80];
+            for block in 0..(12 * RESTART_INTERVAL + 45) {
+                let peak = 1i32 << (block % 24);
+                for (i, pair) in unit.chunks_exact_mut(2).enumerate() {
+                    let x = match block % 7 {
+                        0 => 0,
+                        1 | 2 => {
+                            if i == 8 {
+                                -peak
+                            } else {
+                                0
+                            }
+                        }
+                        3 => {
+                            if i == 39 {
+                                peak - 1
+                            } else {
+                                0
+                            }
+                        }
+                        _ => [7, 8, 9, 8, 7, 0, -7, -8, -9, -8][i % 10] * (peak >> 4),
+                    };
+                    pair[0] = x;
+                    pair[1] = if block % 7 == 0 { 0 } else { !x };
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+            reference.extend(cpu.finish(&unit[..38]));
+            actual.extend(gpu.finish(&unit[..38]));
+            assert!(reference == actual);
+        }
+    }
+
     /// A stream that ends on a unit boundary must not gain an empty one:
     /// a decoder reports it as a unit with nothing in it, which looks like a
     /// truncated stream.

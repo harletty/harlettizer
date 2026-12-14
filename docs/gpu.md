@@ -81,9 +81,16 @@ features. The CLI enables the selected backend for all three together.
 * Full search compares five choices per eligible interval. With
   `encode --fast`, an even restart compares the unfiltered mode with the
   fourth design. Its odd neighbour inherits that choice on the device.
-  Both possible fits can be prepared for the neighbour before the choice
-  is known. A short tail or effort change can split a pair. The CPU can
+  The neighbour prepares only the inherited fit, alongside the leader's
+  tail. A short tail or effort change can split a pair. The CPU can
   reconstruct the choice from the saved training samples in that case.
+  Training modes share one raw cost per block. Each entropy trial
+  reads the residuals once, evaluating up to two, two and three widths
+  for the three books in CPU tie order. The device caches the natural
+  FIR design and an additional design when a 12-bit shift would limit
+  an IIR candidate. The history walk uses the second design only for
+  that exact cap and recomputes other limiting shifts as needed. The
+  extra storage is 38 KiB per channel per interval of slot capacity.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
   Ranking accumulates four independent source correlations together,
@@ -97,7 +104,10 @@ features. The CLI enables the selected backend for all three together.
   per frame on the ADPCM path. XLL stays on the CPU.
 * JOC overlaps QMF and fitting calculations with the CPU. The GPU scores
   all 24 suffixes per band and object without waiting for the previous
-  gains. The CPU adds the held prefix and checks the snapped winner.
+  gains. Consecutive fits reuse the preceding 12 lookahead cells per
+  band. Each suffix extends the previous sum in CPU order. The five
+  matrix columns and all object right-hand sides share one elimination
+  per split. The CPU adds the held prefix and checks the snapped winner.
   A non-default ridge uses the CPU step systems. When a refit needs the
   synthesis basis, the device sends the original 60 float columns before
   windowing (360 KiB). The host reapplies the same double-precision roots

@@ -27,6 +27,34 @@ __device__ inline int fit_index(int ch, int k, int channels, int units,
 struct Plan {
   int q[8], shift, p, o;
 };
+// Keep both shift hypotheses in VRAM. All quantised FIR coefficients
+// fit in signed 15 bits. A negative shift still requests CPU fallback.
+struct Cached {
+  short q[8];
+  int shift, p, o;
+  __device__ void save(const Plan &value) {
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      q[j] = short(value.q[j]);
+    shift = value.shift;
+    p = value.p;
+    o = value.o;
+  }
+  __device__ Plan load() const {
+    Plan v{};
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+      v.q[j] = q[j];
+    v.shift = shift;
+    v.p = p;
+    v.o = o;
+    return v;
+  }
+};
+struct Forecast {
+  Cached natural, limited;
+  unsigned bits;
+};
 // Exact per-block decision. Only the winning plane crosses PCIe.
 struct Pick {
   short q[8];
@@ -40,7 +68,7 @@ struct Layout {
 };
 struct Lpc {
   Pick *picks{};
-  Plan *plans{};
+  Forecast *plans{};
   unsigned *codes{}, *books{}, *mapped{};
   Layout layout{};
   hipEvent_t done{};
@@ -85,16 +113,30 @@ __device__ __forceinline__ void correlate(const int *base, const double *win,
     }
   }
 }
+// A fast follower inherits its leader's mode. Prepare its entire
+// interval only after choose(), using the same launch as the leaders'
+// tails. Zero width means no paired intervals.
+__device__ inline bool pending_fit(int ch, int k, int &start, int length,
+                                   int pair_width) {
+  if (pair_width && (ch / pair_width) % 2) {
+    if (!start)
+      return false;
+    length += start;
+    start = 0;
+  }
+  return k < length;
+}
 template <bool restart = false>
 __global__ void lags(const int *data, const double *win, Fit *dest, int units,
-                     int start, int length) {
-  // Group the independent restart fits instead of launching one wave per
-  // channel.
+                     int start, int length, int pair_width) {
+  // Restart fits have very different IIR loops. Separate waves avoid
+  // serialising the three recurrences under different lane masks.
   int item = blockIdx.x * blockDim.x + threadIdx.x;
   int k = restart ? 0 : item, ch = restart ? item : blockIdx.y;
   if (restart && ch >= length)
     return;
-  if (k >= length)
+  const bool full = start != 0 || gridDim.z > 1;
+  if (!pending_fit(ch, k, start, length, pair_width))
     return;
   const int *base = data + ch * (513 + units * 40);
   int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
@@ -112,9 +154,9 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   // Keep the autocorrelations on device. Return only the reflection
   // coefficients, not the triangular set of predictors. The leading word
   // records silence (-1) or the number of completed recursions.
-  auto &entry = dest[restart ? ch
-                             : fit_index(ch, start + k, gridDim.y, units, mode,
-                                         start != 0 || gridDim.z > 1)];
+  auto &entry =
+      dest[restart ? ch
+                   : fit_index(ch, start + k, gridDim.y, units, mode, full)];
   double *out = entry.r;
 
   double error = r[0], cur[8] = {};
@@ -149,39 +191,51 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
 constexpr unsigned rejected = 1023;
 __device__ inline unsigned nbits(unsigned v) { return v ? 32 - __clz(v) : 0; }
 __device__ inline unsigned fold(int v) { return unsigned(v ^ (v >> 31)); }
-template <int book, int N, int stride>
-__device__ inline void sweep(const int *row, unsigned w, unsigned &best) {
-  const unsigned shortest = book == 1 ? 3 : book == 2 ? 2 : 1;
-  for (unsigned i = 0; i < 5 && w <= 24 && (w + shortest) * N < (best & 1023);
-       ++i, ++w) {
-    unsigned cost = N * w;
-#pragma unroll 8
-    for (int k = 0; k < N; k++) {
-      int x = row[k * stride];
-      unsigned v = fold(x);
-      if (book == 1)
-        cost += max(3u, 1 + (v >> w));
-      if (book == 2)
-        cost += 2 + (v >> w);
-      if (book == 3) {
-        unsigned m = w ? (v + ((1u << w) >> 1)) >> w : unsigned(abs(x));
-        cost += 1 + m + (m != 0);
-      }
-    }
-    if (cost < (best & 1023))
-      best = cost | (w << 10) | (book << 15);
-  }
+// A strict improvement over raw requires w + shortest < width.
+// For k=nbits(span), the first admissible w is at least k-4,
+// k-3 and k-3 respectively, so 2, 2 and 3 trials suffice.
+// A single walk over the residuals preserves the CPU tie order.
+__device__ inline void consider(unsigned &best, unsigned cost, unsigned w,
+                                unsigned book) {
+  if (cost < (best & 1023))
+    best = cost | (w << 10) | (book << 15);
 }
 template <int N = 40, int stride = 64>
 __device__ inline unsigned price(const int *row, int lo, int hi) {
-  // The caller has already checked signed 24-bit range.
   unsigned span = max(-lo, hi + 1) - 1;
   unsigned width = (lo == 0 && hi == 0) ? 0 : nbits(span) + 1;
   unsigned best = width * N | (width << 10);
-  sweep<1, N, stride>(row, nbits(span / 9), best);
-  sweep<2, N, stride>(row, nbits(span >> 3), best);
-  sweep<3, N, stride>(
-      row, (lo >= -7 && hi <= 7) ? 0 : nbits((2 * span + 1) / 15), best);
+  if (width <= 1)
+    return best;
+  // For book 3, w=0 uses abs(x). For positive w, round the folded
+  // value to nearest by adding half a unit before the shift.
+  unsigned a = nbits(span / 9), b = nbits(span >> 3);
+  unsigned c = lo >= -7 && hi <= 7 ? 0 : nbits((2 * span + 1) / 15);
+  unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, c0 = 0, c1 = 0, c2 = 0;
+#pragma unroll 4
+  for (int k = 0; k < N; k++) {
+    int x = row[k * stride];
+    unsigned v = fold(x);
+    unsigned u = v >> a;
+    a0 += max(3u, 1 + u);
+    a1 += max(3u, 1 + (u >> 1));
+    unsigned z = v >> b;
+    b0 += z;
+    b1 += z >> 1;
+    unsigned h = v >> c;
+    unsigned m = c ? (v + ((1u << c) >> 1)) >> c : unsigned(abs(x));
+    unsigned n = (h + 1) >> 1, p = (h + 2) >> 2;
+    c0 += m + (m != 0);
+    c1 += n + (n != 0);
+    c2 += p + (p != 0);
+  }
+  consider(best, a0 + a * N, a, 1);
+  consider(best, a1 + (a + 1) * N, a + 1, 1);
+  consider(best, b0 + (b + 2) * N, b, 2);
+  consider(best, b1 + (b + 3) * N, b + 1, 2);
+  consider(best, c0 + (c + 1) * N, c, 3);
+  consider(best, c1 + (c + 2) * N, c + 1, 3);
+  consider(best, c2 + (c + 3) * N, c + 2, 3);
   return best;
 }
 template <int N = 40, int stride = 64>
@@ -304,21 +358,25 @@ __device__ inline unsigned design(const Fit &fit, int mode, int taps, int id,
 }
 // One thread per order. A block has 8 groups with one shared row of 40
 // samples per lane. Only the price and the required precision leave VRAM.
-__global__ void score(Plan *plans, const int *data, const double *win,
-                      Fit *fits, int units, int start, int length) {
+__global__ void score(Forecast *plans, const int *data, const double *win,
+                      Fit *fits, int units, int start, int length,
+                      int pair_width) {
   __shared__ int rows[40 * 64];
   int lane = threadIdx.x, k = blockIdx.x * 8 + (lane >> 3);
-  if (k >= length)
-    return;
   int ch = blockIdx.y;
+  const bool full = start != 0 || gridDim.z > 1;
+  if (!pending_fit(ch, k, start, length, pair_width))
+    return;
+
   const int *base = data + ch * (513 + units * 40);
   int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   const int *x = base + 1 + 512 + (start + k) * 40;
-  Fit &fit = fits[fit_index(ch, start + k, gridDim.y, units, mode,
-                            start != 0 || gridDim.z > 1)];
+  Fit &fit = fits[fit_index(ch, start + k, gridDim.y, units, mode, full)];
   int *row = rows + lane;
   int id = lane & 7;
-  if (id == 0) {
+  // Store every raw price in the mode-zero slot, even if a single
+  // inherited mode was fitted. The other planes only write orders.
+  if (id == 0 && blockIdx.z == 0) {
     int lo = x[0], hi = x[0];
 #pragma unroll 8
     for (int i = 0; i < 40; i++) {
@@ -327,19 +385,30 @@ __global__ void score(Plan *plans, const int *data, const double *win,
       lo = min(lo, v);
       hi = max(hi, v);
     }
-    fit.plain = (lo < -8388608 || hi > 8388607) ? rejected : price(row, lo, hi);
+    Fit &unfiltered = fits[fit_index(ch, start + k, gridDim.y, units, 0, full)];
+    unfiltered.plain =
+        (lo < -8388608 || hi > 8388607) ? rejected : price(row, lo, hi);
   }
   fit.order[id] = 0;
-  if (plans)
-    plans[(&fit - fits) * 8 + id] = Plan{};
+  auto &cache = plans[(&fit - fits) * 8 + id];
+  cache.natural = {};
   int taps = mode == 0 ? 0 : mode == 1 ? 1 : 2;
   if (id + taps >= 8 || fit.r[0] < 0)
     return;
+  Plan natural{};
   fit.order[id] = design(fit, mode, taps, id, win, x,
                          mode == 0   ? 15
                          : mode == 1 ? 14
                                      : 13,
-                         plans ? plans + (&fit - fits) * 8 + id : nullptr, row);
+                         &natural, row);
+  cache.natural.save(natural);
+  // A winner often constrains subsequent orders to 12 fractional bits.
+  // Compute this case before the serial walk. All other caps stay exact.
+  if (taps && natural.shift > 12) {
+    Plan limited{};
+    cache.bits = design(fit, mode, taps, id, win, x, 12, &limited, row);
+    cache.limited.save(limited);
+  }
 }
 // Compare the five possible paths before the encoder knows which one wins.
 // Each 16-lane group propagates one exact history; no CPU decision between
@@ -360,7 +429,7 @@ __device__ inline unsigned least(unsigned value) {
 }
 template <bool trial, bool full>
 __global__ void histories(const int *data, const double *win, Fit *fits,
-                          const Plan *plans, int units, const Fit *seed,
+                          const Forecast *plans, int units, const Fit *seed,
                           unsigned *costs, Pick *picks, int width) {
   __shared__ int rows[40 * 16];
   const int lane = threadIdx.x, id = lane & 15;
@@ -393,7 +462,8 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
     int idx = fit_index(ch, k, gridDim.x, units, mode, full);
     Fit &f = fits[idx];
     const int *x = pcm + 40 * k + (restart ? 8 : 0);
-    if (f.plain == rejected)
+    unsigned raw = fits[fit_index(ch, k, gridDim.x, units, 0, full)].plain;
+    if (raw == rejected)
       return;
     if (restart) {
       prev = x[-1];
@@ -404,7 +474,7 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
     int p = prev, o = older, shift = 0;
     bool miss = false;
     if (id == 9) {
-      unsigned plain = f.plain;
+      unsigned plain = raw;
       if (restart) {
         int lo = x[0], hi = x[0];
         for (int i = 0; i < 32; ++i) {
@@ -431,9 +501,13 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
                                              : 13,
                                  &plan, row);
       } else {
-        plan = plans[idx * 8 + id];
+        auto &cache = plans[idx * 8 + id];
+        plan = cache.natural.load();
         fresh = f.order[id];
-        if (cap && plan.shift > cap)
+        if (cap == 12 && plan.shift > 12) {
+          plan = cache.limited.load();
+          fresh = cache.bits;
+        } else if (cap && plan.shift > cap)
           fresh = design<40, 16>(f, mode, taps, id, win, x, cap, &plan, row);
       }
       shift = plan.shift;
@@ -529,15 +603,17 @@ __global__ void choose(int *data, const unsigned *costs, int units,
   }
   data[ch * (513 + units * 40)] = chosen;
 }
-static bool prepare(Lpc *c, int units, int start, int length, int modes) {
+static bool prepare(Lpc *c, int units, int start, int length, int modes,
+                    int paired = 0) {
+  int span = length + (paired ? start : 0);
   if (!length)
     return true;
   lags<false>
-      <<<dim3((length + 31) / 32, c->channels, modes), 32, 0, c->io.stream>>>(
-          c->data, c->win, c->dest, units, start, length);
+      <<<dim3((span + 31) / 32, c->channels, modes), 32, 0, c->io.stream>>>(
+          c->data, c->win, c->dest, units, start, length, paired);
   CHECK(hipGetLastError());
-  score<<<dim3((length + 7) / 8, c->channels, modes), 64, 0, c->io.stream>>>(
-      c->plans, c->data, c->win, c->dest, units, start, length);
+  score<<<dim3((span + 7) / 8, c->channels, modes), 64, 0, c->io.stream>>>(
+      c->plans, c->data, c->win, c->dest, units, start, length, paired);
   CHECK(hipGetLastError());
   return true;
 }
@@ -765,7 +841,7 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
 // The first interval has full headers and histories. Later planes
 // reuse the last 512 samples of the previous interval on the same lane.
 // The plan workspace is idle until score() runs on this stream.
-static_assert(capacity_per_channel * 8 * sizeof(Plan) >=
+static_assert(capacity_per_channel * 8 * sizeof(Forecast) >=
               (513 + 128 * 40) * sizeof(int));
 __global__ void expand_planes(const int *src, int *dst, int width) {
   constexpr int samples = 128 * 40, stride = samples + 513;
@@ -792,7 +868,8 @@ static bool kernels(Lpc *c, int units, int modes) {
   }
   CHECK(hipMemsetAsync(c->costs, 0, n * modes * 2 * sizeof(unsigned), stream));
   if (modes > 1) {
-    if (!prepare(c, units, 0, 44, modes))
+    int paired = modes == 2 && n > c->layout.channels ? c->layout.channels : 0;
+    if (!prepare(c, units, 0, 44, modes, paired))
       return false;
     histories<true, true><<<dim3(n, modes), 16, 0, stream>>>(
         c->data, c->win, c->dest, c->plans, units, c->seed, c->costs, c->picks,
@@ -801,12 +878,11 @@ static bool kernels(Lpc *c, int units, int modes) {
     choose<<<(n + 63) / 64, 64, 0, stream>>>(c->data, c->costs, units, n, modes,
                                              c->layout.channels);
     CHECK(hipGetLastError());
-    if (!prepare(c, units, 44, units - 44, 1))
+    if (!prepare(c, units, 44, units - 44, 1, paired))
       return false;
   } else if (!prepare(c, units, 0, units, 1))
     return false;
-  lags<true>
-      <<<(n + 31) / 32, 32, 0, stream>>>(c->data, c->win, c->seed, units, 0, n);
+  lags<true><<<n, 1, 0, stream>>>(c->data, c->win, c->seed, units, 0, n, 0);
   CHECK(hipGetLastError());
   if (modes > 1)
     histories<false, true>
@@ -874,8 +950,8 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipMalloc(&c->data, a));
   CHECK(hipMalloc(&c->dest, b));
   CHECK(hipMalloc(&c->picks, channels * 128 * sizeof(Pick)));
-  CHECK(
-      hipMalloc(&c->plans, channels * capacity_per_channel * 8 * sizeof(Plan)));
+  CHECK(hipMalloc(&c->plans,
+                  channels * capacity_per_channel * 8 * sizeof(Forecast)));
   CHECK(hipMalloc(&c->seed, channels * sizeof(Fit)));
   CHECK(hipMalloc(&c->costs, channels * 5 * 2 * sizeof(unsigned)));
   CHECK(hipMalloc(&c->win, (1104 + 14 * 552) * sizeof(double)));
