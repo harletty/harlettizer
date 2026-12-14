@@ -331,6 +331,15 @@ enum Framing {
     Matroska(Muxer),
 }
 
+/// Prefix OBUs and trim fields live until the group's packets return.
+/// Store already serialised positions so no input borrows cross a push.
+#[derive(Default)]
+struct Pending {
+    prefix: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
 /// Writes one IA sequence to `out`.
 pub struct Writer<W: Write + Seek> {
     out: W,
@@ -355,6 +364,8 @@ pub struct Writer<W: Write + Seek> {
     /// One flag an element, for checking a unit's blocks.
     seen: Vec<bool>,
     units: u64,
+    written: u64,
+    pending: Vec<Pending>,
     /// Samples the last unit trims off its end.
     end_trim: usize,
     /// Whether the substreams are closed: a unit trimmed at its end has
@@ -460,6 +471,8 @@ impl<W: Write + Seek> Writer<W> {
             placed: vec![None; elements],
             seen: vec![false; elements],
             units: 0,
+            written: 0,
+            pending: Vec::new(),
             end_trim: 0,
             ended: false,
         })
@@ -481,7 +494,28 @@ impl<W: Write + Seek> Writer<W> {
     /// nothing more, and do not finish it. On one thread the substreams after
     /// the one that failed have not coded that unit; on threads, those of the
     /// other shares have, so a stateful codec's state differs from there on.
-    pub fn with_threads(mut self, threads: usize) -> Self {
+    pub fn with_threads(self, threads: usize) -> Self {
+        self.with_opus_batch(threads, 1)
+    }
+
+    /// Like [Self::with_threads], but optionally buffer up to two groups of
+    /// Opus units for offline encoding. Pass 1 for synchronous
+    /// pushes. Other codecs and single-threaded encoding stay synchronous.
+    ///
+    /// For larger groups, a push may return before its unit is written.
+    /// Errors surface in output order on a later push, drain or finish.
+    /// Call [Self::drain] before reporting an upstream error. A writer
+    /// that returned an error is spent. Dropping it discards pending units.
+    ///
+    /// # Panics
+    /// Panics if `batch` is outside 1..=16.
+    pub fn with_opus_batch(mut self, threads: usize, batch: usize) -> Self {
+        assert!((1..=16).contains(&batch));
+        let depth = if matches!(self.config.codec, Codec::Opus { .. }) {
+            batch
+        } else {
+            1
+        };
         let hands = threads.min(self.substreams.len());
         let coding = std::mem::replace(&mut self.coding, Coding::Here(Coder::Lpcm));
         self.coding = match coding {
@@ -492,8 +526,14 @@ impl<W: Write + Seek> Writer<W> {
                     hands,
                     self.config.frame,
                     self.config.bits,
+                    depth,
                 ) {
-                    Ok(crew) => Coding::Crew(crew),
+                    Ok(crew) => {
+                        if depth > 1 {
+                            self.pending.resize_with(2 * depth, Pending::default);
+                        }
+                        Coding::Crew(crew)
+                    }
                     Err(coder) => Coding::Here(*coder),
                 }
             }
@@ -512,7 +552,7 @@ impl<W: Write + Seek> Writer<W> {
         self.config.frame
     }
 
-    /// Temporal units written so far.
+    /// Temporal units accepted so far, including buffered Opus units.
     pub fn units(&self) -> u64 {
         self.units
     }
@@ -652,7 +692,6 @@ impl<W: Write + Seek> Writer<W> {
     /// and `end` off its end.
     fn write_unit(&mut self, start: usize, end: usize, blocks: &[PositionBlock]) -> io::Result<()> {
         let frame = self.config.frame;
-        let trim = (start > 0 || end > 0).then_some((end as u32, start as u32));
         // Every unit places every object a block has ever placed, once, for
         // exactly the unit: see the module note.
         self.seen.fill(false);
@@ -704,9 +743,57 @@ impl<W: Write + Seek> Writer<W> {
             );
             put_obu(&mut self.unit, ObuType::ParameterBlock, None, &self.payload);
         }
-        if let Coding::Crew(crew) = &mut self.coding {
-            crew.code(&self.channels, self.units);
+        let ready = match &mut self.coding {
+            Coding::Crew(crew) => crew.code(&self.channels, self.units),
+            Coding::Here(_) => 1,
+        };
+        if self.pending.is_empty() {
+            self.emit(0, start, end)?;
+        } else {
+            debug_assert!(self.units - self.written < self.pending.len() as u64);
+            let slot = (self.units % self.pending.len() as u64) as usize;
+            let pending = &mut self.pending[slot];
+            std::mem::swap(&mut self.unit, &mut pending.prefix);
+            pending.start = start;
+            pending.end = end;
         }
+        self.units += 1;
+        if end > 0 {
+            self.end_trim = end;
+            self.ended = true;
+        }
+        if !self.pending.is_empty() {
+            self.emit_group(ready)?;
+        }
+        Ok(())
+    }
+
+    /// Write every accepted unit without inserting a codec flush or
+    /// closing the sequence. A subsequent push starts a fresh group.
+    pub fn drain(&mut self) -> io::Result<()> {
+        while self.written < self.units {
+            let Coding::Crew(crew) = &mut self.coding else {
+                unreachable!()
+            };
+            let ready = crew.advance();
+            self.emit_group(ready)?;
+        }
+        Ok(())
+    }
+
+    fn emit_group(&mut self, count: usize) -> io::Result<()> {
+        for frame in 0..count {
+            let slot = (self.written % self.pending.len() as u64) as usize;
+            let pending = &mut self.pending[slot];
+            std::mem::swap(&mut self.unit, &mut pending.prefix);
+            let (start, end) = (pending.start, pending.end);
+            self.emit(frame, start, end)?;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, frame: usize, start: usize, end: usize) -> io::Result<()> {
+        let trim = (start > 0 || end > 0).then_some((end as u32, start as u32));
         for (substream, coded) in self.substreams.iter().enumerate() {
             self.payload.clear();
             // Past the eighteen ids a frame's type can carry, the id leads
@@ -721,12 +808,14 @@ impl<W: Write + Seek> Writer<W> {
                         coder,
                         substream,
                         &slices[..count],
-                        self.units,
+                        self.written,
                         self.config.bits,
                         &mut self.payload,
                     )?;
                 }
-                Coding::Crew(crew) => self.payload.extend_from_slice(crew.coded(substream)?),
+                Coding::Crew(crew) => self
+                    .payload
+                    .extend_from_slice(crew.coded(frame, substream)?),
             }
             let kind = if substream > 17 {
                 ObuType::AudioFrame
@@ -737,13 +826,11 @@ impl<W: Write + Seek> Writer<W> {
         }
         match &mut self.framing {
             Framing::Standalone => self.out.write_all(&self.unit)?,
-            Framing::Matroska(muxer) => muxer.block(&mut self.out, self.units, &self.unit, end)?,
+            Framing::Matroska(muxer) => {
+                muxer.block(&mut self.out, self.written, &self.unit, end)?
+            }
         }
-        self.units += 1;
-        if end > 0 {
-            self.end_trim = end;
-            self.ended = true;
-        }
+        self.written += 1;
         Ok(())
     }
 
@@ -767,6 +854,7 @@ impl<W: Write + Seek> Writer<W> {
         if !self.ended && self.units > 0 && self.delay > 0 {
             self.write_flush_unit(self.config.frame - self.delay, &[])?;
         }
+        self.drain()?;
         if let Framing::Matroska(muxer) = &mut self.framing {
             let coded = self.units * self.config.frame as u64;
             let presented = coded.saturating_sub((self.delay + self.end_trim) as u64);
@@ -1765,7 +1853,7 @@ mod tests {
                 for (last, flushed) in endings {
                     let samples = programme(width, 5 * frame + last);
                     for matroska in [false, true] {
-                        let write = |threads: usize| {
+                        let write = |threads: usize, depth: usize| {
                             let config = Config {
                                 elements: elements.clone(),
                                 frame,
@@ -1777,7 +1865,11 @@ mod tests {
                             } else {
                                 Writer::new(out, config)
                             };
-                            let mut writer = writer.unwrap().with_threads(threads);
+                            let mut writer = if depth == 1 {
+                                writer.unwrap().with_threads(threads)
+                            } else {
+                                writer.unwrap().with_opus_batch(threads, depth)
+                            };
                             assert_eq!(
                                 writer.threaded(),
                                 threads > 1 && codec != Codec::Lpcm,
@@ -1803,14 +1895,22 @@ mod tests {
                             }
                             writer.finish([loudness; 2]).unwrap().into_inner()
                         };
-                        let alone = write(1);
+                        let alone = write(1, 1);
                         if !matroska {
                             let units = obus(&alone).iter().filter(|o| o.0 == 4).count();
                             assert_eq!(units, 6 + usize::from(opus && flushed), "{codec:?}");
                         }
+                        if opus {
+                            for depth in [2, 3, 4, 8, 16] {
+                                assert!(
+                                    write(3, depth) == alone,
+                                    "batch {depth}, {width} channels, ending {last}, Matroska {matroska}"
+                                );
+                            }
+                        }
                         for threads in [2, 3, 7, 64] {
                             assert!(
-                                write(threads) == alone,
+                                write(threads, 1) == alone,
                                 "{codec:?}, {width} channels, ending {last}, Matroska \
                                  {matroska}: {threads} threads"
                             );
@@ -1818,6 +1918,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn draining_partial_groups_preserves_state_and_can_resume() {
+        let config = Config {
+            frame: 480,
+            ..config(Codec::Opus { bitrate: 96_000 })
+        };
+        let pcm = programme(12, 31 * 480 + 419);
+        let loudness = Loudness {
+            integrated: -15.0,
+            digital_peak: -3.0,
+            true_peak: -2.0,
+        };
+        let encode = |depth| {
+            let mut writer = Writer::new(Cursor::new(Vec::new()), config.clone())
+                .unwrap()
+                .with_opus_batch(3, depth);
+            writer.drain().unwrap();
+            for (i, samples) in pcm.chunks(480 * 12).enumerate() {
+                writer.push(samples, &[]).unwrap();
+                if matches!(i, 0 | 4 | 12 | 23 | 31) {
+                    writer.drain().unwrap();
+                    writer.drain().unwrap();
+                    assert_eq!(writer.units(), writer.written);
+                }
+            }
+            writer.finish([loudness; 2]).unwrap().into_inner()
+        };
+        let reference = encode(1);
+        for depth in [2, 4, 7, 16] {
+            assert!(reference == encode(depth));
         }
     }
 

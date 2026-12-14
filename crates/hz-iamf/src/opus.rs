@@ -27,7 +27,7 @@ const MAX_FRAME: usize = 2880;
 
 /// The largest packet libopus will write, per its own documentation's
 /// recommendation for a buffer.
-const MAX_PACKET: usize = 4000;
+pub(crate) const MAX_PACKET: usize = 4000;
 
 // The subset of `opus_defines.h` this uses.
 const OPUS_OK: c_int = 0;

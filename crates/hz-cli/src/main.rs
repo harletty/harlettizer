@@ -465,6 +465,11 @@ enum Command {
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
 
+        /// Opus only. Group 1 to 16 temporal units per worker dispatch.
+        /// Values above 1 buffer up to two groups before writing.
+        #[arg(long, value_name = "UNITS", value_parser = clap::value_parser!(u8).range(1..=16))]
+        opus_batch: Option<u8>,
+
         /// Samples per channel in one temporal unit. The default gives
         /// 20 ms at 48 kHz. For FLAC this sets the block size (up to 4608).
         /// Use 4096 for the previous lossless default. Opus accepts 480,
@@ -991,6 +996,7 @@ fn main() -> ExitCode {
             codec,
             bits,
             bitrate,
+            opus_batch,
             frame_size,
             headphones,
             objects,
@@ -1006,6 +1012,10 @@ fn main() -> ExitCode {
                 ("opus", rate) => Ok(hz_iamf::Codec::Opus {
                     bitrate: rate.unwrap_or(iamf::OPUS_BITRATE) * 1000,
                 }),
+                _ if opus_batch.is_some() => Err(hz_core::Error::unsupported(
+                    &input,
+                    "--opus-batch requires --codec opus",
+                )),
                 (_, Some(_)) => Err(hz_core::Error::unsupported(
                     &input,
                     "--bitrate with a lossless codec; it is for opus",
@@ -1049,6 +1059,7 @@ fn main() -> ExitCode {
             let mixing = mixing.mixing(&input);
             codec.and_then(|codec| {
                 iamf::run(iamf::Config {
+                    opus_batch: usize::from(opus_batch.unwrap_or(1)),
                     input,
                     out,
                     frames,
