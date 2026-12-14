@@ -466,6 +466,27 @@ impl Synthesis {
     }
 }
 
+#[cfg(hz_gpu)]
+pub(crate) fn gpu_tables() -> Vec<f32> {
+    let t = tables();
+    let mut out = Vec::with_capacity(1472);
+    for &(a, b) in t
+        .inverse_alpha
+        .iter()
+        .chain(&t.inverse_beta)
+        .chain(&t.unpack)
+        .chain(&t.twiddles)
+    {
+        out.extend([a, b]);
+    }
+    out.extend(PROTOTYPE);
+    for &(a, b) in t.pack.iter().chain(&t.alpha).chain(&t.beta) {
+        out.extend([a, b]);
+    }
+    assert_eq!(out.len(), 1472);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{Coded, History, filter, frame};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+unsafe extern "C" {
+    fn lpc_new(
+        p: *mut *mut c_void,
+        ch: i32,
+        w: *const f64,
+        layout: *const i32,
+        books: *const u32,
+    ) -> bool;
+    fn lpc_start(p: *mut c_void, n: i32, input: *const i32, ch: i32) -> bool;
+
+    fn lpc_trials(p: *mut c_void, n: i32, data: *const i32, ch: i32) -> bool;
+
+    fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
+    fn lpc_free(p: *mut c_void);
+}
+#[derive(Debug)]
+pub(super) struct Slot {
+    p: *mut c_void,
+    channels: usize,
+    units: usize,
+    count: usize,
+    wait: Duration,
+    trials: usize,
+    paths: usize,
+    blocked: usize,
+    retries: usize,
+    peak: usize,
+    verify: bool,
+    full: bool,
+    submissions: usize,
+    inputs: Vec<i32>,
+    batch: usize,
+    sent: bool,
+    view: *const u32,
+    left: usize,
+    layout: Coded,
+    returned: usize,
+    entropy: usize,
+    packed: usize,
+    misses: usize,
+}
+// SAFETY: handles move with their unique owner, protected by a Mutex.
+// All GPU work refers only to the slot's own device and pinned storage.
+unsafe impl Send for Slot {}
+impl Slot {
+    // False means the producer may do useful work on another interval.
+    // The pinned view is cached for all later consumers of this batch.
+    fn ready(&mut self, wait: bool) -> bool {
+        if !self.view.is_null() {
+            return true;
+        }
+        if !self.sent {
+            if !wait {
+                return false;
+            }
+            self.submit();
+        }
+        let mut ptr = std::ptr::null();
+        let mut blocked = false;
+        let now = Instant::now();
+        assert!(unsafe { lpc_view(self.p, &mut ptr, &mut blocked, wait) });
+        self.wait += now.elapsed();
+        if blocked && !wait {
+            self.retries += 1;
+            return false;
+        }
+        self.blocked += usize::from(blocked);
+        self.submissions += 1;
+        assert!(!ptr.is_null());
+        self.view = ptr;
+        true
+    }
+
+    fn submit(&mut self) {
+        if !self.sent && self.batch > 0 {
+            let lanes = self.batch * self.channels;
+            assert_eq!(self.inputs.len(), lanes * (513 + 40 * self.units));
+            assert!(unsafe {
+                let start = if self.full { lpc_trials } else { lpc_start };
+                start(
+                    self.p,
+                    self.units as i32,
+                    self.inputs.as_ptr(),
+                    lanes as i32,
+                )
+            });
+            self.inputs.clear();
+            self.sent = true;
+        }
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        unsafe { lpc_free(self.p) };
+        if self.count == 0 || !self.verify {
+            return;
+        }
+        eprintln!(
+            "HIP MLP units={} trials={} submissions={} blocked={} wait={:?} paths={} retries={} peak={} returned={} entropy={} packed={} misses={}",
+            self.count,
+            self.trials,
+            self.submissions,
+            self.blocked,
+            self.wait,
+            self.paths,
+            self.retries,
+            self.peak,
+            self.returned,
+            self.entropy,
+            self.packed,
+            self.misses
+        );
+    }
+}
+#[derive(Debug)]
+pub(super) struct Pending(Arc<Mutex<Slot>>, bool, Option<Vec<Vec<i32>>>, usize);
+#[derive(Debug)]
+pub(super) struct Pool {
+    slots: Vec<Arc<Mutex<Slot>>>,
+    next: usize,
+    limit: usize,
+    lead: usize,
+    verify: bool,
+
+    fitted: Option<Vec<Vec<i32>>>,
+}
+impl Pool {
+    pub fn new(ch: usize, coded: Coded, verify: bool) -> Option<Self> {
+        let width = coded.frame_size;
+        if width != 40 || !(1..=64).contains(&ch) {
+            return None;
+        }
+        let mut w = vec![0.0; 1104 + 14 * 552];
+        // The first interval has no previous PCM. Its first fit spans
+        // 32 samples and subsequent fits grow up to the 552 sample window.
+        for (k, window) in w[1104..].chunks_exact_mut(552).enumerate() {
+            let n = if k == 0 { 32 } else { 40 * k };
+            let centre = (n as f64 - 1.0) / 2.0;
+            for (i, v) in window[..n].iter_mut().enumerate() {
+                let pos = (i as f64 - centre) / (centre + 1.0);
+                *v = 1.0 - pos * pos;
+            }
+        }
+        for (i, v) in w[560..1104].iter_mut().enumerate() {
+            let pos = (i as f64 - 271.5) / 272.5;
+            *v = 1.0 - pos * pos;
+        }
+        for (i, v) in w[..552].iter_mut().enumerate() {
+            let pos = (i as f64 - 275.5) / 276.5;
+            *v = 1.0 - pos * pos;
+        }
+        for (i, taps) in filter::SECOND_FILTERS.iter().enumerate() {
+            w[552 + 2 * i..552 + 2 * i + taps.len()].copy_from_slice(taps);
+        }
+        let lead: usize = 36;
+        let limit: usize = 12;
+        // A rolling group can straddle the oldest and newest intervals.
+        // Reserve two extra large slots for a split batch and the final drain.
+        let groups = (lead + 1).div_ceil(limit).saturating_add(2).min(lead + 2);
+        // The channel ranges must partition the plane, in wire order.
+        let mut layout = [0i32; 6];
+        layout[0] = ch as i32;
+        layout[1] = coded.substreams as i32;
+        let mut used = 0;
+        for (i, r) in coded.ranges[..coded.substreams].iter().enumerate() {
+            if r.first != used || r.last < used || r.last >= ch {
+                return None;
+            }
+            used = r.last + 1;
+            layout[i + 2] = used as i32;
+        }
+        if used != ch {
+            return None;
+        }
+
+        let mut books = [0u32; 54];
+        for (i, n) in [18, 16, 15].into_iter().enumerate() {
+            for j in 0..n {
+                let (code, bits) = crate::huffman::code(i as u8 + 1, j);
+                books[18 * i + j] = (1 << bits) | code;
+            }
+        }
+        let create = |_| {
+            let mut p = std::ptr::null_mut();
+            if !unsafe {
+                lpc_new(
+                    &mut p,
+                    (ch * limit) as i32,
+                    w.as_ptr(),
+                    layout.as_ptr(),
+                    books.as_ptr(),
+                )
+            } {
+                unsafe { lpc_free(p) };
+
+                return None;
+            }
+            Some(Arc::new(Mutex::new(Slot {
+                p,
+                channels: ch,
+                units: 0,
+                count: 0,
+                wait: Duration::ZERO,
+                trials: 0,
+                blocked: 0,
+                retries: 0,
+                peak: 0,
+                verify,
+                full: false,
+                paths: 0,
+                submissions: 0,
+                batch: 0,
+                left: 0,
+                layout: coded,
+                returned: 0,
+                entropy: 0,
+                packed: 0,
+                misses: 0,
+                sent: false,
+                view: std::ptr::null(),
+                inputs: Vec::new(),
+            })))
+        };
+        let slots = (0..groups).map(create).collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            slots,
+            next: 0,
+            limit,
+            lead,
+            verify,
+            fitted: None,
+        })
+    }
+    pub fn flush(&self) {
+        self.slots[self.next].lock().unwrap().submit();
+    }
+    pub fn threshold(&self) -> usize {
+        (self.limit * 2).min(self.lead())
+    }
+    pub fn lead(&self) -> usize {
+        self.lead
+    }
+    pub fn defer(&mut self, hist: Vec<Vec<i32>>, units: usize) {
+        const _: () = assert!(
+            filter::TRIAL_BLOCKS == 44 && filter::TRIAL_SIZE == 40 && filter::FIT_CONTEXT == 512
+        );
+        assert!(self.fitted.is_none() && (44..=128).contains(&units));
+        assert!(hist.iter().all(|v| v.len() == 2272));
+        self.fitted = Some(hist);
+    }
+    pub fn start(
+        &mut self,
+        n: usize,
+        past: &[History],
+        planes: &[Vec<i32>],
+        modes: &mut [Option<usize>],
+    ) -> Option<Pending> {
+        if !(1..=128).contains(&n) || past.iter().any(|h| (1..512).contains(&h.window().len())) {
+            return None;
+        }
+        // A batch occupies a slot until all its consumers have finished.
+        // An abrupt series of effort changes can fragment the batches.
+        // Never overwrite in-flight storage in that case.
+        let full = self.fitted.is_some();
+        let mut available = false;
+        for _ in 0..self.slots.len() {
+            let mut slot = self.slots[self.next].lock().unwrap();
+            if slot.batch > 0 && (slot.units != n || slot.full != full) {
+                slot.submit();
+            }
+            if !slot.sent {
+                available = true;
+                break;
+            }
+            self.next = (self.next + 1) % self.slots.len();
+        }
+        if !available {
+            if let Some(history) = self.fitted.take() {
+                for (mode, plane) in modes.iter_mut().zip(history) {
+                    *mode = filter::pick_second(&plane, None, filter::Effort::Full, 0);
+                }
+            }
+            eprintln!("HIP MLP fragmented batch, CPU fallback");
+            return None;
+        }
+        let selected = &self.slots[self.next];
+        let mut slot = selected.lock().unwrap();
+        assert!(!slot.sent && (slot.units == 0 || slot.units == n));
+        slot.units = n;
+        let history = self.fitted.take();
+        slot.full = full;
+        assert_eq!(planes.len(), slot.channels);
+        if let Some(hist) = &history {
+            assert_eq!(hist.len(), slot.channels);
+            for (plane, data) in hist.iter().zip(planes) {
+                slot.inputs.push(0);
+                slot.inputs.extend_from_slice(plane);
+                slot.inputs.extend_from_slice(&data[44 * 40..n * 40]);
+            }
+        } else {
+            for i in 0..slot.channels {
+                let past = past[i].window();
+                let mode = modes[i].map_or(0, |x| x + 1);
+                assert!(mode <= 4);
+                if past.is_empty() {
+                    assert_eq!(mode, 0);
+                    slot.inputs.push(8);
+                    let size = slot.inputs.len() + 512;
+                    slot.inputs.resize(size, 0);
+                } else {
+                    slot.inputs.push(mode as i32);
+                    slot.inputs.extend_from_slice(&past[past.len() - 512..]);
+                }
+                slot.inputs.extend_from_slice(&planes[i][..n * 40]);
+            }
+        }
+        let index = slot.batch;
+        slot.batch += 1;
+        slot.left += 1;
+        // Single-mode batches have little lookahead in fast mode. Submit
+        // immediately so the GPU can overlap the next input interval.
+        let limit = if full { self.limit } else { 1 };
+        if slot.batch == limit || n < 128 {
+            slot.submit();
+            self.next = (self.next + 1) % self.slots.len();
+        }
+        Some(Pending(Arc::clone(selected), self.verify, history, index))
+    }
+}
+impl Pending {
+    pub fn ready(&self, depth: usize) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        let ready = slot.ready(false);
+        slot.peak = slot.peak.max(depth + usize::from(!ready));
+        ready
+    }
+    pub fn inherit(&self, modes: &mut [Option<usize>]) {
+        if let Some(hist) = &self.2 {
+            for (mode, plane) in modes.iter_mut().zip(hist) {
+                *mode = filter::pick_second(plane, None, filter::Effort::Full, 0);
+            }
+        }
+    }
+    pub fn collect(
+        self,
+        modes: &mut [Option<usize>],
+        threads: &super::Threads,
+    ) -> Option<(Vec<filter::Pick>, frame::Payload)> {
+        let mut slot = self.0.lock().unwrap();
+        let n = slot.units;
+        let channels = slot.channels;
+        assert_eq!(modes.len(), channels);
+        slot.ready(true);
+        // A single completion check covers all members. The final member
+        // releases the view; the slot cannot be reused until then.
+        let offset = self.3 * channels;
+        slot.count += n;
+        let mut output = vec![filter::Pick::default(); channels * n];
+        let coded = slot.layout;
+        let payload = slot.read_packets(coded, offset, &mut output, self.1);
+        if payload.is_none() {
+            // Reject the whole interleaved interval and all its mode choices.
+            output.fill(filter::Pick::default());
+            slot.misses += 1;
+        }
+        if let Some(history) = self.2 {
+            slot.trials += 1;
+            slot.paths += output
+                .chunks_exact(n)
+                .map(|p| p[..5].iter().filter(|x| x.trial != 0).count())
+                .sum::<usize>();
+            let reference = if self.1 {
+                let order: Vec<usize> = (0..channels * 5).collect();
+                threads.longest_first(&order, |&i| {
+                    filter::trial(&history[i / 5], (i % 5).checked_sub(1))
+                })
+            } else {
+                Vec::new()
+            };
+            for (ch, mode) in modes.iter_mut().enumerate() {
+                let picks = &output[ch * n..(ch + 1) * n];
+                if let Some(m) = picks[0].mode() {
+                    *mode = m.checked_sub(1);
+                } else {
+                    *mode = filter::pick_second(&history[ch], None, filter::Effort::Full, 0);
+                }
+                if self.1 {
+                    let costs = &reference[ch * 5..ch * 5 + 5];
+                    for i in 0..5 {
+                        if picks[i].trial > 0 {
+                            assert_eq!(
+                                picks[i].trial as usize,
+                                costs[i] + 1,
+                                "trial mode {i} ch {ch}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        *mode,
+                        filter::cheapest_second(&[0, 1, 2, 3], costs),
+                        "mode ch {ch}"
+                    );
+                }
+            }
+        }
+        slot.left -= 1;
+        if slot.left == 0 {
+            slot.units = 0;
+            slot.sent = false;
+            slot.batch = 0;
+            slot.view = std::ptr::null();
+        }
+        payload.map(|p| (output, p))
+    }
+}
+
+impl Slot {
+    // Packets are only borrowed while the slot is locked and fenced. Copy
+    // occupied words into one arena, leaving all padding in the pinned slot.
+    fn read_packets(
+        &mut self,
+        coded: Coded,
+        offset: usize,
+        out: &mut [filter::Pick],
+        verify: bool,
+    ) -> Option<frame::Payload> {
+        const CAP: usize = 48;
+        let n = self.units;
+        let streams = coded.substreams;
+        let mut result = frame::Payload {
+            parts: vec![frame::Part::default(); (n + 1) * streams],
+            words: Vec::with_capacity(n * self.channels * 12),
+            streams,
+            verify,
+            first: vec![0; self.channels],
+        };
+        let mut valid = true;
+        for (s, r) in coded.ranges[..streams].iter().enumerate() {
+            let width = r.last - r.first + 1;
+            for k in 0..n {
+                let at = ((offset + r.first) * n + width * k) * CAP;
+                // SAFETY: ranges partition the batch. The device always writes
+                // the first word and initialises exactly the declared prefix.
+                let ptr = unsafe { self.view.add(at) };
+                let len = (unsafe { ptr.read() } & 65535) as usize;
+                self.returned += len.max(1) * 4;
+                if len == 0 {
+                    valid = false;
+                }
+                if !valid {
+                    continue;
+                }
+                assert!((2..=width * CAP).contains(&len));
+                let packet = unsafe { std::slice::from_raw_parts(ptr, len) };
+                let head = if k == 0 { packet[1] as usize } else { 0 };
+                let tail = (packet[0] >> 16) as usize;
+                assert!((k == 0 || head == 0) && head + tail <= width * 960);
+                let tokens = if k == 0 { 2 } else { 1 };
+                let mut pos = tokens + width.div_ceil(2);
+                for ch in r.first..=r.last {
+                    let j = ch * n + k;
+                    let c = ch - r.first;
+                    let desc = packet[tokens + c / 2] >> (16 * (c % 2)) & 65535;
+                    if k == 0 {
+                        result.first[ch] = packet[pos];
+                        pos += 1;
+                    }
+                    let mode = (result.first[ch] >> 8) & 7;
+                    let pick = &mut out[j];
+                    pick.token = (1 << 29) | (mode << 26) | (desc << 10);
+                    let rank = (pick.token >> 10) & 31;
+                    assert!(rank <= 17 && pick.mode().is_some());
+                    if rank >= 2 {
+                        for i in (0..(rank / 2) as usize).step_by(2) {
+                            pick.q[i] = packet[pos] as i16;
+                            pick.q[i + 1] = (packet[pos] >> 16) as i16;
+                            pos += 1;
+                        }
+                        if rank & 1 != 0 && pick.mode() != Some(0) {
+                            pick.input = [packet[pos] as i32, packet[pos + 1] as i32];
+                            pos += 2;
+                        }
+                    }
+                    if k == 0 && self.full {
+                        for m in 0..5 {
+                            out[j + m].trial = packet[pos];
+                            pos += 1;
+                        }
+                    }
+                }
+                for (idx, bits) in [(0, head), (k + 1, tail)] {
+                    if idx == 0 && k != 0 {
+                        continue;
+                    }
+                    let next = pos + bits.div_ceil(32);
+                    result.parts[streams * idx + s] = frame::Part {
+                        start: result.words.len(),
+                        bits,
+                    };
+                    result.words.extend_from_slice(&packet[pos..next]);
+                    pos = next;
+                }
+                assert_eq!(pos, len);
+            }
+        }
+        if !valid {
+            return None;
+        }
+        self.entropy += result.parts.iter().map(|p| p.bits).sum::<usize>();
+        self.packed += self.channels * n;
+        Some(result)
+    }
+}

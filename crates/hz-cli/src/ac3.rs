@@ -29,6 +29,8 @@ use std::path::PathBuf;
 
 /// What `ac3` was asked to do.
 pub struct Config {
+    /// Whether to check accelerated results against CPU, when requested.
+    pub gpu: Option<bool>,
     pub input: PathBuf,
     pub out: PathBuf,
     pub frames: Option<u64>,
@@ -56,6 +58,12 @@ pub struct Config {
 const JOC_THREADS: usize = 6;
 
 pub fn run(config: Config) -> Result<()> {
+    if config.gpu.is_some() && !(config.joc && config.eac3) {
+        return Err(Error::unsupported(
+            &config.input,
+            "GPU acceleration requires --eac3 --joc".to_string(),
+        ));
+    }
     if !config.joc {
         return encode(config);
     }
@@ -218,6 +226,7 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
             crate::joc::downmix_type(FoldMode::default()),
             &config.out,
             threads,
+            config.gpu,
         )?))
     } else {
         Sink::Plain(Box::new(
@@ -695,6 +704,7 @@ mod tests {
         let (name, layout, eac3, joc, kbps) = case;
         let out = dir.join(format!("{name}-{threads}"));
         let config = Config {
+            gpu: None,
             input: input.to_path_buf(),
             out: out.clone(),
             frames: None,

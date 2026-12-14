@@ -673,7 +673,7 @@ impl Encoder {
     /// # Panics
     /// If `pcm` is not exactly one frame.
     pub fn encode(&mut self, pcm: &[i32], out: &mut Vec<u8>) {
-        self.analyse_here(pcm);
+        self.analyse_here(pcm, false);
         self.allocate_and_write(out);
     }
 
@@ -686,7 +686,11 @@ impl Encoder {
     /// # Panics
     /// If `pcm` is not exactly one frame.
     pub(crate) fn analyse(&mut self, pcm: &[i32], analysis: &mut Analysis) {
-        self.analyse_here(pcm);
+        self.analyse_into(pcm, analysis, false);
+    }
+
+    pub(crate) fn analyse_into(&mut self, pcm: &[i32], analysis: &mut Analysis, gpu_mask: bool) {
+        self.analyse_here(pcm, gpu_mask);
         let s = &*self.state;
         for (into, from) in analysis.subband.iter_mut().zip(&s.subband) {
             for (into, from) in into.iter_mut().zip(from) {
@@ -717,7 +721,7 @@ impl Encoder {
         self.allocate_and_write(out);
     }
 
-    fn analyse_here(&mut self, pcm: &[i32]) {
+    fn analyse_here(&mut self, pcm: &[i32], gpu_mask: bool) {
         assert_eq!(
             pcm.len(),
             FRAME_SAMPLES * self.state.channels,
@@ -729,7 +733,9 @@ impl Encoder {
         if s.lfe_channel {
             s.lfe_downsample();
         }
-        s.calc_masking(&mut self.mdct);
+        if !gpu_mask {
+            s.calc_masking(&mut self.mdct);
+        }
         s.find_peaks();
         s.shift_history(pcm, self.config.lfe_history_quirk);
     }
@@ -840,7 +846,7 @@ impl Encoder {
 pub(crate) struct Analysis {
     subband: [[[i32; SUBBAND_SAMPLES]; SUBBANDS]; MAX_CHANNELS],
     downsampled_lfe: [i32; LFE_SAMPLES],
-    band_masking_cb: [i32; 32],
+    pub(crate) band_masking_cb: [i32; 32],
     peak_cb: [[i32; SUBBANDS]; MAX_CHANNELS],
     lfe_peak_cb: i32,
 }
@@ -1266,6 +1272,10 @@ impl State {
                 self.adjust_jnd(mdct, &self.window[ch][first..first + 512], curve);
             }
         }
+        self.finish_masking(masking);
+    }
+
+    fn finish_masking(&mut self, masking: [[i32; 256]; 2]) {
         self.masking_curve_cb = masking;
         for i in 0..256 {
             let mut m = 2048;
@@ -3089,3 +3099,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(hz_gpu)]
+#[path = "gpu.rs"]
+pub(crate) mod gpu;

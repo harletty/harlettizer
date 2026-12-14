@@ -297,6 +297,61 @@ fn fft16(z: &mut [Complex], cos: &[i32], cos8: i32) {
     transform(z, [3, 7, 11, 15], cos[3], cos[1]);
 }
 
+// Split-radix butterflies grouped by independent stages. A zero-index
+// rotation through length 16 is an identity, not multiplication by Q31 max.
+#[cfg(hz_gpu)]
+impl Mdct {
+    pub(crate) fn gpu_plan(&self) -> Vec<i32> {
+        fn split(start: usize, len: usize, stages: &mut [Vec<usize>; 7]) {
+            if len < 2 {
+                return;
+            }
+            if len > 2 {
+                split(start, len / 2, stages);
+                split(start + len / 2, len / 4, stages);
+                split(start + 3 * len / 4, len / 4, stages);
+            }
+            stages[len.trailing_zeros() as usize - 1].push(start);
+        }
+        let mut stages = std::array::from_fn(|_| Vec::new());
+        split(0, 128, &mut stages);
+        let mut plan: Vec<i32> = self.map.map(i32::from).to_vec();
+        for x in self.exp {
+            plan.extend([x.re, x.im]);
+        }
+        for (stage, offsets) in stages.iter().enumerate() {
+            let len = 2 << stage;
+            let q = (len / 4).max(1);
+            let cos: &[i32] = match len {
+                128 => &self.tab128,
+                64 => &self.tab64,
+                32 => &self.tab32,
+                16 => &self.tab16,
+                8 => &self.tab8,
+                _ => &[],
+            };
+            let mut k = 0;
+            for &base in offsets {
+                for j in 0..q {
+                    let (r, i) = if len <= 16 && j == 0 {
+                        (0, 0)
+                    } else {
+                        (cos[j], cos[q - j])
+                    };
+                    plan.extend([(base + j) as i32, r, i]);
+                    k += 1;
+                }
+            }
+            assert!(k <= 64);
+            for _ in k..64 {
+                plan.extend([-1, 0, 0]);
+            }
+        }
+        assert_eq!(plan.len(), 1728);
+        plan
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

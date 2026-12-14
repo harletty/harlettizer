@@ -110,6 +110,8 @@ fn unit_seconds(sample_rate: u32) -> f64 {
 const REFRESH: u64 = 128;
 
 pub struct Config {
+    /// Whether to check accelerated results against CPU, when requested.
+    pub gpu: Option<bool>,
     pub input: PathBuf,
     pub out: PathBuf,
     /// Stop after this many frames of audio.
@@ -694,11 +696,18 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
         None => parts.len(),
     };
 
-    let mut encoder = Encoder::new(StreamConfig {
+    let stream_config = StreamConfig {
         sample_rate: source.sample_rate(),
         channels: elements,
         bits: SampleBits::TwentyFour,
-    })
+    };
+    let mut encoder = match config.gpu {
+        #[cfg(hz_gpu)]
+        Some(verify) => Encoder::new_accelerated(stream_config, verify),
+        #[cfg(not(hz_gpu))]
+        Some(_) => unreachable!("GPU options require a backend"),
+        None => Encoder::new(stream_config),
+    }
     .map_err(|why| Error::unsupported(&config.input, why.0))?;
     if config.fast {
         encoder.set_effort(hz_mlp::Effort::Fast);
@@ -1157,6 +1166,12 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
                 // One span written, a unit at a time: whether the writer
                 // wants the next one.
                 let mut write = |produced: Result<Produced>| -> Result<bool> {
+                    #[cfg(hz_gpu)]
+                    if produced.is_err() {
+                        stream
+                            .write_all(&encoder.stop_on_input_error())
+                            .map_err(|e| Error::io(&config.out, e))?;
+                    }
                     let produced = produced?;
                     if let Some(presentations) = &produced.presentations {
                         encoder.set_presentations(presentations);
@@ -1276,7 +1291,14 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
             if at >= limit {
                 break;
             }
-            let frames = source.read(&mut block)?;
+            let input = source.read(&mut block);
+            #[cfg(hz_gpu)]
+            if input.is_err() {
+                stream
+                    .write_all(&encoder.stop_on_input_error())
+                    .map_err(|e| Error::io(&config.out, e))?;
+            }
+            let frames = input?;
             if frames == 0 {
                 break;
             }
@@ -4703,6 +4725,7 @@ mod thread_tests {
             ..overlay::Bounds::default()
         };
         Config {
+            gpu: None,
             input: input.to_path_buf(),
             out: out.to_path_buf(),
             frames: case.frames,
