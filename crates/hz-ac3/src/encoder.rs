@@ -54,6 +54,10 @@ const CPL: usize = 0;
 const MAX_CHANNELS: usize = 7;
 const MAX_CPL_BANDS: usize = 18;
 
+// Even at 16 bits per bin a whole block fits in a single
+// field of the packed mantissa cost.
+const _: () = assert!(MAX_CHANNELS * COEFS * 16 <= u16::MAX as usize);
+
 /// The speaker arrangement of the full-bandwidth channels (`acmod`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMode {
@@ -867,12 +871,17 @@ impl Encoder {
 
     /// To 24-bit fixed point, which everything after the transform is in.
     fn scale_coefficients(&mut self) {
-        for ch in self.coded_channels() {
-            for blk in 0..BLOCKS {
-                let i = Planes::<f32, COEFS>::index(ch, blk);
-                for (f, c) in self.fixed.data[i].iter_mut().zip(&self.coef.data[i]) {
-                    *f = to_fixed24(*c);
-                }
+        let first = usize::from(self.coupling.is_none()) * BLOCKS;
+        let src = &self.coef.data[first..];
+        let dst = &mut self.fixed.data[first..];
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: this CPU supports the vector build.
+            return unsafe { scale_avx2(src, dst) };
+        }
+        for (input, output) in src.iter().zip(dst) {
+            for (f, &c) in output.iter_mut().zip(input) {
+                *f = to_fixed24(c);
             }
         }
     }
@@ -1089,43 +1098,43 @@ impl Encoder {
     /// cost.
     fn bit_alloc(&mut self, set: usize, snr: i32) -> usize {
         let offset = (snr - 240) * 4;
-        for blk in 0..BLOCKS {
-            for ch in self.coded_channels() {
-                if self.strategy[ch][blk] == EXP_REUSE {
-                    continue;
-                }
-                let i = Planes::<u8, COEFS>::index(ch, blk);
-                bitalloc::bap(
-                    &self.mask.data[i],
-                    &self.psd.data[i],
-                    self.start_freq[ch],
-                    self.end_freq[ch],
-                    offset,
-                    self.params.floor,
-                    &mut self.bap[set].data[i],
-                );
-            }
-        }
-        // Reusing a channel's exponents reuses the whole histogram.
-        // Grouping still rounds once per block across all its channels.
-        let mut histograms = [[0u16; 16]; MAX_CHANNELS];
+        // Reused exponents keep the previous channel charge.
+        // Grouping rounds once per block across all channels.
+        let mut charges = [0u64; MAX_CHANNELS];
         let mut bits = 0;
         for blk in 0..BLOCKS {
-            let mut counts = bitalloc::primed_counts();
+            let mut total = 0;
             for ch in self.coded_channels() {
-                let histogram = &mut histograms[ch];
                 if self.strategy[ch][blk] != EXP_REUSE {
-                    histogram.fill(0);
-                    let bap = self.bap[set].at(ch, blk);
+                    let i = Planes::<u8, COEFS>::index(ch, blk);
+                    charges[ch] = bitalloc::bap_and_cost(
+                        &self.mask.data[i],
+                        &self.psd.data[i],
+                        self.start_freq[ch],
+                        self.end_freq[ch],
+                        offset,
+                        self.params.floor,
+                        &mut self.bap[set].data[i],
+                    );
+                }
+                total += charges[ch];
+            }
+            #[cfg(test)]
+            {
+                // Check every trial, including runs that reuse pointers.
+                let mut counts = bitalloc::primed_counts();
+                for ch in self.coded_channels() {
+                    let bap = self.bap[set].at(ch, self.exp_ref[ch][blk]);
                     for &value in &bap[self.start_freq[ch]..self.end_freq[ch]] {
-                        histogram[usize::from(value)] += 1;
+                        counts[usize::from(value)] += 1;
                     }
                 }
-                for (total, &n) in counts.iter_mut().zip(histogram.iter()) {
-                    *total += n;
-                }
+                assert_eq!(
+                    bitalloc::block_bits(total),
+                    bitalloc::mantissa_bits(&counts)
+                );
             }
-            bits += bitalloc::mantissa_bits(&counts);
+            bits += bitalloc::block_bits(total);
         }
         bits
     }
@@ -1737,6 +1746,33 @@ impl Encoder {
     }
 }
 
+// The vector build can round to nearest even directly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn scale_avx2(src: &[[f32; COEFS]], dst: &mut [[i32; COEFS]]) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(COEFS.is_multiple_of(8));
+    let scale = _mm256_set1_ps(16_777_216.0);
+    let min = _mm256_set1_ps(-16_777_215.0);
+    let max = _mm256_set1_ps(16_777_215.0);
+    for (input, output) in src.iter().zip(dst) {
+        for (src, dst) in input.chunks_exact(8).zip(output.chunks_exact_mut(8)) {
+            // SAFETY: the input chunk holds exactly eight f32 values.
+            let x = unsafe { _mm256_loadu_ps(src.as_ptr()) };
+            // A Rust float-to-integer cast maps NaN to zero. Clear it
+            // before clipping, which also brings infinities into range.
+            let finite_or_inf = _mm256_and_ps(x, _mm256_cmp_ps::<_CMP_ORD_Q>(x, x));
+            let scaled = _mm256_mul_ps(finite_or_inf, scale);
+            // Both bounds are integers, so clipping commutes with rounding.
+            let clipped = _mm256_min_ps(_mm256_max_ps(scaled, min), max);
+            let rounded =
+                _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(clipped);
+            // SAFETY: the output chunk holds exactly eight i32 values.
+            unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), _mm256_cvttps_epi32(rounded)) };
+        }
+    }
+}
+
 /// A coefficient in 24-bit fixed point, rounded to nearest even as FFmpeg's
 /// `lrintf` rounds, and clamped where FFmpeg does not clamp: a coefficient at
 /// full scale has no exponent to be said with.
@@ -1755,8 +1791,11 @@ fn to_fixed24(value: f32) -> i32 {
 /// A fixed-point value's exponent: its leading zeros below bit 23, 24 for
 /// nought.
 fn exponent(value: i32) -> i32 {
-    let v = value.unsigned_abs();
-    if v == 0 { 24 } else { 23 - v.ilog2() as i32 }
+    // All 24-bit magnitudes are exactly representable in f32.
+    // The biased exponent is 127 + floor(log2(abs(value))).
+    // Only zero falls below 0.5, whose exponent gives the required 24.
+    let magnitude = (value as f32).abs().max(0.5);
+    23 + 127 - (magnitude.to_bits() >> 23) as i32
 }
 
 /// What stands in the place of a mantissa whose value went into an earlier
@@ -1976,6 +2015,50 @@ fn pow_poly(mut a: u32, mut n: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_fixed_point_exponent_matches_the_integer_definition() {
+        for value in -16_777_215i32..=16_777_215 {
+            let v = value.unsigned_abs();
+            let expected = if v == 0 { 24 } else { 23 - v.ilog2() as i32 };
+            assert_eq!(exponent(value), expected, "{value}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn wide_scaling_matches_portable_rounding_and_clipping() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 41u32;
+        let mut input = [[0.0; COEFS]; 3];
+        let mut output = [[0; COEFS]; 3];
+        for _ in 0..256 {
+            let [random, positive, negative] = &mut input;
+            for ((x, pos), neg) in random.iter_mut().zip(positive).zip(negative) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *x = f32::from_bits(seed);
+                *pos = ((seed >> 9) as f32 + 0.5) / 16_777_216.0;
+                *neg = -*pos;
+            }
+            input[1][0] = 0.5 / 16_777_216.0;
+            input[2][0] = -input[1][0];
+            input[0][..8].copy_from_slice(&[
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.5,
+            ]);
+            // SAFETY: this test checks the CPU feature above.
+            unsafe { scale_avx2(&input, &mut output) };
+            assert_eq!(output, input.map(|plane| plane.map(to_fixed24)));
+        }
+    }
 
     #[test]
     fn fixed_point_rounds_like_the_scalar_conversion() {

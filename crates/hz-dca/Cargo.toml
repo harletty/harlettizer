@@ -18,3 +18,4 @@ hz-core.workspace = true
 
 # Optional offline acceleration. The default build needs no GPU SDK.
 hip = []
+cuda = []

@@ -391,6 +391,19 @@ pub fn best_weights(target: &[i32], sources: &[&[i32]], frac_bits: u32) -> Optio
         return None;
     }
     // Normal equations: (SᵀS) w = Sᵀt.
+    fit_system(target, sources).weights(n, frac_bits)
+}
+
+// The two-source system is the leading minor of the three-source one.
+// Accumulate once in the same sample order and solve on private copies,
+// since elimination changes the inputs. The single-source fit uses i128.
+#[derive(Clone, Copy)]
+pub(crate) struct Normal {
+    normal: [[f64; MAX_FIT_SOURCES]; MAX_FIT_SOURCES],
+    cross: [f64; MAX_FIT_SOURCES],
+}
+pub(crate) fn fit_system(target: &[i32], sources: &[&[i32]]) -> Normal {
+    debug_assert!((1..=MAX_FIT_SOURCES).contains(&sources.len()));
     let mut normal = [[0.0f64; MAX_FIT_SOURCES]; MAX_FIT_SOURCES];
     let mut cross = [0.0f64; MAX_FIT_SOURCES];
     // Walk equal-length channels together. Each dot product keeps its
@@ -440,26 +453,35 @@ pub fn best_weights(target: &[i32], sources: &[&[i32]], frac_bits: u32) -> Optio
         }
     }
 
-    let weights = solve(&mut normal, &mut cross, n)?;
-    let step = f64::from(1i32 << (FRACTION - frac_bits));
-    let limit = i64::from(1i32 << (frac_bits + 1)) * step as i64;
-    let mut out = Vec::with_capacity(n);
-    for weight in &weights[..n] {
-        if !weight.is_finite() {
-            return None;
+    Normal { normal, cross }
+}
+impl Normal {
+    pub(crate) fn weights(self, n: usize, frac_bits: u32) -> Option<Vec<i32>> {
+        let Normal {
+            mut normal,
+            mut cross,
+        } = self;
+        let weights = solve(&mut normal, &mut cross, n)?;
+        let step = f64::from(1i32 << (FRACTION - frac_bits));
+        let limit = i64::from(1i32 << (frac_bits + 1)) * step as i64;
+        let mut out = Vec::with_capacity(n);
+        for weight in &weights[..n] {
+            if !weight.is_finite() {
+                return None;
+            }
+            // Round to the nearest representable weight rather than truncating:
+            // half a step of bias on every sample is a bit that need not have been
+            // spent.
+            let scaled = (weight * f64::from(1u32 << FRACTION) / step).round() * step;
+            let rounded = scaled as i64;
+            if !(-limit..limit).contains(&rounded) {
+                return None;
+            }
+            out.push(rounded as i32);
         }
-        // Round to the nearest representable weight rather than truncating:
-        // half a step of bias on every sample is a bit that need not have been
-        // spent.
-        let scaled = (weight * f64::from(1u32 << FRACTION) / step).round() * step;
-        let rounded = scaled as i64;
-        if !(-limit..limit).contains(&rounded) {
-            return None;
-        }
-        out.push(rounded as i32);
+        // A matrix all of whose weights round to nothing is not a matrix.
+        out.iter().any(|w| *w != 0).then_some(out)
     }
-    // A matrix all of whose weights round to nothing is not a matrix.
-    out.iter().any(|w| *w != 0).then_some(out)
 }
 
 /// Gaussian elimination with partial pivoting, for a system of at most
