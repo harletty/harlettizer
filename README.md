@@ -131,10 +131,12 @@ once the new one starts. Something that names that copy keeps working when a
 checkout's `target/` is cleaned or rebuilt. It installs `main` and nothing else
 unless given `--any-branch`, and refuses uncommitted changes the same way.
 
-Each release also carries the built binary for Linux (x86-64), Windows
-(x86-64) and macOS (Apple silicon), zipped with the licences it ships under.
-Those binaries have Opus, with libopus linked statically: nothing to install
-beside them.
+Release tags build Linux and Windows archives (x86-64). To build the optional
+macOS archive (Apple silicon), run the **Release** workflow with **Build only
+the optional macOS archive** selected. For a tagged version, use
+`gh workflow run release.yml --ref <tag> -f macos_only=true`. Download the
+archive from that run's artifacts. Manual builds leave releases unchanged.
+Each archive includes the licences and a binary with libopus linked statically.
 
 ## Usage
 
