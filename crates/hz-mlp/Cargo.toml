@@ -23,3 +23,6 @@ rayon = { workspace = true, optional = true }
 # byte-identical either way — the channels of a unit are independent once the
 # matrices are applied, so there is nothing for an order to change.
 parallel = ["dep:rayon"]
+
+# Optional offline acceleration. The default build needs no GPU SDK.
+hip = []

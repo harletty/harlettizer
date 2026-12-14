@@ -567,6 +567,8 @@ struct Built {
 /// independently decodable; the rest carry only what changed, against the
 /// model of what the decoder is holding in [`crate::model`].
 pub struct Encoder {
+    #[cfg(hz_gpu)]
+    gpu: Option<gpu::Pool>,
     coded: Coded,
     sample_rate: u32,
     channels: usize,
@@ -674,6 +676,9 @@ pub struct Encoder {
     back: Option<IntervalDecider>,
     /// The interval that is prepared and not yet decided block by block.
     fronted: Option<Front>,
+    /// With HIP, allow a bounded number of extra intervals between submission and consumption.
+    #[cfg(hz_gpu)]
+    queued: std::collections::VecDeque<Front>,
     /// How many intervals have been decided, which is what a second filter
     /// decided every other restart counts.
     intervals_decided: u64,
@@ -903,6 +908,8 @@ impl Encoder {
                 interval_decided: Vec::new(),
                 interval_planes: Vec::new(),
                 interval_restart: Vec::new(),
+                #[cfg(hz_gpu)]
+                packed: None,
                 matrices: Vec::new(),
                 presentations: Vec::new(),
                 arrangement: Vec::new(),
@@ -940,7 +947,11 @@ impl Encoder {
                 second_mode: Vec::new(),
                 stats: Stats::default(),
             }),
+            #[cfg(hz_gpu)]
+            gpu: None,
             fronted: None,
+            #[cfg(hz_gpu)]
+            queued: Default::default(),
             intervals_decided: 0,
             evolution: Vec::new(),
             evolution_id: 0,
@@ -1158,8 +1169,30 @@ impl Encoder {
         self.waiting = Some(presentations.to_vec());
     }
 
+    /// Construct a file encoder with explicit GPU acceleration. The normal
+    /// constructor never touches a device. Verification recomputes decisions
+    /// and entropy data on CPU and asserts equality before emitting a block.
+    #[cfg(hz_gpu)]
+    pub fn new_accelerated(config: Config, verify: bool) -> Result<Self, Unsupported> {
+        let mut encoder = Self::new(config)?;
+        let pool = gpu::Pool::new(encoder.channels, encoder.coded, verify).ok_or_else(|| {
+            Unsupported("GPU unavailable or incompatible with this frame size".into())
+        })?;
+        encoder.gpu = Some(pool);
+        Ok(encoder)
+    }
+
     /// How hard to search from here on. See [`Effort`].
     pub fn set_effort(&mut self, effort: Effort) {
+        // Fast can inherit the previous choice. On a mid-stream effort
+        // change it must also see a full search still in the back stage.
+        #[cfg(hz_gpu)]
+        if self.effort == Effort::Full
+            && effort == Effort::Fast
+            && let Some(pending) = self.fronted.as_ref().and_then(|f| f.gpu.as_ref())
+        {
+            pending.inherit(&mut self.second_mode);
+        }
         self.effort = effort;
     }
 
@@ -1219,6 +1252,7 @@ impl Encoder {
     /// caller appends what it is given either way, which is what every caller
     /// already did; what it reads of [`Encoder::stats`] is what has been
     /// written, which is everything once it has finished.
+    /// GPU acceleration adds up to 36 intervals of latency.
     pub fn push(&mut self, interleaved: &[i32]) -> Vec<u8> {
         assert_eq!(
             interleaved.len(),
@@ -1349,6 +1383,36 @@ impl Encoder {
         let planning = self.planning();
         let dynamic_range = self.dynamic_range;
         let planned = self.deferred.take();
+        #[cfg(hz_gpu)]
+        let fronted = if let Some(gpu) = &self.gpu {
+            self.queued.extend(self.fronted.take());
+            // Fast effort never schedules the five speculative paths.
+            // Keep its earlier write latency, including failed writes.
+            let lead = if self.effort == Effort::Fast {
+                gpu.lead().min(2)
+            } else {
+                gpu.lead()
+            };
+            let depth = self.queued.len();
+            // The producer can get ahead up to the configured ceiling.
+            // A late batch need not stall the other CPU stages.
+            let early = self.effort == Effort::Full
+                && depth > gpu.threshold()
+                && depth <= lead
+                && self
+                    .queued
+                    .front()
+                    .and_then(|f| f.gpu.as_ref())
+                    .is_none_or(|task| task.ready(depth - 1));
+            if early || depth > lead {
+                self.queued.pop_front()
+            } else {
+                None
+            }
+        } else {
+            self.fronted.take()
+        };
+        #[cfg(not(hz_gpu))]
         let fronted = self.fronted.take();
         let decided = self.decided.take();
         let mut writer = self.writer.take().expect("the writer is in the encoder");
@@ -1437,11 +1501,49 @@ impl Encoder {
             .expect("an interval was just decided")
     }
 
+    /// On a failed read, emit only the complete intervals that would
+    /// already have been delivered with the standard three-interval lag.
+    /// This terminates the stream. Do not follow with push or finish.
+    #[cfg(hz_gpu)]
+    pub fn stop_on_input_error(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.queued.is_empty() {
+            return out;
+        }
+        if let Some(record) = self.decided.take() {
+            let written = self.writer_mut().write(record);
+            out.extend_from_slice(&self.take_what_was_written(Some(written)));
+        }
+        while self.queued.len() > 1 {
+            let front = self.queued.pop_front().unwrap();
+            let record = self.decide_blocks(front);
+            let written = self.writer_mut().write(record);
+            out.extend_from_slice(&self.take_what_was_written(Some(written)));
+        }
+        out
+    }
+
     /// Everything not yet written, written, in order: the interval decided,
     /// then the one prepared, then the one worked out.
     fn drain(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(record) = self.decided.take() {
+            let written = self.writer_mut().write(record);
+            out.extend_from_slice(&self.take_what_was_written(Some(written)));
+        }
+        // Submit the partial tail before spending the drain on older work.
+        #[cfg(hz_gpu)]
+        if self.gpu.is_some() {
+            if let Some(planned) = self.deferred.take() {
+                let next = self.decide(planned);
+                self.queued.extend(self.fronted.take());
+                self.fronted = Some(next);
+            }
+            self.gpu.as_ref().unwrap().flush();
+        }
+        #[cfg(hz_gpu)]
+        while let Some(front) = self.queued.pop_front() {
+            let record = self.decide_blocks(front);
             let written = self.writer_mut().write(record);
             out.extend_from_slice(&self.take_what_was_written(Some(written)));
         }
@@ -1540,6 +1642,8 @@ impl Encoder {
             }
         }
         let second_mode = self.second_mode.clone();
+        #[cfg(hz_gpu)]
+        let mut second_mode = second_mode;
         // The buffers the preparing filled go with the interval; the next one
         // starts from empty ones of the same shape, which it sizes itself.
         let record = Record {
@@ -1551,6 +1655,8 @@ impl Encoder {
             interval_decided: Vec::new(),
             interval_planes: Vec::new(),
             interval_restart: Vec::new(),
+            #[cfg(hz_gpu)]
+            packed: None,
             matrices: self.matrices.clone(),
             presentations: self.presentations.clone(),
             arrangement: self.arrangement.clone(),
@@ -1560,6 +1666,15 @@ impl Encoder {
             max_output_bits: self.max_output_bits,
         };
         Front {
+            #[cfg(hz_gpu)]
+            gpu: self.gpu.as_mut().and_then(|g| {
+                g.start(
+                    record.held.len(),
+                    &before,
+                    &record.prepared,
+                    &mut second_mode,
+                )
+            }),
             record,
             past: before,
             second_mode,
@@ -2135,6 +2250,18 @@ impl Encoder {
             .map(|(history, mode)| filter::second_trials(history.len(), *mode, effort, restart))
             .collect();
 
+        #[cfg(hz_gpu)]
+        if plans
+            .iter()
+            .all(|p| p.as_ref().is_ok_and(|designs| designs.len() == 4))
+            && (44..=128).contains(&units)
+            && let Some(pool) = &mut self.gpu
+        {
+            // Full search is independent of the preceding interval's mode.
+            // Transfer these histories to the back stage without cloning them.
+            pool.defer(histories, units);
+            return;
+        }
         // One channel's decision reads that channel and nothing else, and it
         // is the most expensive thing the encoder does at a restart — it codes
         // forty-odd blocks in every mode. Every channel's trials go in one
@@ -2167,7 +2294,6 @@ impl Encoder {
         let costs = self.threads.longest_first(&trials, |(channel, mode)| {
             filter::trial(&histories[*channel], *mode)
         });
-
         // And reduced a channel at a time, in the designs' own order, which
         // is the answer the channel's trials give one after another.
         let mut channel_costs = Vec::new();
@@ -3469,6 +3595,8 @@ impl Planning {
 /// channel's second filter.
 #[derive(Debug)]
 struct Front {
+    #[cfg(hz_gpu)]
+    gpu: Option<gpu::Pending>,
     record: Record,
     past: Vec<History>,
     second_mode: Vec<Option<usize>>,
@@ -3512,6 +3640,8 @@ impl IntervalDecider {
     fn decide(&mut self, front: Front) -> (Record, std::time::Duration) {
         let start = std::time::Instant::now();
         let Front {
+            #[cfg(hz_gpu)]
+            gpu,
             mut record,
             past,
             second_mode,
@@ -3520,6 +3650,19 @@ impl IntervalDecider {
         self.prepared = std::mem::take(&mut record.prepared);
         self.past = past;
         self.second_mode = second_mode;
+        #[cfg(hz_gpu)]
+        let packed = gpu.and_then(|x| x.collect(&mut self.second_mode, &self.threads));
+        #[cfg(hz_gpu)]
+        if let Some((out, payload)) = packed {
+            if payload.verify {
+                self.decide_interval(units);
+            }
+            self.accept_packed(units, &out, &payload);
+            record.packed = Some(payload);
+        } else {
+            self.decide_interval(units);
+        }
+        #[cfg(not(hz_gpu))]
         self.decide_interval(units);
         let channels = self.channels;
         record.prepared = std::mem::take(&mut self.prepared);
@@ -3529,6 +3672,58 @@ impl IntervalDecider {
             std::mem::replace(&mut self.interval_planes, vec![Vec::new(); channels]);
         record.interval_restart = self.interval_restart.clone();
         (record, start.elapsed())
+    }
+
+    // A restart resets the previous filter and its residual history. Only
+    // side information crosses this stage in the packed path. The next
+    // interval starts from its own prepared PCM history.
+    #[cfg(hz_gpu)]
+    fn accept_packed(&mut self, units: usize, out: &[filter::Pick], payload: &frame::Payload) {
+        let mut restated = 0;
+        for (ch, channel) in out.chunks_exact(units).enumerate() {
+            let first = payload.first[ch];
+            let coding = Coding {
+                filter: filter::Filter::default(),
+                codebook: ((first >> 5) & 3) as u8,
+                huff_lsbs: first & 31,
+            };
+            let mut held = crate::model::Held::default();
+            let start = Decided {
+                coding,
+                write_fir: true,
+                write_iir: held.restates_iir(&coding.filter),
+                write_params: true,
+            };
+            if payload.verify {
+                assert_eq!(coding, self.interval_restart[ch].coding, "restart ch {ch}");
+            }
+            self.interval_restart[ch] = start;
+            held.state(&coding);
+            restated += 1;
+            let decisions = &mut self.interval_decided[ch];
+            if !payload.verify {
+                decisions.reserve(units);
+            }
+            for (i, p) in channel.iter().enumerate() {
+                let coding = p.parameters(self.second_mode[ch], held.in_force());
+                let d = Decided {
+                    coding,
+                    write_fir: held.restates_fir(&coding.filter),
+                    write_iir: held.restates_iir(&coding.filter),
+                    write_params: held.restates(&coding),
+                };
+                if payload.verify {
+                    assert_eq!(coding, decisions[i].coding, "packed ch {ch} unit {i}");
+                } else {
+                    decisions.push(d);
+                }
+                restated += u64::from(d.write_fir);
+                held.state(&coding);
+            }
+        }
+        if !payload.verify {
+            self.stats.filters_restated += restated;
+        }
     }
 
     /// Decide every channel of the whole interval, in one pass.
@@ -3805,6 +4000,8 @@ struct Writer {
     interval_decided: Vec<Vec<Decided>>,
     interval_planes: Vec<Vec<i32>>,
     interval_restart: Vec<Decided>,
+    #[cfg(hz_gpu)]
+    packed: Option<frame::Payload>,
     matrices: Vec<Primitive>,
     presentations: Vec<Vec<Primitive>>,
     arrangement: Vec<Primitive>,
@@ -3826,6 +4023,8 @@ struct Record {
     interval_decided: Vec<Vec<Decided>>,
     interval_planes: Vec<Vec<i32>>,
     interval_restart: Vec<Decided>,
+    #[cfg(hz_gpu)]
+    packed: Option<frame::Payload>,
     matrices: Vec<Primitive>,
     presentations: Vec<Vec<Primitive>>,
     arrangement: Vec<Primitive>,
@@ -3849,6 +4048,8 @@ impl Writer {
             interval_decided,
             interval_planes,
             interval_restart,
+            #[cfg(hz_gpu)]
+            packed,
             matrices,
             presentations,
             arrangement,
@@ -3864,6 +4065,10 @@ impl Writer {
         self.interval_decided = interval_decided;
         self.interval_planes = interval_planes;
         self.interval_restart = interval_restart;
+        #[cfg(hz_gpu)]
+        {
+            self.packed = packed;
+        }
         self.matrices = matrices;
         self.presentations = presentations;
         self.arrangement = arrangement;
@@ -3940,9 +4145,15 @@ impl Writer {
             self.write_fir[channel] = decided.write_fir;
             self.write_iir[channel] = decided.write_iir;
             self.write_params[channel] = decided.write_params;
-            self.planes[channel].copy_from_slice(
-                &self.interval_planes[channel][index * width..(index + 1) * width],
-            );
+            #[cfg(hz_gpu)]
+            let need_samples = self.packed.as_ref().is_none_or(|p| p.verify);
+            #[cfg(not(hz_gpu))]
+            let need_samples = true;
+            if need_samples {
+                self.planes[channel].copy_from_slice(
+                    &self.interval_planes[channel][index * width..(index + 1) * width],
+                );
+            }
             if restart {
                 let first = &self.interval_restart[channel];
                 self.restart_codings[channel] = first.coding;
@@ -4053,8 +4264,15 @@ impl Writer {
         ];
         let blocks = &all[..if restart { 2 } else { 1 }];
 
+        #[cfg(hz_gpu)]
+        let packed = self
+            .packed
+            .as_ref()
+            .map(|p| (p, self.since_restart as usize));
         let unit = Unit {
             samples: &self.planes,
+            #[cfg(hz_gpu)]
+            packed,
             blocks,
             matrices: &self.matrices,
             arrangement: &self.arrangement,
@@ -4103,10 +4321,27 @@ impl Writer {
                 }
                 self.stats.iir_orders[coding.filter.iir.order] += 1;
                 self.stats.codebooks[coding.codebook as usize] += 1;
-                let residuals = &self.planes[channel][block.first..block.first + block.frames];
-                residual_bits +=
-                    crate::huffman::cost(coding.codebook, coding.huff_lsbs, 0, residuals)
-                        .unwrap_or(0) as u64;
+                #[cfg(hz_gpu)]
+                if packed.is_some() {
+                    continue;
+                }
+                {
+                    let residuals = &self.planes[channel][block.first..block.first + block.frames];
+                    residual_bits +=
+                        crate::huffman::cost(coding.codebook, coding.huff_lsbs, 0, residuals)
+                            .unwrap_or(0) as u64;
+                }
+            }
+            #[cfg(hz_gpu)]
+            if let Some((payload, k)) = packed {
+                let slot = if restart && block.first == 0 {
+                    0
+                } else {
+                    k + 1
+                };
+                for stream in 0..payload.streams {
+                    residual_bits += payload.part(slot, stream).bits as u64;
+                }
             }
         }
         self.stats.units += 1;
@@ -5121,3 +5356,7 @@ mod front_tests {
         assert!(chosen >= 2, "some matrix should pay, or this proves little");
     }
 }
+
+#[cfg(hz_gpu)]
+#[path = "gpu.rs"]
+mod gpu;

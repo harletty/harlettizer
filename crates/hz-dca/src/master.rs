@@ -199,12 +199,79 @@ enum Analysed {
 /// the input, so they can run while the core allocates and writes the
 /// frames before — as many frames ahead as the caller has handed out.
 struct Analyser {
+    #[cfg(hz_gpu)]
+    gpu: Option<encoder::gpu::Gpu>,
     lossless: lossless::Encoder,
     core: encoder::Encoder,
 }
 
 impl Analyser {
     fn run(mut self, inbox: mpsc::Receiver<Ahead>, onward: mpsc::Sender<Analysed>) {
+        #[cfg(hz_gpu)]
+        let n = encoder::gpu::BATCH;
+        #[cfg(hz_gpu)]
+        if let Some(mut gpu) = self.gpu.take() {
+            let mut queue = Vec::with_capacity(n);
+            while let Ok(mut ahead) = inbox.recv() {
+                loop {
+                    let done = matches!(ahead, Ahead::Finish(_));
+                    if let Ahead::Frame(job) = &mut ahead {
+                        job.core_input.clear();
+                        job.core_input
+                            .extend_from_slice(self.lossless.core_input(&job.pcm));
+                    }
+                    gpu.put(
+                        queue.len(),
+                        match &ahead {
+                            Ahead::Frame(j) => &j.core_input,
+                            Ahead::Finish(s) => s,
+                        },
+                    );
+                    queue.push(ahead);
+                    if done || queue.len() == n {
+                        break;
+                    }
+                    // stop() and short reads can leave a partial batch.
+                    let Ok(next) = inbox.recv_timeout(std::time::Duration::from_micros(100)) else {
+                        break;
+                    };
+                    ahead = next;
+                }
+                gpu.start(queue.len());
+                let mut last = None;
+                for a in &mut queue {
+                    match a {
+                        Ahead::Frame(j) => {
+                            self.core
+                                .analyse_into(&j.core_input, &mut j.analysis, !gpu.verify)
+                        }
+                        Ahead::Finish(s) => self.core.analyse_into(
+                            s,
+                            last.get_or_insert_with(Box::<Analysis>::default),
+                            !gpu.verify,
+                        ),
+                    }
+                }
+                gpu.wait();
+                for (i, a) in queue.drain(..).enumerate() {
+                    let item = match a {
+                        Ahead::Frame(mut j) => {
+                            gpu.install(i, &mut j.analysis);
+                            Analysed::Frame(j)
+                        }
+                        Ahead::Finish(_) => {
+                            let mut tail = last.take().expect("final silence");
+                            gpu.install(i, &mut tail);
+                            Analysed::Finish(tail)
+                        }
+                    };
+                    if onward.send(item).is_err() {
+                        return;
+                    }
+                }
+            }
+            return;
+        }
         for ahead in inbox {
             let analysed = match ahead {
                 Ahead::Frame(mut job) => {
@@ -343,7 +410,12 @@ impl Pool {
     /// `threads` threads, each with a lossless encoder of `config`, and a
     /// thread for a core of `core`; `None` when the core's or not one of the
     /// others can be started.
-    fn new(threads: usize, config: &lossless::Config, core: &encoder::Config) -> Option<Self> {
+    fn new(
+        threads: usize,
+        config: &lossless::Config,
+        core: &encoder::Config,
+        #[cfg(hz_gpu)] request: Option<bool>,
+    ) -> Option<Self> {
         let front = Front {
             core: encoder::Encoder::new(core.clone())
                 .ok()?
@@ -397,9 +469,15 @@ impl Pool {
         }
         // The analysis ahead of the core where its thread starts, with the
         // core otherwise.
+        let analysis_core = encoder::Encoder::new(core.clone()).ok()?;
         let analyser = Analyser {
             lossless: lossless::Encoder::new(config.clone()).ok()?,
-            core: encoder::Encoder::new(core.clone()).ok()?,
+            #[cfg(hz_gpu)]
+            gpu: match request {
+                Some(verify) => Some(encoder::gpu::Gpu::new(&analysis_core, verify)?),
+                None => None,
+            },
+            core: analysis_core,
         };
         let (ahead, frames) = mpsc::channel::<Ahead>();
         let (onward, analysed) = mpsc::channel::<Analysed>();
@@ -409,6 +487,10 @@ impl Pool {
         // Should the core's thread not start, its queue to the others closes
         // with it, and they end; so does the analyser's, once its own queue
         // closes as this returns.
+        #[cfg(hz_gpu)]
+        if request.is_some() && analysing.is_err() {
+            return None;
+        }
         let (ahead, analyser, front) = match analysing {
             Ok(analyser) => {
                 let front = std::thread::Builder::new()
@@ -428,6 +510,13 @@ impl Pool {
         };
         let analysing = analyser.is_some();
         let most = 2 * workers.len() + 2;
+        // Only accelerated jobs need additional lookahead.
+        #[cfg(hz_gpu)]
+        let most = if request.is_some() {
+            most.max(3 * encoder::gpu::BATCH)
+        } else {
+            most
+        };
         Some(Self {
             ahead: Some(ahead),
             analysing,
@@ -720,9 +809,41 @@ impl Encoder {
             return self;
         }
         self.pool = (threads > 0)
-            .then(|| Pool::new(threads, self.lossless.config(), self.core.config()))
+            .then(|| {
+                Pool::new(
+                    threads,
+                    self.lossless.config(),
+                    self.core.config(),
+                    #[cfg(hz_gpu)]
+                    None,
+                )
+            })
             .flatten();
         self
+    }
+
+    /// Opt in to GPU core masking for this file, reserving at least three
+    /// 16-frame batches. Fail before writing if the pool cannot start.
+    #[cfg(hz_gpu)]
+    pub fn with_accelerated_threads(
+        mut self,
+        threads: usize,
+        verify: bool,
+    ) -> Result<Self, Unsupported> {
+        if threads == 0 || self.pool.is_some() || self.waiting || self.frames > 0 {
+            return Err(Unsupported(
+                "GPU analysis needs a fresh encoder and a worker".into(),
+            ));
+        }
+        let pool = Pool::new(
+            threads,
+            self.lossless.config(),
+            self.core.config(),
+            Some(verify),
+        )
+        .ok_or_else(|| Unsupported("GPU or analysis worker unavailable".into()))?;
+        self.pool = Some(pool);
+        Ok(self)
     }
 
     /// Take one frame — [`FRAME_SAMPLES`] samples of every channel,
