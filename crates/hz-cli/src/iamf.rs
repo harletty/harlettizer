@@ -37,6 +37,7 @@ use std::path::PathBuf;
 
 /// What `iamf` was asked to do.
 pub struct Config {
+    pub opus_batch: usize,
     pub input: PathBuf,
     pub out: PathBuf,
     pub frames: Option<u64>,
@@ -499,7 +500,7 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
     }
 
     let mut writer = open(&config, sample_rate, vec![Element::Channels(coded)])?
-        .with_threads(coding_threads(threads));
+        .with_opus_batch(coding_threads(threads), config.opus_batch);
 
     let frame = config.frame;
     let total = config
@@ -545,7 +546,14 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
 
     let mut at = 0u64;
     while at < total {
-        let quantised = render.recv()?;
+        let quantised = match render.recv() {
+            Ok(unit) => unit,
+            Err(e) => {
+                // Older units must be written before reporting a read error.
+                writer.drain().map_err(|e| Error::io(&config.out, e))?;
+                return Err(e);
+            }
+        };
         let got = quantised.len() / width;
         if got == 0 {
             break;
@@ -746,6 +754,7 @@ mod tests {
     ) -> std::result::Result<(), String> {
         let (_, codec, frame, voices, _) = *case;
         let config = Config {
+            opus_batch: 4,
             input: input.to_path_buf(),
             out,
             frames: None,
@@ -788,6 +797,7 @@ mod tests {
             let out = dir.join(format!("overlay.{extension}"));
             let encode = |bitrate, frame| {
                 let config = Config {
+                    opus_batch: 2,
                     input: input.clone(),
                     out: out.clone(),
                     frames: None,
@@ -895,6 +905,7 @@ mod tests {
         threads: bool,
     ) -> std::result::Result<(), String> {
         let config = Config {
+            opus_batch: 4,
             input: input.to_path_buf(),
             out,
             frames,
@@ -1041,13 +1052,13 @@ mod tests {
             .unwrap();
         for case in cases() {
             let (name, _, frame, _, extension) = case;
-            if frame != 1024 {
+            if !matches!(frame, 1024 | DEFAULT_FRAME) {
                 continue;
             }
             let (inline, alone) = coded(&input, &dir, &case, false);
             assert!(inline.is_err(), "{name}: the read fails");
             if extension == "iamf" {
-                assert_eq!(units(&alone), 5, "{name}: the units read whole");
+                assert_eq!(units(&alone), CUT / frame, "{name}: the units read whole");
             }
             for run in 0..8 {
                 let (threaded, beside) = coded(&input, &dir, &case, true);

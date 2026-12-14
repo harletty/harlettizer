@@ -617,6 +617,19 @@ than cores: a 7.1.4 bed's seven substreams take seven on seven cores or
 more. A coupled pair counts for two mono substreams when they are shared
 out. LPCM stays on one thread: copying samples is no work to share.
 
+For offline Opus encoding, `--opus-batch 2` sends two consecutive units to
+each worker together. The writer can fill a second group while the workers
+encode the first. Each encoder sees its own samples in order and the writer
+keeps the trim and position blocks with their original unit. Neither the
+packet duration nor the pre-skip changes.
+
+The option takes 1 to 16 units per group. The default is 1, which waits for
+each unit to be written. With larger groups the writer can buffer up to two
+groups before emitting the first packets, so an output failure can surface
+later. The last group may be short. The writer drains queued units before
+finalising the sequence or reporting an input failure. With a single
+substream or one coding thread the writer stays synchronous.
+
 The loudness and true peak a mix presentation states are measured on a
 thread of their own, a unit or more behind, on the samples a decoder hands
 back: 7.1.4, and the stereo pair it folds to. The meters see every unit in

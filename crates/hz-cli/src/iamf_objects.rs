@@ -2238,7 +2238,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     };
     let writer =
         iamf::open_presenting(config, sample_rate, elements.clone(), presentation, overlay)?
-            .with_threads(iamf::coding_threads(threads));
+            .with_opus_batch(iamf::coding_threads(threads), config.opus_batch);
     let delay = writer.delay() as i64;
 
     // The measurement renders what a decoder is handed, on 7.1.4: the bed
@@ -2509,10 +2509,13 @@ fn drive(job: Drive<'_>) -> Result<()> {
     // A push that failed came before anything the feed met after handing
     // that unit over, so it is what a single thread stops at: the feed's own
     // failure, a read or the trace's, only when every push was written.
-    let writer = match writing.failed {
+    let mut writer = match writing.failed {
         Some(e) => return Err(Error::io(&config.out, e)),
         None => writing.writer,
     };
+    if looped.is_err() {
+        writer.drain().map_err(|e| Error::io(&config.out, e))?;
+    }
     let at = looped?;
     if at == 0 {
         return Err(Error::unsupported(path, "no audio to encode"));

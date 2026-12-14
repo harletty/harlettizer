@@ -59,12 +59,21 @@ struct Batch {
     failed: Option<(usize, io::Error)>,
 }
 
+/// Consecutive units owned by one hand. Only the final group or a
+/// deliberate drain can leave the end unused.
+struct Group {
+    frames: Vec<Batch>,
+    used: usize,
+}
+
 /// One thread and its share.
 struct Hand {
-    inbox: Option<mpsc::SyncSender<Batch>>,
-    outbox: mpsc::Receiver<Batch>,
-    /// Here between units, at the thread during one.
-    batch: Option<Batch>,
+    inbox: Option<mpsc::SyncSender<Group>>,
+    outbox: mpsc::Receiver<Group>,
+    /// Filled here, sent to the worker, then read here before reuse.
+    group: Option<Group>,
+    /// A second buffer overlaps coding with input and output.
+    spare: Option<Group>,
     /// The writer's channels its batch carries, in the batch's order.
     channels: Vec<usize>,
     thread: Option<JoinHandle<()>>,
@@ -73,6 +82,9 @@ struct Hand {
 /// The threads coding a writer's substreams.
 pub(crate) struct Crew {
     hands: Vec<Hand>,
+    depth: usize,
+    filling: usize,
+    in_flight: usize,
     /// Each substream's hand, and its place among that hand's.
     at: Vec<(usize, usize)>,
 }
@@ -87,23 +99,29 @@ impl Crew {
         hands: usize,
         frame: usize,
         bits: u32,
+        depth: usize,
     ) -> Result<Self, Box<Coder>> {
         // Every thread first, each waiting for its share: one that cannot
         // be started leaves every share, and so `coder`, here.
         let mut started = Vec::with_capacity(hands);
         for hand in 0..hands {
             let (give, take) = mpsc::channel::<Share>();
-            let (inbox, inputs) = mpsc::sync_channel::<Batch>(1);
-            let (results, outbox) = mpsc::channel::<Batch>();
+            let (inbox, inputs) = mpsc::sync_channel::<Group>(1);
+            let (results, outbox) = mpsc::sync_channel::<Group>(2);
             let spawned = std::thread::Builder::new()
                 .name(format!("iamf-{hand}"))
                 .spawn(move || {
                     let Ok(mut share) = take.recv() else {
                         return;
                     };
-                    for mut batch in inputs {
-                        share.run(&mut batch);
-                        if results.send(batch).is_err() {
+                    for mut group in inputs {
+                        for batch in &mut group.frames[..group.used] {
+                            share.run(batch);
+                            if batch.failed.is_some() {
+                                break;
+                            }
+                        }
+                        if results.send(group).is_err() {
                             break;
                         }
                     }
@@ -142,6 +160,9 @@ impl Crew {
 
         let mut crew = Self {
             hands: Vec::with_capacity(hands),
+            depth,
+            filling: 0,
+            in_flight: 0,
             at,
         };
         let shares = started.into_iter().zip(&mine).zip(split(coder, &mine));
@@ -160,6 +181,13 @@ impl Crew {
                         .collect()
                 })
                 .collect();
+            // Reserve packet space per substream for either backend. The
+            // payload can still grow if a future encoder needs more.
+            let capacity = match &coder {
+                #[cfg(feature = "opus")]
+                Coder::Opus { .. } if depth > 1 => 4096 * substreams_of.len(),
+                _ => 0,
+            };
             let share = Share {
                 coder,
                 substreams: local,
@@ -168,16 +196,23 @@ impl Crew {
             // The thread is waiting for it: started, it has not ended.
             give.send(share)
                 .unwrap_or_else(|_| unreachable!("a started hand waits for its share"));
+            let group = || Group {
+                frames: (0..depth)
+                    .map(|_| Batch {
+                        number: 0,
+                        channels: vec![vec![0; frame]; channels.len()],
+                        payload: Vec::with_capacity(capacity),
+                        ends: Vec::with_capacity(substreams_of.len()),
+                        failed: None,
+                    })
+                    .collect(),
+                used: 0,
+            };
             crew.hands.push(Hand {
                 inbox: Some(inbox),
                 outbox,
-                batch: Some(Batch {
-                    number: 0,
-                    channels: vec![vec![0; frame]; channels.len()],
-                    payload: Vec::new(),
-                    ends: Vec::new(),
-                    failed: None,
-                }),
+                group: Some(group()),
+                spare: (depth > 1).then(group),
                 channels,
                 thread: Some(thread),
             });
@@ -185,40 +220,72 @@ impl Crew {
         Ok(crew)
     }
 
-    /// Code unit `number` of `channels`, every share at once, and wait for
-    /// them all.
-    pub(crate) fn code(&mut self, channels: &[Vec<i32>], number: u64) {
+    /// Queue a unit. Return the number of consecutive units ready for
+    /// output, starting with the oldest outstanding one.
+    pub(crate) fn code(&mut self, channels: &[Vec<i32>], number: u64) -> usize {
         for hand in &mut self.hands {
-            let mut batch = hand
-                .batch
-                .take()
-                .expect("a hand's batch is back between units");
+            let batch = &mut hand.group.as_mut().unwrap().frames[self.filling];
             batch.number = number;
             for (to, &from) in batch.channels.iter_mut().zip(&hand.channels) {
                 to.copy_from_slice(&channels[from]);
             }
-            let sent = hand.inbox.as_ref().map(|inbox| inbox.send(batch));
-            if !matches!(sent, Some(Ok(()))) {
-                panicked(&mut hand.thread);
-            }
         }
+        self.filling += 1;
+        if self.filling == self.depth {
+            self.advance()
+        } else {
+            0
+        }
+    }
+
+    /// Send first, so that a worker can continue while we collect the
+    /// preceding group. With one buffer, collect this very group. At most
+    /// two groups can be outstanding, so workers can always return them
+    /// even if a failed write makes the caller drop the crew immediately.
+    pub(crate) fn advance(&mut self) -> usize {
+        let count = std::mem::take(&mut self.filling);
+        if count > 0 {
+            for hand in &mut self.hands {
+                let mut group = hand.group.take().unwrap();
+                group.used = count;
+                if hand.inbox.as_ref().unwrap().send(group).is_err() {
+                    panicked(&mut hand.thread);
+                }
+            }
+        } else if self.in_flight == 0 {
+            return 0;
+        }
+
+        let ready = if self.depth == 1 {
+            count
+        } else {
+            std::mem::replace(&mut self.in_flight, count)
+        };
         for hand in &mut self.hands {
-            match hand.outbox.recv() {
-                Ok(batch) => hand.batch = Some(batch),
-                Err(_) => panicked(&mut hand.thread),
+            if ready == 0 {
+                hand.group = hand.spare.take();
+            } else {
+                if count == 0 {
+                    hand.spare = hand.group.take();
+                }
+                match hand.outbox.recv() {
+                    Ok(group) => {
+                        debug_assert_eq!(group.used, ready);
+                        hand.group = Some(group);
+                    }
+                    Err(_) => panicked(&mut hand.thread),
+                }
             }
         }
+        ready
     }
 
     /// What substream `substream` of the unit just coded was coded to, or
     /// why it could not be. Asked in the writer's order, an error is met
     /// where one thread would have met it.
-    pub(crate) fn coded(&mut self, substream: usize) -> io::Result<&[u8]> {
+    pub(crate) fn coded(&mut self, frame: usize, substream: usize) -> io::Result<&[u8]> {
         let (hand, i) = self.at[substream];
-        let batch = self.hands[hand]
-            .batch
-            .as_mut()
-            .expect("a hand's batch is back between units");
+        let batch = &mut self.hands[hand].group.as_mut().unwrap().frames[frame];
         if batch
             .failed
             .as_ref()
