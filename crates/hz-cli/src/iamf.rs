@@ -104,6 +104,7 @@ pub(crate) fn open(config: &Config, sample_rate: u32, elements: Vec<Element>) ->
         sample_rate,
         elements,
         hz_iamf::Presentation::default(),
+        None,
     )
 }
 
@@ -113,6 +114,7 @@ pub(crate) fn open_presenting(
     sample_rate: u32,
     elements: Vec<Element>,
     presentation: hz_iamf::Presentation,
+    overlay: Option<&mut overlay::Overlaid>,
 ) -> Result<Output> {
     let iamf_config = hz_iamf::Config {
         elements,
@@ -124,11 +126,19 @@ pub(crate) fn open_presenting(
         presentation,
     };
     let matroska = crate::is_matroska(&config.out).then_some("harlettizer");
+    // File::create truncates. Defer both files until the codec accepts
+    // every substream, and keep the audio untouched if the report fails.
+    let mut io_path = &config.out;
     let writer = Writer::open_with(iamf_config, matroska, || {
+        if let (Some(state), Some(report)) = (overlay, &config.overlaying.report) {
+            io_path = report;
+            state.report = Some(BufWriter::new(File::create(report)?));
+            io_path = &config.out;
+        }
         File::create(&config.out).map(BufWriter::new)
     });
     writer.map_err(|e| match e {
-        hz_iamf::Error::Io(e) => Error::io(&config.out, e),
+        hz_iamf::Error::Io(e) => Error::io(io_path, e),
         hz_iamf::Error::Unsupported(what) => Error::unsupported(&config.out, what),
     })
 }
@@ -766,6 +776,63 @@ mod tests {
         let out = dir.join(format!("{name}-{threads}.{extension}"));
         let ended = encoded(input, out.clone(), case, threads);
         (ended, std::fs::read(&out).unwrap())
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn overlay_outputs_are_opened_only_after_codec_validation() {
+        let dir = fixtures::scratch("iamf", "overlay-validation");
+        let input = fixtures::master(&dir, 4800);
+        let report = dir.join("overlay.jsonl");
+        for extension in ["iamf", "mka", "mkv"] {
+            let out = dir.join(format!("overlay.{extension}"));
+            let encode = |bitrate, frame| {
+                let config = Config {
+                    input: input.clone(),
+                    out: out.clone(),
+                    frames: None,
+                    mono_prefix: None,
+                    codec: Codec::Opus { bitrate },
+                    bits: 24,
+                    frame,
+                    headphones: Headphones::Stereo,
+                    progress: false,
+                    objects: Some(PositionKind::Cart16),
+                    elements: None,
+                    overlay: Some(1),
+                    voices_to_bed: None,
+                    overlaying: overlay::Options {
+                        report: Some(report.clone()),
+                        // The synthetic bed cannot pan every position accurately.
+                        bounds: overlay::Bounds {
+                            cost: 0.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    mixing: Mixing::default(),
+                };
+                run_on(config, false)
+            };
+            encode(96_000, 960).unwrap();
+            let audio = std::fs::read(&out).unwrap();
+            let account = std::fs::read(&report).unwrap();
+            assert!(!audio.is_empty());
+            assert!(account.starts_with(b"element "));
+            for (bitrate, frame) in [(32_000, 960), (48_000, 480)] {
+                if cfg!(feature = "libopus") {
+                    std::fs::write(&report, b"old report").unwrap();
+                    encode(bitrate, frame).unwrap();
+                    assert!(std::fs::read(&out).unwrap() != audio);
+                    assert!(std::fs::read(&report).unwrap().starts_with(b"element "));
+                } else {
+                    let err = encode(bitrate, frame).unwrap_err();
+                    assert!(err.to_string().contains("--features libopus"));
+                    assert!(std::fs::read(&out).unwrap() == audio);
+                    assert!(std::fs::read(&report).unwrap() == account);
+                }
+            }
+        }
     }
 
     /// The temporal units in a standalone sequence: its temporal delimiters.
