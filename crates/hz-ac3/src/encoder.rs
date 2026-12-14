@@ -54,6 +54,10 @@ const CPL: usize = 0;
 const MAX_CHANNELS: usize = 7;
 const MAX_CPL_BANDS: usize = 18;
 
+// Even at 16 bits per bin a whole block fits in a single
+// field of the packed mantissa cost.
+const _: () = assert!(MAX_CHANNELS * COEFS * 16 <= u16::MAX as usize);
+
 /// The speaker arrangement of the full-bandwidth channels (`acmod`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelMode {
@@ -1089,43 +1093,43 @@ impl Encoder {
     /// cost.
     fn bit_alloc(&mut self, set: usize, snr: i32) -> usize {
         let offset = (snr - 240) * 4;
-        for blk in 0..BLOCKS {
-            for ch in self.coded_channels() {
-                if self.strategy[ch][blk] == EXP_REUSE {
-                    continue;
-                }
-                let i = Planes::<u8, COEFS>::index(ch, blk);
-                bitalloc::bap(
-                    &self.mask.data[i],
-                    &self.psd.data[i],
-                    self.start_freq[ch],
-                    self.end_freq[ch],
-                    offset,
-                    self.params.floor,
-                    &mut self.bap[set].data[i],
-                );
-            }
-        }
-        // Reusing a channel's exponents reuses the whole histogram.
-        // Grouping still rounds once per block across all its channels.
-        let mut histograms = [[0u16; 16]; MAX_CHANNELS];
+        // Reused exponents keep the previous channel charge.
+        // Grouping rounds once per block across all channels.
+        let mut charges = [0u64; MAX_CHANNELS];
         let mut bits = 0;
         for blk in 0..BLOCKS {
-            let mut counts = bitalloc::primed_counts();
+            let mut total = 0;
             for ch in self.coded_channels() {
-                let histogram = &mut histograms[ch];
                 if self.strategy[ch][blk] != EXP_REUSE {
-                    histogram.fill(0);
-                    let bap = self.bap[set].at(ch, blk);
+                    let i = Planes::<u8, COEFS>::index(ch, blk);
+                    charges[ch] = bitalloc::bap_and_cost(
+                        &self.mask.data[i],
+                        &self.psd.data[i],
+                        self.start_freq[ch],
+                        self.end_freq[ch],
+                        offset,
+                        self.params.floor,
+                        &mut self.bap[set].data[i],
+                    );
+                }
+                total += charges[ch];
+            }
+            #[cfg(test)]
+            {
+                // Check every trial, including runs that reuse pointers.
+                let mut counts = bitalloc::primed_counts();
+                for ch in self.coded_channels() {
+                    let bap = self.bap[set].at(ch, self.exp_ref[ch][blk]);
                     for &value in &bap[self.start_freq[ch]..self.end_freq[ch]] {
-                        histogram[usize::from(value)] += 1;
+                        counts[usize::from(value)] += 1;
                     }
                 }
-                for (total, &n) in counts.iter_mut().zip(histogram.iter()) {
-                    *total += n;
-                }
+                assert_eq!(
+                    bitalloc::block_bits(total),
+                    bitalloc::mantissa_bits(&counts)
+                );
             }
-            bits += bitalloc::mantissa_bits(&counts);
+            bits += bitalloc::block_bits(total);
         }
         bits
     }
