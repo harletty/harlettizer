@@ -698,6 +698,8 @@ pub(crate) fn choose_prepared(
         // that shift affects the quantisation of this fixed IIR design.
         let mut iir = Taps::default();
         let mut last_shift = None;
+        // Keep each order in its own slot. A rejected fit stays at order zero.
+        let mut filters = [Filter::default(); MAX_ORDER];
         for order in 1..=fitted.orders {
             let Some(quantised) = lpc::quantise_within(&fitted.coefficients[order - 1], order, cap)
             else {
@@ -711,11 +713,21 @@ pub(crate) fn choose_prepared(
                 iir = describe(&taps, second.len());
                 last_shift = Some(quantised.shift);
             }
-            let filter = Filter {
+            filters[order - 1] = Filter {
                 fir: describe(&quantised.coefficients, order),
                 iir,
                 shift: quantised.shift,
             };
+        }
+        let warm = warm_histories(
+            &filters,
+            fitted.orders,
+            &past[past.len().saturating_sub(WARM_UP)..],
+        );
+        for (filter, history) in filters.into_iter().zip(&warm).take(fitted.orders) {
+            if filter.fir.order == 0 {
+                continue;
+            }
             // What would be written: the first filter, and the second only if
             // it is not already in force exactly as it is.
             let second_written = !(continuing
@@ -730,8 +742,7 @@ pub(crate) fn choose_prepared(
             // filter. Also try the history this pair would have left.
             // Reuse the in-force candidate's scratch for the second
             // history. Price the current history first to preserve ties.
-            let warm = history_after(&filter, &past[past.len().saturating_sub(WARM_UP)..]);
-            let installed = install(&warm.residual, filter.iir.order);
+            let installed = install(history, filter.iir.order);
             let fresh = installed.values[..MAX_IIR_ORDER].try_into().unwrap();
             let [current_width, fresh_width] = short_histories(
                 &filter,
@@ -787,6 +798,65 @@ fn same_design(taps: &Taps, shift: u32, design: &[f64]) -> bool {
 /// would have left. Its poles are inside 0.9, so sixty-four samples is well
 /// past where the start stops mattering.
 const WARM_UP: usize = 64;
+
+/// Last two residuals from rest for each fitted FIR order. Warm three
+/// neighbouring orders together so the CPU can advance independent
+/// feedback chains while sharing the same zero-padded input. The one-
+/// and two-tap designs never read older history. As in the fit above,
+/// unused coefficients (including rejected orders) are zero.
+fn warm_histories(
+    filters: &[Filter; MAX_ORDER],
+    orders: usize,
+    samples: &[i32],
+) -> [[i32; MAX_IIR_ORDER]; MAX_ORDER] {
+    let mut result = [[0; MAX_IIR_ORDER]; MAX_ORDER];
+    let mut input = [0; MAX_ORDER + WARM_UP];
+    input[MAX_ORDER..MAX_ORDER + samples.len()].copy_from_slice(samples);
+    let input = &input[..MAX_ORDER + samples.len()];
+    // Each group starts at a known order, so its dot products unroll.
+    #[inline(always)]
+    fn group<const FIRST: usize>(input: &[i32], f: &[Filter], out: &mut [[i32; MAX_IIR_ORDER]]) {
+        let mut prev = [0i64; 3];
+        let mut older = [0i64; 3];
+        let mut overflow = [0u64; 3];
+        for window in input.windows(MAX_ORDER + 1) {
+            for j in 0..3 {
+                let mut sum = 0i64;
+                for k in 0..(FIRST + j) {
+                    sum +=
+                        i64::from(f[j].fir.coefficients[k]) * i64::from(window[MAX_ORDER - 1 - k]);
+                }
+                let [a, b, ..] = f[j].iir.coefficients;
+                let prediction =
+                    (sum + i64::from(b) * older[j] + i64::from(a) * prev[j]) >> f[j].shift;
+                let value = i64::from(window[MAX_ORDER]) - prediction;
+                // Narrow every feedback value to keep subsequent products
+                // bounded. Replay only the overflowing lane with saturation.
+                overflow[j] |= (value ^ (value >> 63)) as u64;
+                older[j] = prev[j];
+                prev[j] = i64::from(value as i32);
+            }
+        }
+        for j in 0..3 {
+            if overflow[j] > i32::MAX as u64 {
+                out[j] = history_after(&f[j], &input[MAX_ORDER..]).residual;
+            } else {
+                out[j][0] = prev[j] as i32;
+                out[j][1] = older[j] as i32;
+            }
+        }
+    }
+    if orders >= 3 {
+        group::<1>(input, filters, &mut result);
+    }
+    if orders >= 6 {
+        group::<4>(input, &filters[3..], &mut result[3..]);
+    }
+    for i in (orders.min(6) / 3 * 3)..orders {
+        result[i] = history_after(&filters[i], samples).residual;
+    }
+    result
+}
 
 /// The state a decoder would hold after running `filter` over `samples`
 /// from rest.
@@ -1354,6 +1424,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grouped_warm_up_matches_each_installed_history() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as i32
+        };
+        let mut overflowed = false;
+        for orders in 0..MAX_ORDER {
+            for iir in 1..=2 {
+                for len in [0, 1, 7, 40, WARM_UP] {
+                    for shift in [8, 13, 15] {
+                        let samples: Vec<_> = (0..len).map(|_| next() >> 8).collect();
+                        let mut filters = [Filter::default(); MAX_ORDER];
+                        for (i, filter) in filters[..orders].iter_mut().enumerate() {
+                            if shift == 13 && i == 1 {
+                                continue;
+                            }
+                            let mut taps = |order| {
+                                let mut coefficients = [0; MAX_ORDER];
+                                for c in &mut coefficients[..order] {
+                                    *c = next() >> 17;
+                                }
+                                describe(&coefficients, order)
+                            };
+                            *filter = Filter {
+                                fir: taps(i + 1),
+                                iir: taps(iir),
+                                shift,
+                            };
+                        }
+                        let warm = warm_histories(&filters, orders, &samples);
+                        for (filter, history) in filters[..orders].iter().zip(&warm) {
+                            let expected = history_after(filter, &samples).residual;
+                            overflowed |= expected[..2]
+                                .iter()
+                                .any(|&v| v == i32::MIN || v == i32::MAX);
+                            assert_eq!(&history[..2], &expected[..2]);
+                            assert_eq!(
+                                install(history, filter.iir.order),
+                                install(&expected, filter.iir.order)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(overflowed);
     }
 
     /// The search as it was before it was bounded, kept verbatim as what the
