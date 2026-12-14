@@ -425,11 +425,8 @@ struct Heights {
     /// The block's headers: the fold matrix, which the fold below is read
     /// from, and the height set's sub-header and navigation table.
     block: dtsx::Block,
-    /// `[height][bed column]`: the Q15 gain a height goes into a column at.
-    gains: Vec<[i32; 8]>,
-    /// The bed column each of the 7.1's input channels is (WAV's L R C LFE
-    /// Lsr Rsr Lss Rss in the bed's C L R LFE Lsr Rsr Lss Rss).
-    columns: [usize; 8],
+    /// One WAV channel and Q15 gain per height in the standard matrix.
+    corners: [(usize, i32); 4],
     /// The 7.1 with the heights in it, interleaved in WAV order, 32-bit:
     /// what the bed encodes and the core is made from.
     composite: Vec<i32>,
@@ -448,6 +445,15 @@ impl Heights {
         let gains = matrix
             .gains()
             .expect("the standard matrix's gains are known");
+        // Matrix order is C L R LFE Lsr Rsr Lss Rss.
+        let wav = [2, 0, 1, 3, 4, 5, 6, 7];
+        assert_eq!(gains.len(), 4);
+        let corners = std::array::from_fn(|h| {
+            let mut active = wav.into_iter().zip(gains[h]).filter(|&(_, g)| g != 0);
+            let corner = active.next().expect("each height feeds a corner");
+            assert!(active.next().is_none());
+            corner
+        });
         let set = Set::new(vec![8, 9, 10, 11], 0, vec![None; 4], None, scalable);
         let header = ChannelSet {
             size: 0,
@@ -477,8 +483,7 @@ impl Heights {
                     },
                 },
             },
-            gains,
-            columns: [1, 2, 0, 3, 4, 5, 6, 7],
+            corners,
             composite: vec![0; FRAME_SAMPLES * 8],
             previous: Parameters::default(),
             data: BitWriter::with_capacity(FRAME_SAMPLES * 4 * 4),
@@ -486,25 +491,22 @@ impl Heights {
         }
     }
 
-    /// The composite sample of bed input channel `ch` at sample `n` of
-    /// `pcm`, in 24-bit units: the channel, and each height's share.
-    fn composite(&self, pcm: &[i32], n: usize, ch: usize) -> i64 {
-        let column = self.columns[ch];
-        let mut x = i64::from(pcm[n * 12 + ch] >> 8);
-        for (h, gains) in self.gains.iter().enumerate() {
-            if gains[column] != 0 {
-                x += i64::from(dtsx::fold(pcm[n * 12 + 8 + h] >> 8, gains[column]));
-            }
+    /// Fold four heights into the bed in 24-bit units. Even four
+    /// full-scale contributions fit in i32 before the range check.
+    #[inline]
+    fn combine(frame: &[i32], corners: &[(usize, i32); 4]) -> [i32; 8] {
+        let mut bed: [i32; 8] = std::array::from_fn(|ch| frame[ch] >> 8);
+        for (&height, &(ch, gain)) in frame[8..].iter().zip(corners) {
+            bed[ch] += dtsx::fold(height >> 8, gain);
         }
-        x
+        bed
     }
 
-    /// Fold `pcm`, a 7.1.4 frame whose corners [`Heights::check`] has
-    /// found room for, into the composite 7.1.
-    fn fold(&mut self, pcm: &[i32]) {
-        for n in 0..FRAME_SAMPLES {
-            for ch in 0..8 {
-                self.composite[n * 8 + ch] = (self.composite(pcm, n, ch) as i32) << 8;
+    fn fold<const CLIP: bool>(&mut self, pcm: &[i32]) {
+        for (frame, dst) in pcm.chunks_exact(12).zip(self.composite.chunks_exact_mut(8)) {
+            for (out, x) in dst.iter_mut().zip(Self::combine(frame, &self.corners)) {
+                let x = if CLIP { clip23(x) } else { x };
+                *out = x << 8;
             }
         }
     }
@@ -512,14 +514,14 @@ impl Heights {
     /// The first corner of `pcm` that its heights take past 24 bits.
     fn check(&self, pcm: &[i32], frame: u64) -> Result<(), Refused> {
         for n in 0..FRAME_SAMPLES {
-            for ch in 0..8 {
-                let x = self.composite(pcm, n, ch);
-                if !(-(1 << 23)..1 << 23).contains(&x) {
+            let input = &pcm[n * 12..][..12];
+            for (channel, value) in Self::combine(input, &self.corners).into_iter().enumerate() {
+                if !(-(1 << 23)..1 << 23).contains(&value) {
                     return Err(Refused::Fold {
                         frame,
-                        channel: ch,
+                        channel,
                         sample: n,
-                        value: x as i32,
+                        value,
                     });
                 }
             }
@@ -535,8 +537,9 @@ struct Row {
     /// Its inverse, in Q16: what brings the core back up from the scale
     /// before a residual is added to it.
     inverse: i32,
-    /// Per rear, the coefficient the decoder subtracts with, in Q15.
-    undo: Vec<i32>,
+    /// At most one rear contributes to a row. Its index in the rear
+    /// set and the Q15 coefficient the decoder subtracts with.
+    rear: Option<(usize, i32)>,
 }
 
 /// Scratch for the predictor and pairing searches.
@@ -640,21 +643,21 @@ impl Encoder {
                     .chunks(3)
                     .map(|row| {
                         let (scale, inverse) = xll::scale(row[0]).expect("checked above");
-                        let undo = row[1..]
-                            .iter()
-                            .map(|&code| {
-                                // FFmpeg's `parse_dmix_coeffs`: the
-                                // coefficient's magnitude over the scale's,
-                                // then the coefficient's sign.
+                        let mut active =
+                            row[1..].iter().enumerate().filter_map(|(index, &code)| {
                                 let c = xll::coefficient(code).expect("checked above");
+                                // As in the decoder, scale the magnitude
+                                // before restoring the coefficient's sign.
                                 let magnitude = mul(inverse.abs(), c.abs(), 16);
-                                if c < 0 { -magnitude } else { magnitude }
-                            })
-                            .collect();
+                                let undo = if c < 0 { -magnitude } else { magnitude };
+                                (undo != 0).then_some((index, undo))
+                            });
+                        let rear = active.next();
+                        assert!(active.next().is_none(), "one rear per side");
                         Row {
                             scale,
                             inverse,
-                            undo,
+                            rear,
                         }
                     })
                     .collect()
@@ -789,25 +792,18 @@ impl Encoder {
             "a frame is {FRAME_SAMPLES} samples of each channel"
         );
         let Some(heights) = &mut self.heights else {
-            self.make_core_input(pcm, channels);
+            self.make_core_input(pcm);
             return &self.core;
         };
-        for n in 0..FRAME_SAMPLES {
-            for ch in 0..8 {
-                let x = heights
-                    .composite(pcm, n, ch)
-                    .clamp(-(1 << 23), (1 << 23) - 1);
-                heights.composite[n * 8 + ch] = (x as i32) << 8;
-            }
-        }
+        heights.fold::<true>(pcm);
         let composite = std::mem::take(&mut heights.composite);
-        self.make_core_input(&composite, 8);
+        self.make_core_input(&composite);
         self.heights.as_mut().expect("a 7.1.4").composite = composite;
         &self.core
     }
 
-    /// [`Encoder::core_input`] of a 5.1 or a 7.1, `channels` wide.
-    fn make_core_input(&mut self, pcm: &[i32], channels: usize) {
+    /// [`Encoder::core_input`] of a 5.1 or a 7.1.
+    fn make_core_input(&mut self, pcm: &[i32]) {
         let (front, rears) = match &self.sets[..] {
             [front, rears] => (front, rears),
             _ => {
@@ -817,17 +813,22 @@ impl Encoder {
         };
         let shift = 32 - u32::from(self.config.bits);
         let (low, high) = (-(1i32 << (31 - shift)), (1i32 << (31 - shift)) - 1);
+        // A 7.1 has one rear per side and no rear contribution to
+        // the other four channels. Use the term selected at setup.
         for (row, (&input, slot)) in self.fold.iter().zip(front.inputs.iter().zip(&front.core)) {
             let slot = slot.expect("the core carries every channel of the first set");
-            for n in 0..FRAME_SAMPLES {
-                // As `fold_rears` folds, rear by rear.
-                let mut x = pcm[n * channels + input] >> shift;
-                for (&rear, &c) in rears.inputs.iter().zip(&row.undo) {
-                    if c != 0 {
-                        x = x.wrapping_add(mul(pcm[n * channels + rear] >> shift, c, 15));
-                    }
+            let scale = |x| mul(x, row.scale, 15).clamp(low, high) << shift;
+            let frames = pcm.chunks_exact(8).zip(self.core.chunks_exact_mut(6));
+            if let Some((index, c)) = row.rear {
+                let rear = rears.inputs[index];
+                for (src, dst) in frames {
+                    let x = src[input] >> shift;
+                    dst[slot] = scale(x.wrapping_add(mul(src[rear] >> shift, c, 15)));
                 }
-                self.core[n * 6 + slot] = mul(x, row.scale, 15).clamp(low, high) << shift;
+            } else {
+                for (src, dst) in frames {
+                    dst[slot] = scale(src[input] >> shift);
+                }
             }
         }
     }
@@ -992,7 +993,7 @@ impl Encoder {
         let parameter_bits = self.parameter_bits;
         match &mut self.heights {
             Some(heights) => {
-                heights.fold(pcm);
+                heights.fold::<false>(pcm);
                 load(&mut heights.set, pcm, channels, 8);
                 decorrelate(
                     &mut heights.set,
@@ -1046,11 +1047,8 @@ impl Encoder {
             return;
         };
         for (plane, row) in front.samples.iter_mut().zip(&self.fold) {
-            for (rear, &c) in rears.samples.iter().zip(&row.undo) {
-                if c == 0 {
-                    continue;
-                }
-                for (x, &y) in plane.iter_mut().zip(rear) {
+            if let Some((index, c)) = row.rear {
+                for (x, &y) in plane.iter_mut().zip(&rears.samples[index]) {
                     *x = x.wrapping_add(mul(y, c, 15));
                 }
             }
