@@ -139,35 +139,63 @@ impl Mixdown {
                     step,
                     remaining,
                 } => {
-                    // The ramp, for as much of it as falls in this span …
-                    let ramped = (*remaining as usize).min(frames);
-                    for i in 0..ramped {
-                        let x = sample(i);
-                        let frame = &mut out[i * channels..(i + 1) * channels];
-                        for ((o, g), s) in frame.iter_mut().zip(gains.iter_mut()).zip(step.iter()) {
-                            *o += x * *g;
-                            *g += *s;
-                        }
-                    }
-                    *remaining -= ramped as u32;
-                    // … landing exactly on the target rather than on the sum
-                    // of its steps …
-                    if *remaining == 0 {
-                        gains.copy_from_slice(target);
-                    }
-                    // … and the rest at a standstill.
-                    if gains.iter().all(|&g| g == 0.0) {
-                        continue;
-                    }
-                    for i in ramped..frames {
-                        let x = sample(i);
-                        let frame = &mut out[i * channels..(i + 1) * channels];
-                        for (o, g) in frame.iter_mut().zip(gains.iter()) {
-                            *o += x * *g;
-                        }
+                    let samples = (0..frames).map(sample);
+                    match channels {
+                        8 => mix_fixed::<8>(samples, out, gains, target, step, remaining),
+                        12 => mix_fixed::<12>(samples, out, gains, target, step, remaining),
+                        _ => mix_object(samples, out, gains, target, step, remaining),
                     }
                 }
             }
+        }
+    }
+}
+
+/// Keep a local copy of one object's gains for the whole span on the
+/// two common bed widths. Only the final values need to be written back.
+fn mix_fixed<const N: usize>(
+    samples: impl ExactSizeIterator<Item = f64>,
+    out: &mut [f64],
+    gains: &mut [f64],
+    target: &[f64],
+    step: &[f64],
+    remaining: &mut u32,
+) {
+    let mut current: [f64; N] = (&*gains).try_into().unwrap();
+    let steps: [f64; N] = step.try_into().unwrap();
+    mix_object(samples, out, &mut current, target, &steps, remaining);
+    gains.copy_from_slice(&current);
+}
+
+#[inline(always)]
+fn mix_object(
+    mut samples: impl ExactSizeIterator<Item = f64>,
+    out: &mut [f64],
+    gains: &mut [f64],
+    target: &[f64],
+    step: &[f64],
+    remaining: &mut u32,
+) {
+    let channels = gains.len();
+    let mut frames = out.chunks_exact_mut(channels);
+    let count = (*remaining as usize).min(samples.len());
+    for (x, frame) in samples.by_ref().take(count).zip(&mut frames) {
+        for j in 0..channels {
+            frame[j] += x * gains[j];
+            gains[j] += step[j];
+        }
+    }
+    *remaining -= count as u32;
+    // Land exactly on the target, independent of accumulated rounding.
+    if *remaining == 0 {
+        gains.copy_from_slice(target);
+    }
+    if gains.iter().all(|&x| x == 0.0) {
+        return;
+    }
+    for (x, frame) in samples.zip(frames) {
+        for j in 0..channels {
+            frame[j] += x * gains[j];
         }
     }
 }
@@ -181,6 +209,80 @@ mod tests {
             position,
             ramp_samples,
             ..Keyframe::default()
+        }
+    }
+
+    #[test]
+    fn object_spans_match_sample_order_and_leave_the_tail_untouched() {
+        for layout in [
+            Layout::stereo(),
+            Layout::surround_7_1(),
+            Layout::surround_7_1_4(),
+        ] {
+            let mut mixer = Mixdown::new(&layout).unwrap();
+            let channels = mixer.channels();
+            mixer.speaker(0, 0);
+            let id = mixer.object(2);
+            mixer.speaker(1, 0);
+            let input: Vec<f32> = (0..96).map(|i| (i as f32 - 24.0) / 37.0).collect();
+            let mut expected = vec![0.125; 32 * channels];
+            let mut got = expected.clone();
+            let mut gains = vec![0.0; channels];
+            for (position, ramp, scale) in [
+                ([0.2, 0.3, 0.5], 0, 0.8),
+                ([-0.7, 0.5, 0.0], 47, 0.3),
+                ([0.3, -0.5, 0.2], 13, 1.0),
+                ([0.0, 0.0, 0.0], 8, 0.0),
+            ] {
+                let mut key = at(position, ramp);
+                key.gain = scale;
+                mixer.update(id, &key);
+                let Route::Object { target, step, .. } = &mixer.sources[id].route else {
+                    unreachable!()
+                };
+                let (target, step) = (target.clone(), step.clone());
+                let mut left = ramp;
+                for frames in [0, 1, 7, 15, 2] {
+                    for i in 0..frames {
+                        let frame = &mut expected[i * channels..(i + 1) * channels];
+                        frame[0] += f64::from(input[3 * i]);
+                        if left == 0 {
+                            gains.copy_from_slice(&target);
+                        }
+                        if left > 0 || gains.iter().any(|&g| g != 0.0) {
+                            for (v, &g) in frame.iter_mut().zip(&gains) {
+                                *v += f64::from(input[3 * i + 2]) * g;
+                            }
+                        }
+                        frame[0] += f64::from(input[3 * i + 1]);
+                        if left > 0 {
+                            for (g, &s) in gains.iter_mut().zip(&step) {
+                                *g += s;
+                            }
+                            left -= 1;
+                        }
+                    }
+                    if left == 0 {
+                        gains.copy_from_slice(&target);
+                    }
+                    mixer.render(&input, 3, frames, &mut got);
+                    assert!(
+                        got.iter()
+                            .zip(&expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                    );
+                    let Route::Object {
+                        gains: actual,
+                        remaining,
+                        ..
+                    } = &mixer.sources[id].route
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(*remaining, left);
+                    assert_eq!(*actual, gains);
+                }
+            }
         }
     }
 

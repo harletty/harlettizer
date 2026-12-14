@@ -91,7 +91,7 @@ struct Plan {
     wide: bool,
     /// Per partition: `Ok(k)` for a Rice parameter, `Err(width)` for the
     /// escape to raw `width`-bit samples.
-    partitions: [Result<u32, u32>; 1 << MAX_PARTITION_ORDER],
+    partitions: [Result<u8, u8>; 1 << MAX_PARTITION_ORDER],
     bits: u64,
 }
 
@@ -434,7 +434,7 @@ fn lpc_residual(samples: &[i64], coefficients: &[i32], shift: u32, out: &mut [i6
     let order = coefficients.len();
     // Adjacent predictions only read the original signal, so a group
     // can share each tap. The shifted samples still fit their input i32.
-    const LANES: usize = 8;
+    const LANES: usize = 16;
     let mut i = order;
     while i + LANES <= samples.len() {
         let mut prediction = [0i64; LANES];
@@ -548,7 +548,6 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
     let span = block >> finest;
     let mut sums = [0u64; 1 << MAX_PARTITION_ORDER];
     let mut widths = [0u32; 1 << MAX_PARTITION_ORDER];
-    let mut lengths = [0u64; 1 << MAX_PARTITION_ORDER];
     for p in 0..count {
         let start = (p * span).saturating_sub(predictor);
         let end = (p + 1) * span - predictor;
@@ -564,7 +563,6 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
         }
         sums[p] = sum;
         widths[p] = 65 - magnitude.leading_zeros();
-        lengths[p] = (end - start) as u64;
     }
 
     let mut best: Option<Plan> = None;
@@ -575,9 +573,8 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
         // predictor shortened the first partition.
         if order != finest {
             for p in 0..partitions {
-                sums[p] = sums[2 * p].saturating_add(sums[2 * p + 1]);
+                sums[p] = sums[2 * p] + sums[2 * p + 1];
                 widths[p] = widths[2 * p].max(widths[2 * p + 1]);
-                lengths[p] = lengths[2 * p] + lengths[2 * p + 1];
             }
         }
         let mut plan = empty_plan(0);
@@ -585,7 +582,9 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
         let mut bits = 2 + 4;
         let mut widest_k = 0;
         for p in 0..partitions {
-            let (sum, n, width) = (sums[p], lengths[p], widths[p]);
+            let (sum, width) = (sums[p], widths[p]);
+            // Only the first partition loses the predictor warm-up.
+            let n = ((block >> order) - if p == 0 { predictor } else { 0 }) as u64;
             let (k, rice) = best_parameter(sum, n);
             // The escape states its width in five bits, so a 32-bit
             // partition has no escape.
@@ -595,11 +594,12 @@ fn plan_rice(residual: &[i64], predictor: usize, block: usize) -> Option<Plan> {
                 u64::MAX
             };
             if rice <= raw && k <= MAX_RICE {
-                plan.partitions[p] = Ok(k);
+                plan.partitions[p] = Ok(k as u8);
                 bits += rice;
                 widest_k = widest_k.max(k);
             } else {
-                plan.partitions[p] = Err(width);
+                debug_assert!(width < 32);
+                plan.partitions[p] = Err(width as u8);
                 bits += raw;
             }
         }
@@ -622,7 +622,11 @@ fn best_parameter(sum: u64, n: u64) -> (u32, u64) {
     // Raising k costs n bits and saves ceil((sum >> k) / 2).
     // The first minimum is therefore the smallest k with sum >> k
     // below 2*n + 1. n is at most one block.
-    let k = (u64::BITS - (sum / (2 * n + 1)).leading_zeros()).min(MAX_RICE);
+    // Align the highest bits, then compare once to see if the aligned
+    // sum still needs a shift. This also handles sums below the limit.
+    let limit = 2 * n + 1;
+    let shift = limit.leading_zeros().saturating_sub(sum.leading_zeros());
+    let k = (shift + u32::from((sum >> shift) >= limit)).min(MAX_RICE);
     (k, n * u64::from(k + 1) + (sum >> k))
 }
 
@@ -638,6 +642,7 @@ fn put_residual(w: &mut BitWriter, residual: &[i64], predictor: usize, block: us
         let values = &residual[start..end];
         match plan.partitions[p] {
             Ok(k) => {
+                let k = u32::from(k);
                 w.put(parameter_bits, k);
                 w.pack(|w| {
                     for &r in values {
@@ -646,6 +651,7 @@ fn put_residual(w: &mut BitWriter, residual: &[i64], predictor: usize, block: us
                 });
             }
             Err(width) => {
+                let width = u32::from(width);
                 w.put(parameter_bits, escape);
                 w.put(5, width);
                 for &r in values {
@@ -934,6 +940,23 @@ mod tests {
                     if fits {
                         assert_eq!(&out[order..], expected);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rice_shift_matches_division_for_every_partition_length() {
+        for n in 1u64..=4608 {
+            let divisor = 2 * n + 1;
+            for shift in 0..=MAX_RICE + 1 {
+                let edge = divisor << shift;
+                for sum in [edge - 1, edge, edge + 1, (1 << 36) * n] {
+                    let k = (u64::BITS - (sum / divisor).leading_zeros()).min(MAX_RICE);
+                    assert_eq!(
+                        best_parameter(sum, n),
+                        (k, n * u64::from(k + 1) + (sum >> k))
+                    );
                 }
             }
         }

@@ -3583,6 +3583,7 @@ impl IntervalDecider {
             // starts, which is nothing: every interval opens with a restart
             // header, and a restart header throws away what it held.
             let mut held = crate::model::Held::default();
+            let mut fits = filter::FitWindows::new();
 
             for index in 0..units {
                 let samples = &prepared[channel][index * width..(index + 1) * width];
@@ -3612,7 +3613,17 @@ impl IntervalDecider {
                 } else {
                     filter::state_from(history.window(), &residuals)
                 };
-                let (coding, _) = filter::choose_with(
+                let window = if restart {
+                    None
+                } else {
+                    fits.take(
+                        modes[channel],
+                        history.window(),
+                        &prepared[channel][index * width..units * width],
+                        width,
+                    )
+                };
+                let (coding, _) = filter::choose_prepared(
                     modes[channel],
                     history.window(),
                     state,
@@ -3623,6 +3634,7 @@ impl IntervalDecider {
                     } else {
                         held.in_force()
                     },
+                    window,
                 );
                 let write_fir = held.restates_fir(&coding.filter);
                 let write_iir = held.restates_iir(&coding.filter);

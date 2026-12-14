@@ -1918,7 +1918,64 @@ fn adaptive_residual(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn adaptive_avx2(x: &[i32], coeff: &[i32], out: &mut [i32]) -> Option<()> {
-    adaptive_batch(x, coeff, out)
+    use std::arch::x86_64::*;
+    const LANES: usize = 32;
+    let order = coeff.len();
+    if x.len() < order + LANES {
+        return adaptive_batch(x, coeff, out);
+    }
+    out[..order].copy_from_slice(&x[..order]);
+    let mut at = order;
+    let mut overflow = _mm256_setzero_si256();
+    loop {
+        let span = &x[at - order..at + LANES];
+        // Include the rounding bias once per sum before adding the
+        // signed products. The tap order matches the portable loop.
+        let mut sums = [[_mm256_set1_epi64x(1 << 15); 2]; LANES / 8];
+        for (k, &tap) in coeff.iter().rev().enumerate() {
+            let weight = _mm256_set1_epi32(tap);
+            for (j, pair) in sums.iter_mut().enumerate() {
+                // Multiply the even and odd samples into separate i64 sums.
+                // SAFETY: the last odd load reads through k + LANES,
+                // at most order + LANES - 1, within span.
+                let ptr = unsafe { span.as_ptr().add(k + j * 8) };
+                for (offset, sum) in pair.iter_mut().enumerate() {
+                    let v = unsafe { _mm256_loadu_si256(ptr.add(offset).cast()) };
+                    *sum = _mm256_add_epi64(*sum, _mm256_mul_epi32(v, weight));
+                }
+            }
+        }
+        let dest = &mut out[at..at + LANES];
+        for (j, [even, odd]) in sums.into_iter().enumerate() {
+            // After rounding, both sums have to fit in signed 48 bits.
+            let biased = |s| _mm256_add_epi64(s, _mm256_set1_epi64x(1 << 47));
+            overflow = _mm256_or_si256(overflow, _mm256_or_si256(biased(even), biased(odd)));
+            // Bits 16..48 of each sum are the signed prediction.
+            // Put the odd ones in the high half of each pair.
+            let p = _mm256_blend_epi32::<0xaa>(
+                _mm256_srli_epi64::<16>(even),
+                _mm256_slli_epi64::<16>(odd),
+            );
+            let clipped = _mm256_max_epi32(
+                _mm256_set1_epi32(-(1 << 23)),
+                _mm256_min_epi32(p, _mm256_set1_epi32((1 << 23) - 1)),
+            );
+            // SAFETY: each group covers eight adjacent samples in both slices.
+            unsafe {
+                let src = _mm256_loadu_si256(span.as_ptr().add(order + j * 8).cast());
+                _mm256_storeu_si256(
+                    dest.as_mut_ptr().add(j * 8).cast(),
+                    _mm256_add_epi32(src, clipped),
+                );
+            }
+        }
+        if at + LANES == x.len() {
+            break;
+        }
+        at = (at + LANES).min(x.len() - LANES);
+    }
+    let mask = _mm256_set1_epi64x(-1i64 << 48);
+    (_mm256_testz_si256(overflow, mask) != 0).then_some(())
 }
 
 #[inline(always)]
