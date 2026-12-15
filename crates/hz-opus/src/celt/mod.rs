@@ -57,7 +57,6 @@ use range_coder::RangeCoder;
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 #[inline]
 fn reject_dc<const CHANNELS: usize>(input: &[f32], output: &mut [f32], state: &mut [f32; 2]) {
@@ -483,6 +482,10 @@ impl State {
 
     /// Queue one packet's input. [Self::take] codes the packets in order.
     pub(super) fn push(&mut self, pcm: &[f32], prepared: Option<&crate::Prepared>) {
+        if self.failed.is_some() {
+            // Nothing is coded any more: [Self::take] says why.
+            return;
+        }
         self.decide(pcm);
         let mut buffer = self.spent.pop().unwrap_or_default();
         buffer.clear();
@@ -512,7 +515,7 @@ impl State {
         }
         self.pushed -= 1;
         if let Some(input) = self.queue.pop_front() {
-            let result = self.packet(&input.pcm, input.prepared.as_ref(), out);
+            let result = self.whole(&input.pcm, input.prepared.as_ref(), out);
             self.spent.push(input.pcm);
             return result;
         }
@@ -553,18 +556,30 @@ impl State {
         }
     }
 
-    /// Code one packet whole, after any that are waiting.
+    /// Queue one packet's input and code the oldest waiting, which is that
+    /// very packet unless others were pushed.
     pub(super) fn packet(
         &mut self,
         pcm: &[f32],
         prepared: Option<&crate::Prepared>,
         out: &mut [u8],
     ) -> Result<(usize, u32), Error> {
-        self.decide(pcm);
-        let Some(head) = self.head.as_mut() else {
+        if self.head.is_none() || self.pushed != 0 {
             self.push(pcm, prepared);
             return self.take(out);
-        };
+        }
+        self.whole(pcm, prepared, out)
+    }
+
+    /// Code one packet whole on this thread.
+    fn whole(
+        &mut self,
+        pcm: &[f32],
+        prepared: Option<&crate::Prepared>,
+        out: &mut [u8],
+    ) -> Result<(usize, u32), Error> {
+        self.decide(pcm);
+        let head = self.head.as_mut().expect("without a helper");
         match &mut self.mode {
             Mode::Undecided => unreachable!(),
             Mode::Silk(silk) => {
@@ -594,28 +609,6 @@ impl State {
                 }
                 Ok(celt.tail.close(&plan, out))
             }
-        }
-    }
-}
-
-/// How long a thread looks for the other's hand-over before it sleeps. A
-/// frame's analysis or coding takes tens of microseconds, and waking a
-/// sleeping thread costs about as much.
-const LOOK: Duration = Duration::from_micros(60);
-
-/// Receive, looking for a while before sleeping.
-fn receive<T>(from: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
-    let start = Instant::now();
-    loop {
-        for _ in 0..32 {
-            match from.try_recv() {
-                Ok(message) => return Ok(message),
-                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
-                Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
-            }
-        }
-        if start.elapsed() >= LOOK {
-            return from.recv();
         }
     }
 }
@@ -684,7 +677,7 @@ impl Helper {
     }
 
     fn recv(&mut self) -> Fronted {
-        match receive(&self.from) {
+        match self.from.recv() {
             Ok(fronted) => fronted,
             // Its thread ended before its work did, which only a panic does.
             Err(_) => match self.thread.take().map(JoinHandle::join) {
@@ -723,7 +716,7 @@ fn analyse(
                 if let Some(found) = $ready {
                     break found;
                 }
-                match receive(&inbox) {
+                match inbox.recv() {
                     Ok(ToFront::Packet(input)) => packets.push_back(input),
                     Ok(ToFront::Go(next)) => go = Some(next),
                     Ok(ToFront::Back(work)) => works.push(work),

@@ -131,7 +131,27 @@ fn a_refused_push_leaves_a_helped_stream_as_it_was() {
 }
 
 #[test]
-fn a_helper_starts_only_before_the_first_push() {
+fn encoding_with_input_waiting_keeps_the_order() {
+    let pcm = signal(960 * 6, 1, 13);
+    let new = || Encoder::for_iamf(Profile::Mono, 64_000, 960).unwrap();
+    let (_, alone) = packets(new(), Profile::Mono, 960, &pcm, None);
+    for helped in [false, true] {
+        let mut encoder = new();
+        assert_eq!(helped && encoder.with_helper(), helped);
+        let mut out = Vec::new();
+        let mut units = pcm.chunks_exact(960);
+        encoder.push(units.next().unwrap()).unwrap();
+        for unit in units {
+            out.push(encoder.encode(unit).unwrap().to_vec());
+        }
+        out.push(encoder.take().unwrap().to_vec());
+        let alone: Vec<_> = alone.iter().map(|(packet, _)| packet.clone()).collect();
+        assert_eq!(alone, out);
+    }
+}
+
+#[test]
+fn a_helper_starts_only_with_no_input_waiting() {
     let pcm = signal(960 * 3, 1, 9);
     let mut encoder = Encoder::for_iamf(Profile::Mono, 64_000, 960).unwrap();
     encoder.push(&pcm[..960]).unwrap();

@@ -21,6 +21,122 @@ struct Share {
     /// Each substream's channels, as indices into its batch's.
     substreams: Vec<Vec<usize>>,
     bits: u32,
+    /// Whether an Opus encoder of its has a thread analysing ahead: its
+    /// units are then handed over before the ones before them are coded.
+    #[cfg(feature = "opus")]
+    ahead: bool,
+    /// A unit that could not be handed over: none is after it.
+    #[cfg(feature = "opus")]
+    refused: bool,
+    /// A unit that could not be coded: those handed over since are not.
+    #[cfg(feature = "opus")]
+    broken: bool,
+}
+
+/// Why a unit after one that failed is not coded.
+#[cfg(feature = "opus")]
+fn after_a_failure() -> io::Error {
+    io::Error::other("a unit before this one could not be coded")
+}
+
+#[cfg(feature = "opus")]
+impl Share {
+    /// Hand each used unit of `group` to the encoders, for [Self::take].
+    fn queue(&mut self, group: &mut Group) {
+        for batch in &mut group.frames[..group.used] {
+            self.push(batch);
+        }
+    }
+
+    /// Hand a unit's input to its substreams' encoders. One that refuses it
+    /// is where the unit fails; the substreams before it are still coded.
+    fn push(&mut self, batch: &mut Batch) {
+        batch.payload.clear();
+        batch.ends.clear();
+        batch.failed = None;
+        batch.queued = 0;
+        if self.refused {
+            batch.failed = Some((0, after_a_failure()));
+            return;
+        }
+        let Coder::Opus { encoders, scratch } = &mut self.coder else {
+            unreachable!("only Opus is handed over ahead")
+        };
+        for (local, encoder) in encoders.iter_mut().enumerate() {
+            let encoder = encoder.native().expect("checked when the crew started");
+            let pushed = match batch.prepared.get(local) {
+                Some((pcm, analysis)) => encoder.push_prepared(pcm, analysis),
+                None => {
+                    let (slices, count) = carried(&batch.channels, &self.substreams[local]);
+                    opus_samples(scratch, &slices[..count], self.bits);
+                    encoder.push(scratch)
+                }
+            };
+            if let Err(e) = pushed {
+                batch.failed = Some((local, io::Error::other(e)));
+                self.refused = true;
+                return;
+            }
+            batch.queued += 1;
+        }
+    }
+
+    /// Code the unit handed over the longest ago, which is `batch`.
+    fn take(&mut self, batch: &mut Batch) {
+        if self.broken {
+            batch.failed = Some((0, after_a_failure()));
+            return;
+        }
+        let Coder::Opus { encoders, .. } = &mut self.coder else {
+            unreachable!("only Opus is handed over ahead")
+        };
+        for (local, encoder) in encoders[..batch.queued].iter_mut().enumerate() {
+            let encoder = encoder.native().expect("checked when the crew started");
+            match encoder.take() {
+                Ok(packet) => {
+                    batch.payload.extend_from_slice(packet);
+                    batch.ends.push(batch.payload.len());
+                }
+                Err(e) => {
+                    // As on one thread: the substreams after it are not coded.
+                    batch.failed = Some((local, io::Error::other(e)));
+                    self.broken = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A hand's thread when its encoders analyse ahead: each group handed
+    /// over as soon as it is here, so that the first frame of one is
+    /// analysed while the last of the group before it is coded.
+    fn work_ahead(&mut self, inputs: mpsc::Receiver<Group>, results: mpsc::SyncSender<Group>) {
+        let mut next: Option<Group> = None;
+        loop {
+            let mut group = match next.take() {
+                Some(group) => group,
+                None => match inputs.recv() {
+                    Ok(mut group) => {
+                        self.queue(&mut group);
+                        group
+                    }
+                    Err(_) => return,
+                },
+            };
+            for i in 0..group.used {
+                if next.is_none() {
+                    if let Ok(mut group) = inputs.try_recv() {
+                        self.queue(&mut group);
+                        next = Some(group);
+                    }
+                }
+                self.take(&mut group.frames[i]);
+            }
+            if results.send(group).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl Share {
@@ -80,6 +196,9 @@ struct Batch {
     /// Replaces the planar channels when the writer analyses a whole bed.
     #[cfg(feature = "opus")]
     prepared: Vec<(Vec<f32>, hz_opus::Prepared)>,
+    /// Its substreams handed to their encoders and not yet coded.
+    #[cfg(feature = "opus")]
+    queued: usize,
     /// Its substreams' payloads, back to back.
     payload: Vec<u8>,
     /// Where each one's ends in `payload`.
@@ -131,6 +250,7 @@ impl Crew {
         config: &crate::stream::Config,
         rendered: bool,
         depth: usize,
+        helpers: usize,
     ) -> Result<Self, Box<Coder>> {
         let (frame, bits) = (config.frame, config.bits);
         #[cfg(feature = "opus")]
@@ -169,6 +289,10 @@ impl Crew {
                     let Ok(mut share) = take.recv() else {
                         return;
                     };
+                    #[cfg(feature = "opus")]
+                    if share.ahead {
+                        return share.work_ahead(inputs, results);
+                    }
                     for mut group in inputs {
                         for batch in &mut group.frames[..group.used] {
                             share.run(batch);
@@ -197,9 +321,15 @@ impl Crew {
         // twice a mono substream's work.
         let mut order: Vec<usize> = (0..substreams.len()).collect();
         order.sort_by_key(|&s| std::cmp::Reverse(substreams[s].channels.len()));
+        // The same order for the analysis threads there are to give: a pair
+        // gains the most from one.
+        #[cfg(feature = "opus")]
+        let helped = &order[..helpers.min(order.len())];
+        #[cfg(not(feature = "opus"))]
+        let _ = helpers;
         let mut load = vec![0usize; hands];
         let mut owner = vec![0usize; substreams.len()];
-        for s in order {
+        for &s in &order {
             let hand = (0..hands).min_by_key(|&h| load[h]).expect("a hand");
             owner[s] = hand;
             load[hand] += substreams[s].channels.len();
@@ -245,11 +375,31 @@ impl Crew {
                 Coder::Opus { .. } if depth > 1 => 4096 * substreams_of.len(),
                 _ => 0,
             };
-            let share = Share {
+            #[cfg_attr(not(feature = "opus"), allow(unused_mut))]
+            let mut share = Share {
                 coder,
                 substreams: local,
                 bits,
+                #[cfg(feature = "opus")]
+                ahead: false,
+                #[cfg(feature = "opus")]
+                refused: false,
+                #[cfg(feature = "opus")]
+                broken: false,
             };
+            // A helper works ahead only on units handed over ahead, which
+            // takes groups of more than one, and only for the native
+            // encoder. A thread that cannot be started is done without.
+            #[cfg(feature = "opus")]
+            if let Coder::Opus { encoders, .. } = &mut share.coder {
+                if depth > 1 && encoders.iter_mut().all(|e| e.native().is_some()) {
+                    for (encoder, s) in encoders.iter_mut().zip(substreams_of) {
+                        if helped.contains(s) {
+                            share.ahead |= encoder.native().is_some_and(|e| e.with_helper());
+                        }
+                    }
+                }
+            }
             // The thread is waiting for it: started, it has not ended.
             give.send(share)
                 .unwrap_or_else(|_| unreachable!("a started hand waits for its share"));
@@ -276,6 +426,8 @@ impl Crew {
                         } else {
                             Vec::new()
                         },
+                        #[cfg(feature = "opus")]
+                        queued: 0,
                         payload: Vec::with_capacity(capacity),
                         ends: Vec::with_capacity(substreams_of.len()),
                         failed: None,

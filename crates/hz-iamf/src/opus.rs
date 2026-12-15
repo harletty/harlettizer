@@ -54,6 +54,15 @@ impl StreamEncoder {
             })
     }
 
+    /// The native encoder, which alone can be handed input ahead.
+    pub(crate) fn native(&mut self) -> Option<&mut hz_opus::Encoder> {
+        match self {
+            Self::Native(e) => Some(e),
+            #[cfg(all(feature = "libopus", test))]
+            Self::Libopus(_) => None,
+        }
+    }
+
     pub(crate) fn lookahead(&self) -> usize {
         match self {
             Self::Native(e) => e.lookahead(),

@@ -172,7 +172,8 @@ impl Encoder {
 
     /// Queue a packet's input, as [Self::encode] takes it, for [Self::take]
     /// to code. Pushing the next packet's before taking this one lets a
-    /// helper thread work ahead.
+    /// helper thread work ahead. With input waiting, [Self::encode] pushes
+    /// its own and takes the oldest packet.
     pub fn push(&mut self, pcm: &[f32]) -> Result<(), Error> {
         self.check(pcm)?;
         self.state.push(pcm, None);

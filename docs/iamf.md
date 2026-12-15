@@ -605,6 +605,22 @@ sees its own samples in order and the writer keeps the trim and position
 blocks with their original unit. Neither the packet duration nor the
 pre-skip changes.
 
+Of the sixteen threads, those the substreams leave over analyse ahead for
+the native Opus encoder, a coupled pair's first: seven for a bed's seven
+substreams, four for twelve objects'. Such a thread runs the input side of
+one substream's encoder — the tonality analysis, the pitch pre-filter, the
+transform and the band energies of the next frame — while the substream's
+own thread codes the bands of the current one. A frame's analysis reads two
+values of the frame before, the rate reservoir and the comb filter's tap
+shape, and starts once that frame's coding has settled them, which is before
+it codes its bands. Each encoder still makes the same calculations in the
+same order on the same values, so the packets do not change. It takes groups
+of two units or more: with `--opus-batch 1` no unit is there to analyse
+ahead. On a five-minute 7.1.4 bed this brought the encode from 1.77 s to
+1.55 s on a 16-core desktop, for 0.9 s more CPU time; with `--objects`
+the substreams wait for the measured render either way, and it changes
+nothing.
+
 For a rendered 7.1.4 bed, the CLI uses `Writer::with_rendered_opus_batch`.
 On x86-64 with AVX-512F available to the process, the writer analyses the
 seven Opus substreams together before handing each packet to its encoder.
