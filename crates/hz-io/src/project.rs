@@ -201,24 +201,26 @@ pub fn to_adm(
     let mut bed_track_uids = Vec::new();
     let mut object_ids = Vec::new();
 
+    let threads = if events.events.len() < THREADS_FROM {
+        1
+    } else {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        cores.min(THREADS)
+    };
+    let ids_of: Vec<Ids> = elements
+        .iter()
+        .zip(1..)
+        .map(|(element, track)| Ids::new(element.type_definition(), track))
+        .collect();
+    let mut blocks_of = blocks_of(&elements, &ids_of, &by_object, frames, sample_rate, threads);
+
     for (index, element) in elements.iter().enumerate() {
         let track = index as u16 + 1;
         let kind = element.type_definition();
-        let ids = Ids::new(kind, track);
+        let ids = &ids_of[index];
 
-        let blocks = match element {
-            Element::Bed { name, .. } => {
-                vec![bed_block(&ids, name, frames, sample_rate, &mut notes)]
-            }
-            Element::Object { id } => object_blocks(
-                &ids,
-                *id,
-                by_object.get(id).map(Vec::as_slice).unwrap_or(&[]),
-                frames,
-                sample_rate,
-                &mut notes,
-            ),
-        };
+        let (blocks, said) = std::mem::take(&mut blocks_of[index]);
+        notes.extend(said);
 
         let frequency = match element {
             // An LFE says it is one with a band limit; without it a renderer
@@ -422,6 +424,91 @@ fn bed_block(
     }
 }
 
+/// From this many events on, the elements' blocks are built on threads.
+const THREADS_FROM: usize = 1 << 13;
+
+/// The most threads the blocks are built on.
+const THREADS: usize = 8;
+
+/// Each element's blocks and what there was to note about them, in the
+/// elements' order.
+///
+/// An element's blocks are made of its own events and nothing else, so a
+/// long programme's are built several elements at a time: an object's
+/// events lie scattered through the stream, and walking them is waiting
+/// for memory more than computing.
+fn blocks_of(
+    elements: &[Element],
+    ids: &[Ids],
+    by_object: &BTreeMap<u32, Vec<&Event>>,
+    frames: u64,
+    sample_rate: u32,
+    threads: usize,
+) -> Vec<(Vec<AudioBlockFormat>, Vec<String>)> {
+    let one = |index: usize| {
+        let ids = &ids[index];
+        let mut notes = Vec::new();
+        let blocks = match &elements[index] {
+            Element::Bed { name, .. } => {
+                vec![bed_block(ids, name, frames, sample_rate, &mut notes)]
+            }
+            Element::Object { id } => object_blocks(
+                ids,
+                *id,
+                by_object.get(id).map(Vec::as_slice).unwrap_or(&[]),
+                frames,
+                sample_rate,
+                &mut notes,
+            ),
+        };
+        (blocks, notes)
+    };
+    in_turns(elements.len(), threads.min(elements.len()), one)
+}
+
+/// `one(0)`, `one(1)`, … up to `count`, in that order, computed on up to
+/// `threads` threads, this one included: each takes the next index nobody
+/// has taken, so a thread that could not be started costs only its share of
+/// the speed.
+fn in_turns<T: Send>(count: usize, threads: usize, one: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if threads < 2 {
+        return (0..count).map(one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break done;
+            }
+            done.push((index, one(index)));
+        }
+    };
+    let mut done = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("blocks".into())
+                    .spawn_scoped(scope, &work)
+                    .ok()
+            })
+            .collect();
+        let mut done = work();
+        for helper in helpers {
+            match helper.join() {
+                Ok(more) => done.extend(more),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
 /// An object's blocks, one per event, each lasting until the next.
 fn object_blocks(
     ids: &Ids,
@@ -451,6 +538,7 @@ fn object_blocks(
     let mut ramp = 0u32;
     let mut hints = RenderHints::default();
     let mut blocks = Vec::with_capacity(mine.len().max(1));
+    let prefix = ids.channel_format.replacen("AC_", "AB_", 1);
 
     for (index, event) in mine.iter().enumerate() {
         let start = event.sample_pos.unwrap_or(0);
@@ -511,11 +599,7 @@ fn object_blocks(
         }
 
         blocks.push(AudioBlockFormat {
-            id: format!(
-                "{}_{:08X}",
-                ids.channel_format.replacen("AC_", "AB_", 1),
-                index + 1
-            ),
+            id: format!("{prefix}_{:08X}", index + 1),
             rtime: Some(Time::at_sample(start, sample_rate)),
             duration: Some(Time::at_sample(end - start, sample_rate)),
             cartesian: Some(true),
@@ -839,6 +923,136 @@ mod tests {
         .unwrap();
 
         (config, events)
+    }
+
+    /// A bed and seven objects, two of them without an event, and enough
+    /// events for the blocks to be built on threads.
+    fn long_master() -> (Config, EventStream) {
+        let mut config = String::from(
+            "version: 0.5.1\n\
+             presentations:\n\
+             \x20 - type: home\n\
+             \x20   simplified: false\n\
+             \x20   metadata: t.atmos.metadata\n\
+             \x20   audio: t.atmos.audio\n\
+             \x20   offset: 0.0\n\
+             \x20   bedInstances:\n\
+             \x20     - channels:\n\
+             \x20         - channel: L\n\
+             \x20           ID: 0\n\
+             \x20         - channel: LFE\n\
+             \x20           ID: 3\n\
+             \x20   objects:\n",
+        );
+        for id in 10..17 {
+            config += &format!("      - ID: {id}\n");
+        }
+        let mut events = String::from("sampleRate: 48000\nevents:\n");
+        let moving = [10, 11, 13, 14, 16];
+        for n in 0..THREADS_FROM + 500 {
+            // Unevenly shared, so that the threads finish out of order.
+            let id = moving[(n % 11).min(4)];
+            events += &format!(
+                "  - ID: {id}\n    samplePos: {}\n    pos: [{}, 1, 0]\n",
+                n * 96,
+                n as f64 / 1e5
+            );
+            if n % 301 == 0 {
+                events += "    gain: -3.5\n    rampLength: 480\n    active: false\n";
+            }
+            if n % 301 == 7 {
+                events += "    active: true\n    size: 0.25\n";
+            }
+        }
+        (
+            Config::parse(&config).unwrap(),
+            EventStream::parse(&events).unwrap(),
+        )
+    }
+
+    /// The blocks are each element's own, whatever builds them: on any
+    /// number of threads they are the ones built in turn, in the elements'
+    /// order, and so is what was noted.
+    #[test]
+    fn blocks_built_on_threads_are_the_blocks_built_in_turn() {
+        let (config, events) = long_master();
+        assert!(events.events.len() >= THREADS_FROM);
+        let elements = elements(&config.presentations[0]);
+        let mut by_object: BTreeMap<u32, Vec<&Event>> = BTreeMap::new();
+        for event in &events.events {
+            by_object.entry(event.id.unwrap()).or_default().push(event);
+        }
+        let frames = 2_000_000;
+        let ids: Vec<Ids> = elements
+            .iter()
+            .zip(1..)
+            .map(|(element, track)| Ids::new(element.type_definition(), track))
+            .collect();
+        let in_turn = blocks_of(&elements, &ids, &by_object, frames, 48_000, 1);
+        assert_eq!(in_turn.len(), 9);
+        let blocks: Vec<usize> = in_turn.iter().map(|(blocks, _)| blocks.len()).collect();
+        assert_eq!(blocks[..2], [1, 1]);
+        assert_eq!(
+            blocks[4], 1,
+            "an object without events has its silent block"
+        );
+        assert_eq!(blocks.iter().sum::<usize>(), events.events.len() + 4);
+        let noted: Vec<usize> = in_turn.iter().map(|(_, notes)| notes.len()).collect();
+        assert_eq!(noted, [0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        for threads in [2, 3, 8, 64] {
+            assert_eq!(
+                blocks_of(&elements, &ids, &by_object, frames, 48_000, threads),
+                in_turn,
+                "{threads} threads"
+            );
+        }
+
+        // And through the door: every element's blocks under its own
+        // channel, the notes in the elements' order.
+        let projected = to_adm(path(), &config, 0, &events, 9, frames, 48_000).unwrap();
+        let formats = &projected.adm.channel_formats;
+        assert_eq!(formats.len(), 9);
+        for (format, (blocks, _)) in formats.iter().zip(&in_turn) {
+            assert_eq!(&format.blocks, blocks, "{}", format.name);
+            // Named after the channel they are the blocks of.
+            let named = format.id.replacen("AC_", "AB_", 1);
+            for (block, n) in format.blocks.iter().zip(1..) {
+                assert_eq!(block.id, format!("{named}_{n:08X}"));
+            }
+        }
+        let silent: Vec<&String> = projected
+            .notes
+            .iter()
+            .filter(|note| note.contains("has no events"))
+            .collect();
+        assert_eq!(silent.len(), 2);
+        assert!(silent[0].contains("object 12") && silent[1].contains("object 15"));
+    }
+
+    #[test]
+    fn work_taken_in_turns_comes_back_in_order() {
+        for count in [0, 1, 2, 7, 100] {
+            for threads in [0, 1, 2, 3, 8, 200] {
+                let squares = in_turns(count, threads, |n| {
+                    // The early ones take longest, to finish last.
+                    std::thread::sleep(std::time::Duration::from_micros((count - n) as u64 * 20));
+                    n * n
+                });
+                let expected: Vec<usize> = (0..count).map(|n| n * n).collect();
+                assert_eq!(squares, expected, "{count} on {threads}");
+            }
+        }
+        // Each index is computed once.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        in_turns(50, 4, |_| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        });
+        assert_eq!(calls.into_inner(), 50);
+        // And a panic is the caller's.
+        let panicked = std::panic::catch_unwind(|| {
+            in_turns(8, 4, |n| assert!(n != 5, "the sixth"));
+        });
+        assert!(panicked.is_err());
     }
 
     #[test]
