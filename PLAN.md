@@ -1105,7 +1105,8 @@ What C2b did:
   fit; the binding limit is the **offset**, which a full-coded bed alone can
   pass, and peak-bitrate smoothing (C4) does not shrink the logical frame.
   No offset over 7,884 bytes had been seen, so whether that field too is
-  wider was open — it is: twelve bits, 16,380 bytes, below. Either a navigation form that reaches further, or a stated
+  wider was open — it is: twelve bits, 16,380 bytes, below. Either a
+  navigation form that reaches further, or a stated
   domain: a frame that cannot be navigated is rejected with an error naming
   it, never truncated or re-quantised (`Navigation::word` already refuses
   it). The bed uses the C2b residual coding here, not C2a's full-coded
@@ -1195,7 +1196,8 @@ What C3 did:
     it encodes losslessly, the bed 8,088 bytes at most. A test holds both
     sides: refused at −6 and −18 dBFS, lossless at −72.
 - ✅ **The offset field is twelve bits, not eleven.** Another rendered
-  11-object master, denser than the one above, was refused 3 min 28 s in, its bed 8,260 bytes, and 0.95 % of its
+  11-object master, denser than the one above, was refused 3 min 28 s in,
+  its bed 8,260 bytes, and 0.95 % of its
   frames pass 8,188. A survey of 31 standard-profile streams (15 million
   frames) has 3,340 frames past 8,188 bytes in eleven of them, up to 9,528,
   every one stating its offset with the twelfth bit in what read as the last
@@ -1330,7 +1332,8 @@ What C4 did:
   a sample in 32 bits), the stream states buffer code 0, as the reference
   streams do, and every frame goes out as soon as it is encoded. **At the
   default 24.5 Mb/s that is every layout**: the room is about 30,600 bytes, the
-  largest frame 20,480 (7.1) or 16,400 (7.1.4; 24,592 since the navigation word's twelfth offset bit). Otherwise the encoder looks
+  largest frame 20,480 (7.1) or 16,400 (7.1.4; 24,592 since the navigation
+  word's twelfth offset bit). Otherwise the encoder looks
   `lookahead` frames ahead, 1,024 by default (eleven seconds).
 - ✅ **The domain**: a frame that cannot reach the decoder in time is
   refused with `Refused::PeakRate`, which names the first such frame and
@@ -1406,7 +1409,9 @@ What C5 did:
   `--progress` is the shared reporter. The input/output guard of #47 holds,
   and a frame the navigation word cannot reach still ends the encode with
   `Refused::Navigation` naming it — `frame 0 (from sample 0): …`; what was
-  sent before is left, and a Matroska file is closed around it.
+  sent before is left, and a Matroska file is closed around it. (As it then
+  was: no input reaches that refusal since "The offset field is twelve
+  bits", above, and white noise is encoded.)
 - ✅ **`hz-matroska`**: IAMF's muxer, moved out of `hz-iamf` into a crate of
   its own with no dependency, so that `A_IAMF` and `A_DTS` share one muxer
   rather than two copies of it. A mapping now states its codec id, private

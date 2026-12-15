@@ -730,9 +730,9 @@ mod tests {
     /// 24th waiting for the core that decodes to it, and the threads' are
     /// sent when the read fails. From the noise, frame 22 is refused under
     /// [`TIGHT`]: one thread meets the refusal sending it, before the read;
-    /// on threads
-    /// the read can fail first, and the refusal comes back from the frames
-    /// the threads still have, the stream ending at it as on one thread.
+    /// on threads the read can fail first, and the refusal comes back from
+    /// the frames the threads still have, the stream ending at it as on one
+    /// thread.
     #[test]
     fn a_read_that_fails_stops_the_encode_where_one_thread_stops() {
         let tones = crate::fixtures::scratch("dts", "cut-tones");
