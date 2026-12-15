@@ -1686,7 +1686,6 @@ impl Overlay {
     }
 }
 
-/// What fills each unit's elements.
 /// One object's samples of a unit on their way into the codec's integers:
 /// scaled and gained first, then coded together.
 ///
@@ -1702,9 +1701,10 @@ struct Block {
 }
 
 impl Block {
-    /// `got` frames of `element`'s master channel, from sample `at` of
-    /// `raw`, `stride` channels a frame, into its channel of `q`, `width`
-    /// channels a frame.
+    /// `got` frames of `element`'s master channel from `raw`, `stride`
+    /// channels a frame — the programme's samples from `at` on, which is
+    /// where its path is read — into its channel of `q`, `width` channels a
+    /// frame.
     #[allow(clippy::too_many_arguments)]
     fn fill(
         &mut self,
@@ -1761,6 +1761,7 @@ impl Block {
     }
 }
 
+/// What fills each unit's elements.
 enum Feed {
     /// The bed element and every object as it is.
     Direct(BedFill, Block),
