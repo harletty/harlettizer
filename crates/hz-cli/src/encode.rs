@@ -493,8 +493,9 @@ pub fn run(config: Config) -> Result<()> {
 }
 
 /// [`run`], a folding encode's spans read and folded on a thread of their own
-/// when `threads` and one can be started, or on the caller's, between the
-/// writes: the same stream either way.
+/// when `threads` and one can be started, and a plain encode's units read
+/// on one, or on the caller's, between the writes: the same stream either
+/// way.
 fn run_on(config: Config, threads: bool) -> Result<()> {
     let mut source = Source::open(&config.input, config.mono_prefix.as_deref())?;
     // Creating the output truncates it, and every file of the input is still
@@ -1285,91 +1286,252 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
             })?;
         }
 
-        // No fold: a unit at a time, straight from the source, exactly as
-        // before.
-        None => 'units: loop {
-            if at >= limit {
-                break;
-            }
-            let input = source.read(&mut block);
-            #[cfg(hz_gpu)]
-            if input.is_err() {
-                stream
-                    .write_all(&encoder.stop_on_input_error())
-                    .map_err(|e| Error::io(&config.out, e))?;
-            }
-            let frames = input?;
-            if frames == 0 {
-                break;
-            }
-            block[frames * source_channels..].fill(0);
-            let tail = frames < frame;
-            unit.fill(0);
+        // No fold: a unit at a time, straight from the source — read, spread
+        // across the elements, given its metadata and its level measured on
+        // a thread of its own, a few runs of units ahead of the encoder.
+        //
+        // The encoder's own stages are already on threads of theirs and what
+        // it does on this one is short, so with the reading here too this
+        // thread was what an encode waited for once the filter search had
+        // moved to a device: five minutes at twelve elements took 1.79 s so
+        // and 1.56 s with the reading beside it, 4.65 s and 3.44 s carrying
+        // folds; and with the search on the CPU 3.54 s and 3.21 s, 6.69 s
+        // and 5.53 s carrying folds.
+        //
+        // The reader owns everything it touches: the source, the live
+        // objects, the level detectors and the count that says when a payload
+        // is due. What it decides rides each unit to the encoder, which is
+        // told it in the order it always was: the presentations, the payload,
+        // the dynamic range, then the samples. The same stream.
+        //
+        // Where no thread can be started the reader runs on this one and
+        // hands each run to the writer as it fills it: the same units
+        // written, and the same error said when one fails — only the reader
+        // is never more than the run it is filling ahead.
+        None => {
+            let (runs, from_reader) = std::sync::mpsc::sync_channel::<
+                std::result::Result<Vec<Ready>, Stopped>,
+            >(RUNS_AHEAD);
+            let (free, spare) = std::sync::mpsc::channel::<Vec<Ready>>();
+            let input = &config.input;
+            let parts = &parts;
+            let source = &mut source;
+            let block = &mut block;
+            let live = &mut live;
+            let read = &mut at;
+            let units = &mut units;
+            let payloads = &mut payloads;
+            let folds_due = &mut folds_due;
+            let fold_positions = &mut fold_positions;
+            let fold_stated = &mut fold_stated;
+            let loudness = &mut loudness;
 
-            // To the end of the unit, so that a keyframe inside it is stated
-            // in it — at its own sample, below — and not a unit late.
-            let moved = advance(&mut live, &parts, at + frames as u64 - 1);
-            folds_due |= carries_folds && moved;
-            if folds_due && units.is_multiple_of(BLOCK_UNITS as u64) {
-                if let Some(presentations) =
-                    plain_presentations(&live, &parts, &mut fold_positions, &mut fold_stated)
-                {
-                    encoder.set_presentations(&presentations);
-                    if let Some(loudness) = &mut loudness {
-                        loudness.fold(&presentations);
+            std::thread::scope(|scope| -> Result<()> {
+                // Each run read, or what stopped the reader, goes to `hand`,
+                // which says whether the writer wants any more.
+                let produce = move |hand: &mut dyn FnMut(
+                    std::result::Result<Vec<Ready>, Stopped>,
+                ) -> bool| {
+                    let mut run: Vec<Ready> = Vec::with_capacity(RUN_UNITS);
+                    // Units the writer is done with, to be refilled: a few
+                    // runs of memory for the whole encode.
+                    let mut used: Vec<Ready> = Vec::new();
+                    // What stopped the reader goes after the units read
+                    // before it, which are written first.
+                    let stop = |run: Vec<Ready>,
+                                why: Stopped,
+                                hand: &mut dyn FnMut(
+                        std::result::Result<Vec<Ready>, Stopped>,
+                    ) -> bool| {
+                        if run.is_empty() || hand(Ok(run)) {
+                            hand(Err(why));
+                        }
+                    };
+                    while *read < limit {
+                        let frames = match source.read(block) {
+                            Ok(0) => break,
+                            Ok(frames) => frames,
+                            Err(why) => return stop(run, Stopped::Read(why), hand),
+                        };
+                        block[frames * source_channels..].fill(0);
+                        if used.is_empty()
+                            && let Ok(back) = spare.try_recv()
+                        {
+                            used = back;
+                        }
+                        let mut ready = used.pop().unwrap_or_else(|| Ready {
+                            samples: vec![0i32; frame * elements],
+                            frames: 0,
+                            presentations: None,
+                            payload: None,
+                            gains: [None; hz_mlp::format::MAX_SUBSTREAMS],
+                        });
+                        ready.frames = frames;
+                        ready.presentations = None;
+                        ready.payload = None;
+                        ready.gains = [None; hz_mlp::format::MAX_SUBSTREAMS];
+
+                        // To the end of the unit, so that a keyframe inside
+                        // it is stated in it — at its own sample, below — and
+                        // not a unit late.
+                        let moved = advance(live, parts, *read + frames as u64 - 1);
+                        *folds_due |= carries_folds && moved;
+                        if *folds_due && units.is_multiple_of(BLOCK_UNITS as u64) {
+                            if let Some(presentations) =
+                                plain_presentations(live, parts, fold_positions, fold_stated)
+                            {
+                                if let Some(loudness) = loudness.as_mut() {
+                                    loudness.fold(&presentations);
+                                }
+                                ready.presentations = Some(presentations);
+                            }
+                            *folds_due = false;
+                        }
+                        // Spread the master's channels across the elements
+                        // the stream carries, leaving the padding silent.
+                        ready.samples.fill(0);
+                        for (index, part) in parts.iter().enumerate() {
+                            let Some(source_channel) = part.source_channel() else {
+                                continue;
+                            };
+                            for sample in 0..frame {
+                                ready.samples[sample * elements + index] =
+                                    block[sample * source_channels + source_channel];
+                            }
+                        }
+                        if moved || since_payload >= REFRESH {
+                            let bytes = match programme(live, parts).write() {
+                                Ok(bytes) => bytes,
+                                Err(why) => {
+                                    let why = Error::unsupported(input, format!("metadata: {why}"));
+                                    return stop(run, Stopped::Metadata(why), hand);
+                                }
+                            };
+                            let sample_offset = sample_offset_of(
+                                live.iter().map(|entry| (entry.part_index, &entry.state)),
+                                parts,
+                                *read,
+                                frame,
+                            );
+                            ready.payload = Some(Stated {
+                                bytes,
+                                sample_offset,
+                            });
+                            since_payload = 0;
+                            *payloads += 1;
+                        } else {
+                            since_payload += 1;
+                        }
+                        if let Some(loudness) = loudness.as_mut() {
+                            loudness.measure(&ready.samples, elements, frames, &mut ready.gains);
+                        }
+                        run.push(ready);
+                        *read += frames as u64;
+                        *units += 1;
+                        // A short unit is the stream's last.
+                        if frames < frame {
+                            break;
+                        }
+                        if run.len() == RUN_UNITS {
+                            let full = std::mem::replace(&mut run, Vec::with_capacity(RUN_UNITS));
+                            if !hand(Ok(full)) {
+                                return;
+                            }
+                        }
                     }
-                }
-                folds_due = false;
-            }
-            // Spread the master's channels across the elements the stream
-            // carries, leaving the padding silent.
-            for (index, part) in parts.iter().enumerate() {
-                let Some(source_channel) = part.source_channel() else {
-                    continue;
+                    if !run.is_empty() {
+                        hand(Ok(run));
+                    }
                 };
-                for sample in 0..frame {
-                    unit[sample * elements + index] =
-                        block[sample * source_channels + source_channel];
-                }
-            }
-            if moved || since_payload >= REFRESH {
-                let payload = programme(&live, &parts)
-                    .write()
-                    .map_err(|why| Error::unsupported(&config.input, format!("metadata: {why}")))?;
-                let sample_offset = sample_offset_of(
-                    live.iter().map(|entry| (entry.part_index, &entry.state)),
-                    &parts,
-                    at,
-                    frame,
-                );
-                encoder.set_evolution_at(OAMD_PAYLOAD, &payload, sample_offset);
-                since_payload = 0;
-                payloads += 1;
-            } else {
-                since_payload += 1;
-            }
 
-            if let Some(loudness) = &mut loudness {
-                loudness.state(&mut encoder, &unit, elements, frames);
-            }
-            emit(
-                &mut encoder,
-                &mut stream,
-                &config.out,
-                &unit,
-                elements,
-                frames,
-                tail,
-            )?;
-            at += frames as u64;
-            units += 1;
-            if let Some(progress) = &mut progress {
-                progress.at(at);
-            }
-            if tail {
-                break 'units;
-            }
-        },
+                // One run written, a unit at a time: whether the writer
+                // wants the next one.
+                let mut written = 0u64;
+                let mut write = |run: std::result::Result<Vec<Ready>, Stopped>| -> Result<bool> {
+                    let run = match run {
+                        Ok(run) => run,
+                        Err(Stopped::Read(why)) => {
+                            #[cfg(hz_gpu)]
+                            stream
+                                .write_all(&encoder.stop_on_input_error())
+                                .map_err(|e| Error::io(&config.out, e))?;
+                            return Err(why);
+                        }
+                        Err(Stopped::Metadata(why)) => return Err(why),
+                    };
+                    for ready in &run {
+                        if let Some(presentations) = &ready.presentations {
+                            encoder.set_presentations(presentations);
+                        }
+                        if let Some(stated) = &ready.payload {
+                            encoder.set_evolution_at(
+                                OAMD_PAYLOAD,
+                                &stated.bytes,
+                                stated.sample_offset,
+                            );
+                        }
+                        Loudness::state_gains(&mut encoder, &ready.gains);
+                        let tail = ready.frames < frame;
+                        emit(
+                            &mut encoder,
+                            &mut stream,
+                            &config.out,
+                            &ready.samples,
+                            elements,
+                            ready.frames,
+                            tail,
+                        )?;
+                        written += ready.frames as u64;
+                        if let Some(progress) = &mut progress {
+                            progress.at(written);
+                        }
+                        if tail {
+                            return Ok(false);
+                        }
+                    }
+                    let _ = free.send(run);
+                    Ok(true)
+                };
+                // What stopped the writer, if anything did: the runs come in
+                // the order they were read, and the reader's own failure
+                // after the last of them.
+                let mut failed = None;
+                // The reader on a thread of its own, or still here, where
+                // none could be started.
+                let left = crate::lane::beside(scope, threads, produce, move |mut produce| {
+                    produce(&mut |run| runs.send(run).is_ok())
+                });
+                match left {
+                    None => {
+                        while let Ok(run) = from_reader.recv() {
+                            match write(run) {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(why) => {
+                                    failed = Some(why);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // No thread: each run is written as soon as it is read,
+                    // and the reader stops where the writer does.
+                    Some(mut produce) => produce(&mut |run| match write(run) {
+                        Ok(more) => more,
+                        Err(why) => {
+                            failed = Some(why);
+                            false
+                        }
+                    }),
+                }
+                // Whichever end stopped first, the other may be waiting on
+                // the channel: dropping this end is what lets the reader
+                // finish.
+                drop(free);
+                drop(from_reader);
+                failed.map_or(Ok(()), Err)
+            })?;
+        }
     }
 
     stream
@@ -1756,6 +1918,42 @@ struct Produced {
     presentations: Option<Vec<Presentation>>,
 }
 
+/// One access unit of a plain encode, read and spread across the elements,
+/// and what is stated with it.
+///
+/// What crosses from the thread that reads to the thread that writes — or,
+/// where there is only the one, from the reader to the writer.
+struct Ready {
+    samples: Vec<i32>,
+    frames: usize,
+    /// What each presentation of the stream is, over the elements, when the
+    /// master moved them enough to be worth restating.
+    presentations: Option<Vec<Presentation>>,
+    /// The payload this unit writes, or nothing where it says what the last
+    /// one said.
+    payload: Option<Stated>,
+    /// What each presentation asks of the dynamic range from this unit on,
+    /// in decibels, where the level is measured.
+    gains: [Option<f64>; hz_mlp::format::MAX_SUBSTREAMS],
+}
+
+/// What stopped a plain encode's reader.
+enum Stopped {
+    /// The source: the encoder is told, so that what it leaves behind does
+    /// not depend on what a device still held.
+    Read(Error),
+    /// The metadata of a unit, which would not serialise.
+    Metadata(Error),
+}
+
+/// How many access units a plain encode's reader hands its writer at once: a
+/// tenth of a second at 48 kHz, a restart interval, so that the two threads
+/// meet once an interval rather than at every unit.
+const RUN_UNITS: usize = 128;
+
+/// How many runs a plain encode's reader may be ahead of its writer by.
+const RUNS_AHEAD: usize = 2;
+
 /// What each presentation states, and the detector that decides it.
 ///
 /// One detector per presentation, held across the whole stream: the level a
@@ -1830,6 +2028,13 @@ impl Loudness {
     fn state(&mut self, encoder: &mut Encoder, unit: &[i32], elements: usize, frames: usize) {
         let mut gains = [None; hz_mlp::format::MAX_SUBSTREAMS];
         self.measure(unit, elements, frames, &mut gains);
+        Self::state_gains(encoder, &gains);
+    }
+
+    /// State what [`Loudness::measure`] said each presentation asks for.
+    /// Apart from the measuring, which a plain encode does on the thread
+    /// that reads.
+    fn state_gains(encoder: &mut Encoder, gains: &[Option<f64>; hz_mlp::format::MAX_SUBSTREAMS]) {
         for (substream, gain) in gains.iter().enumerate() {
             if let Some(word) =
                 gain.and_then(|gain| hz_mlp::format::DynamicRange::from_db(gain, DRC_REFRESH))
@@ -4656,9 +4861,14 @@ mod thread_tests {
     /// fourteen elements, more than any of the folds below keep.
     const OBJECTS: usize = 6;
 
+    /// The objects of the master a plain encode carries as it is: with its
+    /// LFE, eleven elements, wider than the 7.1 its presentations fold to —
+    /// narrower, and it would state none.
+    const PLAIN_OBJECTS: usize = 10;
+
     /// How a test encodes the master: `--cluster`, `--overlay`,
-    /// `--presentations`, `--frames`, and whether an overlay keeps the
-    /// guards it refuses a stream by.
+    /// `--presentations`, `--frames`, whether an overlay keeps the guards it
+    /// refuses a stream by, and whether the dynamic range is measured.
     #[derive(Clone, Copy)]
     struct Case {
         name: &'static str,
@@ -4667,6 +4877,7 @@ mod thread_tests {
         presentations: bool,
         frames: Option<u64>,
         guarded: bool,
+        measured: bool,
     }
 
     const PLAIN: Case = Case {
@@ -4676,14 +4887,35 @@ mod thread_tests {
         presentations: false,
         frames: None,
         guarded: false,
+        measured: false,
     };
 
     /// A clustering, one with presentations, one stopped by `--frames` part
     /// way through a span, and an overlay of the last two objects onto the
     /// other twelve elements — which, with its guards, is refused once its
-    /// stream is written.
-    fn cases() -> [Case; 5] {
+    /// stream is written. And the master's own elements with no fold, whose
+    /// units are read on a thread of their own rather than folded on one:
+    /// as they are, with presentations, with the dynamic range measured
+    /// where they are read, and stopped part way through a run of units.
+    fn cases() -> [Case; 9] {
         [
+            PLAIN,
+            Case {
+                name: "plain-presentations",
+                presentations: true,
+                ..PLAIN
+            },
+            Case {
+                name: "plain-measured",
+                presentations: true,
+                measured: true,
+                ..PLAIN
+            },
+            Case {
+                name: "plain-frames",
+                frames: Some(4 * SPAN as u64 + 700),
+                ..PLAIN
+            },
             Case {
                 name: "cluster",
                 cluster: Some(9),
@@ -4741,7 +4973,7 @@ mod thread_tests {
                 },
                 ..overlay::Options::default()
             },
-            drc: None,
+            drc: case.measured.then_some(Drc::Measured),
             beds: Beds::Auto,
             mixing: Mixing::default(),
             smooth_behind: SMOOTHING.behind,
@@ -4750,6 +4982,48 @@ mod thread_tests {
             progress: false,
             fold_search: hz_cluster::place::PASSES,
             settings: hz_io::settings::Settings::default(),
+        }
+    }
+
+    /// The two masters the cases encode, each in a directory of its own: a
+    /// 7.1 bed and objects for the folds, and the LFE and more objects for
+    /// the encodes that carry a master's elements as they are, which take
+    /// no other bed.
+    struct Masters {
+        folded: (std::path::PathBuf, std::path::PathBuf),
+        plain: (std::path::PathBuf, std::path::PathBuf),
+    }
+
+    impl Masters {
+        fn new(name: &str) -> Self {
+            let folded = crate::fixtures::scratch("encode", name);
+            let plain = crate::fixtures::scratch("encode", &format!("{name}-plain"));
+            Self {
+                folded: (
+                    crate::fixtures::master_with(&folded, SAMPLES, OBJECTS),
+                    folded,
+                ),
+                plain: (
+                    crate::fixtures::master_of_objects(&plain, SAMPLES, PLAIN_OBJECTS),
+                    plain,
+                ),
+            }
+        }
+
+        /// The master `case` encodes and the directory it is in.
+        fn of(&self, case: &Case) -> (&Path, &Path) {
+            let (input, dir) = if case.cluster.is_none() && case.overlay.is_none() {
+                &self.plain
+            } else {
+                &self.folded
+            };
+            (input, dir)
+        }
+
+        /// Both masters' audio cut to end at sample `at`.
+        fn cut(&self, at: usize) {
+            cut(&self.folded.1, SAMPLES, at, 8 + OBJECTS);
+            cut(&self.plain.1, SAMPLES, at, 1 + PLAIN_OBJECTS);
         }
     }
 
@@ -4790,13 +5064,14 @@ mod thread_tests {
         encoded(input, dir, &out, case, threads, true)
     }
 
-    /// The audio of the master in `dir`, `samples` long, cut to end at
-    /// sample `at`: the header still says `samples`, so the read there fails.
-    fn cut(dir: &Path, samples: usize, at: usize) {
+    /// The audio of the master in `dir`, `samples` long and `width` channels
+    /// wide, cut to end at sample `at`: the header still says `samples`, so
+    /// the read there fails.
+    fn cut(dir: &Path, samples: usize, at: usize, width: usize) {
         let audio = dir.join("m.atmos.audio");
         let length = std::fs::metadata(&audio).unwrap().len();
-        // Fourteen channels of 24 bits.
-        let missing = ((samples - at) * (8 + OBJECTS) * 3) as u64;
+        // Each channel 24 bits.
+        let missing = ((samples - at) * width * 3) as u64;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&audio)
@@ -4826,12 +5101,13 @@ mod thread_tests {
     /// refused the same way, once the same stream is written.
     #[test]
     fn a_fold_on_the_writers_thread_codes_what_its_own_thread_codes() {
-        let dir = crate::fixtures::scratch("encode", "fold");
-        let input = crate::fixtures::master_with(&dir, SAMPLES, OBJECTS);
+        let masters = Masters::new("fold");
+        let mut streams = Vec::new();
         for case in cases() {
             let name = case.name;
+            let (input, dir) = masters.of(&case);
             let [(inline, alone, told), (threaded, beside, retold)] =
-                [false, true].map(|threads| coded(&input, &dir, &case, threads));
+                [false, true].map(|threads| coded(input, dir, &case, threads));
             if case.guarded {
                 let refused = inline.as_ref().expect_err("refused");
                 assert!(refused.contains("outside"), "{name}: {refused}");
@@ -4843,6 +5119,38 @@ mod thread_tests {
             assert!(alone == beside, "{name}: the same stream on one thread");
             assert_eq!(told.is_empty(), case.overlay.is_none(), "{name}: a report");
             assert!(told == retold, "{name}: the same blocks folded");
+            streams.push((name, alone));
+        }
+        // What the reader decides for the writer reaches the stream: the
+        // presentations it states, and the dynamic range it measures.
+        let stream = |name: &str| &streams.iter().find(|(case, _)| *case == name).unwrap().1;
+        assert!(stream("plain-presentations") != stream("plain"));
+        assert!(stream("plain-measured") != stream("plain-presentations"));
+    }
+
+    /// A plain encode's read failing on the first unit of a run, the run
+    /// before it handed over whole: what was read before is written and the
+    /// same error said, on one thread as with the reader on its own.
+    #[test]
+    fn a_read_that_fails_between_runs_stops_a_reader_where_one_thread_stops() {
+        let masters = Masters::new("cut-between");
+        masters.cut(6 * RUN_UNITS * 40);
+        for case in cases().iter().filter(|case| {
+            case.cluster.is_none() && case.overlay.is_none() && case.frames.is_none()
+        }) {
+            let name = case.name;
+            let (input, dir) = masters.of(case);
+            let (inline, alone, _) = coded(input, dir, case, false);
+            assert!(inline.is_err(), "{name}: the read fails");
+            assert!(
+                !alone.is_empty(),
+                "{name}: what was read before it is written"
+            );
+            for run in 0..8 {
+                let (threaded, beside, _) = coded(input, dir, case, true);
+                assert_eq!(threaded, inline, "{name}, run {run}: said the same way");
+                assert!(alone == beside, "{name}, run {run}: the same stream left");
+            }
         }
     }
 
@@ -4855,13 +5163,15 @@ mod thread_tests {
     #[test]
     fn a_read_that_fails_stops_a_fold_where_one_thread_stops() {
         const CUT: usize = 22 * SPAN + 300;
-        let dir = crate::fixtures::scratch("encode", "cut");
-        let input = crate::fixtures::master_with(&dir, SAMPLES, OBJECTS);
+        let masters = Masters::new("cut");
         let whole: Vec<Vec<u8>> = cases()
             .iter()
-            .map(|case| coded(&input, &dir, case, false).1)
+            .map(|case| {
+                let (input, dir) = masters.of(case);
+                coded(input, dir, case, false).1
+            })
             .collect();
-        cut(&dir, SAMPLES, CUT);
+        masters.cut(CUT);
         // `--frames` stops that case before the cut.
         for (case, whole) in cases()
             .iter()
@@ -4869,7 +5179,8 @@ mod thread_tests {
             .filter(|(case, _)| case.frames.is_none())
         {
             let name = case.name;
-            let (inline, alone, told) = coded(&input, &dir, case, false);
+            let (input, dir) = masters.of(case);
+            let (inline, alone, told) = coded(input, dir, case, false);
             assert!(inline.is_err(), "{name}: the read fails");
             assert!(
                 !alone.is_empty(),
@@ -4877,7 +5188,7 @@ mod thread_tests {
             );
             assert!(alone.len() < whole.len(), "{name}: and no more");
             for run in 0..8 {
-                let (threaded, beside, retold) = coded(&input, &dir, case, true);
+                let (threaded, beside, retold) = coded(input, dir, case, true);
                 assert_eq!(threaded, inline, "{name}, run {run}: said the same way");
                 assert!(alone == beside, "{name}, run {run}: the same stream left");
                 assert!(told == retold, "{name}, run {run}: the same blocks folded");
@@ -4895,16 +5206,16 @@ mod thread_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_write_that_fails_stops_a_fold_where_its_thread_stops() {
-        let dir = crate::fixtures::scratch("encode", "full");
-        let input = crate::fixtures::master_with(&dir, SAMPLES, OBJECTS);
+        let masters = Masters::new("full");
         let full = Path::new("/dev/full");
         for case in cases() {
             let name = case.name;
-            let (inline, _, told) = encoded(&input, &dir, full, &case, false, false);
+            let (input, dir) = masters.of(&case);
+            let (inline, _, told) = encoded(input, dir, full, &case, false, false);
             assert!(inline.is_err(), "{name}: the write fails");
             assert_eq!(told.is_empty(), case.overlay.is_none(), "{name}: a report");
             for run in 0..4 {
-                let (threaded, _, retold) = encoded(&input, &dir, full, &case, true, false);
+                let (threaded, _, retold) = encoded(input, dir, full, &case, true, false);
                 assert_eq!(threaded, inline, "{name}, run {run}: said the same way");
                 assert!(told == retold, "{name}, run {run}: the same blocks folded");
             }
@@ -4934,7 +5245,7 @@ mod thread_tests {
         let write = whole.expect_err("the write fails");
 
         // The audio cut in the span read before the one after is folded.
-        cut(&dir, SAMPLES, (after + 1) * SPAN + 300);
+        cut(&dir, SAMPLES, (after + 1) * SPAN + 300, 8 + OBJECTS);
         // And a master that ends with the span the write fails on.
         let short = crate::fixtures::scratch("encode", "full-at-end");
         let ends = crate::fixtures::master_with(&short, after * SPAN, OBJECTS);

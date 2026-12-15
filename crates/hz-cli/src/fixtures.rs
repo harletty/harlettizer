@@ -23,14 +23,30 @@ pub(crate) fn master_with(dir: &Path, samples: usize, objects: usize) -> PathBuf
         ("Lrs", 6),
         ("Rrs", 7),
     ];
-    let ids = || (BED.len() as u32..).take(objects);
-    let mut config = String::from(
+    master_on(dir, samples, &BED, objects)
+}
+
+/// [`master_with`] with no bed but the LFE, which is the master an encode
+/// carries as it is, with no fold: its channels are the LFE's and then the
+/// objects'.
+pub(crate) fn master_of_objects(dir: &Path, samples: usize, objects: usize) -> PathBuf {
+    master_on(dir, samples, &[("LFE", 3)], objects)
+}
+
+/// A master set in `dir`, `samples` long, of the bed `bed` and `objects`
+/// objects after it, numbered from past the bed's last: its config's path.
+fn master_on(dir: &Path, samples: usize, bed: &[(&str, u32)], objects: usize) -> PathBuf {
+    let first = bed.iter().map(|(_, id)| id + 1).max().unwrap_or(0);
+    let ids = || (first..).take(objects);
+    let stated: Vec<String> = bed.iter().map(|(_, id)| id.to_string()).collect();
+    let mut config = format!(
         "language: eng\nversion: 0.5.1\npresentations:\n  - type: home\n    simplified: \
          false\n    metadata: m.atmos.metadata\n    audio: m.atmos.audio\n    offset: 0.0\n    \
-         fps: 24\n    scBedConfiguration: [0, 1, 2, 3, 4, 5, 6, 7]\n    creationTool: test\n    \
+         fps: 24\n    scBedConfiguration: [{}]\n    creationTool: test\n    \
          creationToolVersion: 0.0.0\n    bedInstances:\n      - channels:\n",
+        stated.join(", ")
     );
-    for (name, id) in BED {
+    for &(name, id) in bed {
         config.push_str(&format!(
             "          - channel: {name}\n            ID: {id}\n"
         ));
@@ -43,7 +59,7 @@ pub(crate) fn master_with(dir: &Path, samples: usize, objects: usize) -> PathBuf
     std::fs::write(&path, config).unwrap();
 
     let mut events = String::from("sampleRate: 48000\nevents:\n");
-    for (_, id) in BED {
+    for &(_, id) in bed {
         events.push_str(&format!(
             "  - ID: {id}\n    samplePos: 0\n    active: true\n    importance: 1.0\n    \
              gain: 0\n    rampLength: 0\n"
@@ -71,7 +87,7 @@ pub(crate) fn master_with(dir: &Path, samples: usize, objects: usize) -> PathBuf
     }
     std::fs::write(dir.join("m.atmos.metadata"), events).unwrap();
 
-    let width = BED.len() + objects;
+    let width = bed.len() + objects;
     let mut audio = hz_io::container::caf::CafWriter::create(
         &dir.join("m.atmos.audio"),
         hz_io::container::pcm::PcmFormat::master(48_000.0, width as u32),
