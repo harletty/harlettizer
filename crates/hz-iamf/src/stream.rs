@@ -506,8 +506,9 @@ impl<W: Write + Seek> Writer<W> {
     }
 
     /// Like [Self::with_threads], but optionally buffer up to two groups of
-    /// Opus units for offline encoding. Pass 1 for synchronous
-    /// pushes. Other codecs and single-threaded encoding stay synchronous.
+    /// units for offline encoding, FLAC's as well as Opus's. Pass 1 for
+    /// synchronous pushes. LPCM and single-threaded encoding stay
+    /// synchronous.
     ///
     /// For larger groups, a push may return before its unit is written.
     /// Errors surface in output order on a later push, drain or finish.
@@ -538,11 +539,6 @@ impl<W: Write + Seek> Writer<W> {
 
     fn with_batch(mut self, threads: usize, batch: usize, rendered: bool) -> Self {
         assert!((1..=16).contains(&batch));
-        let depth = if matches!(self.config.codec, Codec::Opus { .. }) {
-            batch
-        } else {
-            1
-        };
         let hands = threads.min(self.substreams.len());
         let coding = std::mem::replace(&mut self.coding, Coding::Here(Coder::Lpcm));
         self.coding = match coding {
@@ -553,12 +549,12 @@ impl<W: Write + Seek> Writer<W> {
                     hands,
                     &self.config,
                     rendered && self.units == 0,
-                    depth,
+                    batch,
                     threads - hands,
                 ) {
                     Ok(crew) => {
-                        if depth > 1 {
-                            self.pending.resize_with(2 * depth, Pending::default);
+                        if batch > 1 {
+                            self.pending.resize_with(2 * batch, Pending::default);
                         }
                         Coding::Crew(crew)
                     }
@@ -580,7 +576,7 @@ impl<W: Write + Seek> Writer<W> {
         self.config.frame
     }
 
-    /// Temporal units accepted so far, including buffered Opus units.
+    /// Temporal units accepted so far, including buffered units.
     pub fn units(&self) -> u64 {
         self.units
     }
@@ -2113,20 +2109,19 @@ mod tests {
                             let units = obus(&alone).iter().filter(|o| o.0 == 4).count();
                             assert_eq!(units, 6 + usize::from(opus && flushed), "{codec:?}");
                         }
-                        if opus {
-                            // Three threads; then more than there are
-                            // substreams, the rest analysing ahead: for
-                            // some of them, and for each.
-                            for (threads, depths) in
-                                [(3, &[2, 3, 4, 8, 16][..]), (24, &[2, 3]), (64, &[2, 4, 16])]
-                            {
-                                for &depth in depths {
-                                    assert!(
-                                        write(threads, depth) == alone,
-                                        "batch {depth} on {threads}, {width} channels, ending \
-                                         {last}, Matroska {matroska}"
-                                    );
-                                }
+                        // In groups of units, for every codec. Three
+                        // threads; then more than there are substreams, the
+                        // rest analysing ahead for Opus: for some of them,
+                        // and for each.
+                        for (threads, depths) in
+                            [(3, &[2, 3, 4, 8, 16][..]), (24, &[2, 3]), (64, &[2, 4, 16])]
+                        {
+                            for &depth in depths {
+                                assert!(
+                                    write(threads, depth) == alone,
+                                    "{codec:?}, batch {depth} on {threads}, {width} channels, \
+                                     ending {last}, Matroska {matroska}"
+                                );
                             }
                         }
                         for threads in [2, 3, 7, 64] {
@@ -2142,12 +2137,17 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "opus")]
     #[test]
     fn draining_partial_groups_preserves_state_and_can_resume() {
+        draining_partial_groups(Codec::Flac);
+        #[cfg(feature = "opus")]
+        draining_partial_groups(Codec::Opus { bitrate: 96_000 });
+    }
+
+    fn draining_partial_groups(codec: Codec) {
         let config = Config {
             frame: 480,
-            ..config(Codec::Opus { bitrate: 96_000 })
+            ..config(codec)
         };
         let pcm = programme(12, 31 * 480 + 419);
         let loudness = Loudness {
@@ -2175,6 +2175,72 @@ mod tests {
             assert!(reference == encode(3, depth));
             // With threads analysing ahead, which a drain leaves waiting.
             assert!(reference == encode(14, depth));
+        }
+    }
+
+    /// A sink that fails takes the same bytes before it does, whatever the
+    /// groups the units are coded in, and the failure reaches the caller: by
+    /// a push, or by the drain that follows the last.
+    #[test]
+    fn a_failing_sink_takes_the_same_bytes_in_groups_of_units() {
+        struct Short<'a>(Cursor<&'a mut Vec<u8>>, usize);
+        impl Write for Short<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.get_ref().len() + bytes.len() > self.1 {
+                    return Err(io::Error::other("full"));
+                }
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Short<'_> {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        #[allow(unused_mut)]
+        let mut codecs = vec![Codec::Flac];
+        #[cfg(feature = "opus")]
+        codecs.push(Codec::Opus { bitrate: 96_000 });
+        for codec in codecs {
+            let config = Config {
+                frame: 960,
+                ..config(codec)
+            };
+            let pcm = programme(12, 11 * 960);
+            let write = |threads, depth, room| {
+                let mut out = Vec::new();
+                let mut writer = Writer::new(Short(Cursor::new(&mut out), room), config.clone())
+                    .unwrap()
+                    .with_opus_batch(threads, depth);
+                let mut failed = false;
+                for unit in pcm.chunks(960 * 12) {
+                    if writer.push(unit, &[]).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                let failed = failed || writer.drain().is_err();
+                drop(writer);
+                (failed, out)
+            };
+            let (failed, whole) = write(1, 1, usize::MAX);
+            assert!(!failed);
+            // Room for the descriptors and a few units; for all but the last.
+            for room in [whole.len() / 3, whole.len() - 1] {
+                let (failed, alone) = write(1, 1, room);
+                assert!(failed && alone.len() <= room && whole.starts_with(&alone));
+                for (threads, depth) in [(7, 1), (7, 2), (3, 4), (64, 16)] {
+                    let (failed, out) = write(threads, depth, room);
+                    assert!(failed, "{codec:?}: {threads} threads, groups of {depth}");
+                    assert!(
+                        out == alone,
+                        "{codec:?}: {threads} threads, groups of {depth}"
+                    );
+                }
+            }
         }
     }
 

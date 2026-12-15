@@ -467,7 +467,8 @@ enum Command {
 
         /// Opus only. Group 1 to 16 temporal units per worker dispatch.
         /// The default of 2 buffers up to four units. Use 1 to wait for
-        /// each unit to be written before submitting the next.
+        /// each unit to be written before submitting the next. FLAC's
+        /// units go two at a time, on threads.
         #[arg(long, value_name = "UNITS", value_parser = clap::value_parser!(u8).range(1..=16),
               default_value_if("codec", "opus", "2"))]
         opus_batch: Option<u8>,
@@ -1063,7 +1064,7 @@ fn main() -> ExitCode {
             let mixing = mixing.mixing(&input);
             codec.and_then(|codec| {
                 iamf::run(iamf::Config {
-                    opus_batch: usize::from(opus_batch.unwrap_or(1)),
+                    opus_batch: iamf::batch(opus_batch),
                     input,
                     out,
                     frames,
@@ -1098,7 +1099,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iamf_batches_only_opus_by_default() {
+    fn iamf_takes_a_batch_only_for_opus() {
         let batch = |args: &[&str]| {
             let cli = Cli::try_parse_from(
                 ["harlettizer", "iamf", "input.wav", "--out", "output.iamf"]
@@ -1112,6 +1113,10 @@ mod tests {
         };
         assert_eq!(batch(&[]).unwrap(), None);
         assert_eq!(batch(&["--codec", "lpcm"]).unwrap(), None);
+        // What no option says is groups of two: FLAC's.
+        assert_eq!(iamf::batch(None), 2);
+        assert_eq!(iamf::batch(Some(1)), 1);
+        assert_eq!(iamf::batch(Some(16)), 16);
         assert_eq!(batch(&["--codec", "opus"]).unwrap(), Some(2));
         assert_eq!(batch(&["--objects", "--codec", "opus"]).unwrap(), Some(2));
         for n in ["1", "16"] {
