@@ -644,7 +644,14 @@ The loudness and true peak a mix presentation states are measured on a
 thread of their own, a unit or more behind, on the samples a decoder hands
 back: 7.1.4, and the stereo pair it folds to. The meters see every unit in
 order, so they read what they read on one thread. With `--objects` the
-writer has its own thread too, behind the feed, as it already had. Where no
+writer has its own thread too, behind the feed, as it already had, and so
+has the render the meters are fed: the feed's thread says where each
+object's path breaks within the unit and where its renderer is told it is
+going, and the render's thread renders each stretch between them in that
+order, so the meters are handed the samples they always were. On a
+five-minute master of an LFE and eleven objects that took an LPCM encode
+from 0.96 s to 0.76 s, a FLAC one from 1.03 s to 0.86 s, and an Opus one,
+which waits for its substreams, from 1.15 s to 1.12 s. Where no
 thread can be started, all of it runs on the encode's own thread, the bytes
 unchanged.
 
