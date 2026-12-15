@@ -592,9 +592,10 @@ encoder of its own. So `harlettizer iamf` codes each unit's substreams on up
 to sixteen threads of their own, a share of them each, and lays the frames out
 in the order it always does once every share is back. Each substream is coded
 by the same calls, in the same order, as on one thread, so the sequence is
-the same to the byte. There are never more threads than substreams, nor
-than cores: a 7.1.4 bed's seven substreams take seven on seven cores or
-more, and twelve objects' substreams take twelve. A coupled pair counts for
+the same to the byte. There are never more coding threads than substreams,
+nor more threads in all than cores, up to the sixteen: a 7.1.4 bed's seven
+substreams take seven on seven cores or more, and twelve objects'
+substreams take twelve. A coupled pair counts for
 two mono substreams when they are shared out. LPCM stays on one thread:
 copying samples is no work to share.
 
@@ -605,9 +606,10 @@ sees its own samples in order and the writer keeps the trim and position
 blocks with their original unit. Neither the packet duration nor the
 pre-skip changes.
 
-Of the sixteen threads, those the substreams leave over analyse ahead for
-the native Opus encoder, a coupled pair's first: seven for a bed's seven
-substreams, four for twelve objects'. Such a thread runs the input side of
+Of those threads, the ones the substreams leave over analyse ahead for the
+native Opus encoder, a coupled pair's first. How many depends on the cores:
+on sixteen or more, seven for a bed's seven substreams and four for twelve
+objects'; on ten, three for the bed; on eight, one. Such a thread runs the input side of
 one substream's encoder — the tonality analysis, the pitch pre-filter, the
 transform and the band energies of the next frame — while the substream's
 own thread codes the bands of the current one. A frame's analysis reads two

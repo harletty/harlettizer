@@ -514,8 +514,10 @@ impl<W: Write + Seek> Writer<W> {
     /// Call [Self::drain] before reporting an upstream error. A writer
     /// that returned an error is spent. Dropping it discards pending units.
     ///
-    /// With groups of two units or more, the threads `threads` counts past
-    /// one a substream each analyse the next frame for one substream's
+    /// Unlike [Self::with_threads], this can start more threads than there
+    /// are substreams, though never more than `threads`: with groups of two
+    /// units or more, the threads `threads` counts past one a substream each
+    /// analyse the next frame for one substream's
     /// native Opus encoder while its own thread codes the current one
     /// (`hz_opus::Encoder::with_helper`), a coupled pair's first. The
     /// packets are the same.
