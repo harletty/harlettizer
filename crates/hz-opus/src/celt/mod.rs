@@ -205,6 +205,7 @@ impl State {
         pcm: &[f32],
         n: usize,
         profile: Profile,
+        prepared: Option<&crate::Prepared>,
         out: &mut [u8],
     ) -> Result<(usize, u32), Error> {
         let ch = profile.channels();
@@ -223,6 +224,7 @@ impl State {
             },
             n,
             24,
+            prepared,
         );
         if matches!(self.mode, Mode::Undecided) {
             self.mode = if first_stereo_threshold(pcm) == 10_000 {

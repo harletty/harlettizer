@@ -604,6 +604,15 @@ sees its own samples in order and the writer keeps the trim and position
 blocks with their original unit. Neither the packet duration nor the
 pre-skip changes.
 
+For a rendered 7.1.4 bed, the CLI uses `Writer::with_rendered_opus_batch`.
+On x86-64 with AVX-512F available to the process, the writer analyses the
+seven Opus substreams together before handing each packet to its encoder.
+Each lane keeps its own history and the same order of floating-point
+operations. This needs Rust 1.89 or newer at build time. Older compilers,
+the `hz-opus/scalar` feature, other CPUs or layouts, and single-thread
+encoding keep independent analysis. So does `--objects`, even if no objects
+are retained. The ordinary `Writer::with_opus_batch` API keeps that behaviour.
+
 The option takes 1 to 16 units per group. Use `--opus-batch 1` to wait for
 each unit to be written, as the library’s `Writer::with_threads` still does.
 Above 1, the writer can buffer two groups (four units by default) before

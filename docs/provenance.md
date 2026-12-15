@@ -51,7 +51,7 @@ port that is not listed here is a bug.
 | `crates/hz-opus/src/lib.rs` | libopus 1.6.1 (Xiph.Org) | src/opus_encoder.c, celt/celt_encoder.c, src/repacketizer.c | BSD-3-Clause | Stateful interface, frame and input validation, 48 kHz lookahead, default profiles and the IAMF substream bitrate limits. Packet assembly moved to `celt/mod.rs`. |
 | `crates/hz-opus/src/input.rs` | libopus 1.6.1 (Xiph.Org) | celt/celt_encoder.c, celt/static_modes_float.h | BSD-3-Clause | 48 kHz floating-point pre-emphasis without clipping, with one filter state per channel. |
 | `crates/hz-opus/src/mdct.rs` | libopus 1.6.1 (Xiph.Org) | celt/mdct.c, celt/celt_encoder.c | BSD-3-Clause | Forward window, folding, rotations and interleaving of transient blocks. |
-| `crates/hz-opus/src/fft.rs` | libopus 1.6.1 (Xiph.Org) | celt/kiss_fft.c, celt/_kiss_fft_guts.h, celt/static_modes_float.h | BSD-3-Clause | Scalar forward butterflies for radices 2, 3, 4 and 5, factor order and mixed-radix permutation. |
+| `crates/hz-opus/src/fft.rs` | libopus 1.6.1 (Xiph.Org) | celt/kiss_fft.c, celt/_kiss_fft_guts.h, celt/static_modes_float.h | BSD-3-Clause | Shared scalar and vector forward butterflies for radices 2, 3, 4 and 5, factor order and mixed-radix permutation. |
 | `crates/hz-opus/src/tables.rs` | libopus 1.6.1 (Xiph.Org) | celt/static_modes_float.h | BSD-3-Clause | Window, complex twiddles and MDCT rotations for the 48 kHz mode, using the original decimal literals. |
 | `crates/hz-opus/src/bands.rs` | libopus 1.6.1 (Xiph.Org) | celt/bands.c, celt/pitch.h, celt/modes.c | BSD-3-Clause | Standard band edges, scalar band energies and unit vectors. |
 | `crates/hz-opus/src/range.rs` | libopus 1.6.1 (Xiph.Org) | celt/entenc.c, celt/entcode.c, celt/entcode.h, celt/mfrngcod.h | BSD-3-Clause | Range encoder and bit accounting. Raw bytes are flushed eagerly, with checked slice boundaries. |
@@ -72,6 +72,7 @@ port that is not listed here is a bug.
 | `crates/hz-opus/src/celt/range_coder.rs` | opus1 0.3.0 (`13eee3e`) | `src/range_coder.rs` | BSD-3-Clause | Encoder state, speculative coding and rollback, raw bits and Laplace residuals. Uses initialized buffers. |
 | `crates/hz-opus/src/celt/analysis/mod.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/mod.rs` | BSD-3-Clause | Analysis results and input layout specialized to interleaved floating-point audio. |
 | `crates/hz-opus/src/celt/analysis/tonality.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/tonality.rs` | BSD-3-Clause | Streaming tonality, bandwidth and activity analysis. Uses the existing FFT and a 48 kHz downmix. |
+| `crates/hz-opus/src/celt/analysis/wide.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/tonality.rs` | BSD-3-Clause | AVX-512F version of the existing 48 kHz resampler, phase and band statistics. Shares the Rust FFT butterflies. |
 | `crates/hz-opus/src/celt/analysis/mlp.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/mlp.rs` | BSD-3-Clause | Scalar neural network inference for the analysis. |
 | `crates/hz-opus/src/celt/analysis/mlp_data.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/mlp_data.rs` | BSD-3-Clause | Network weights and biases for the analysis. |
 | `crates/hz-opus/src/celt/analysis/tables.rs` | opus1 0.3.0 (`13eee3e`) | `src/analysis/tables.rs` | BSD-3-Clause | Window, band boundaries and transform coefficients for the analysis. |

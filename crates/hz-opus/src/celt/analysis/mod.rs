@@ -50,7 +50,7 @@ mod tables;
 
 mod tonality;
 
-pub use tonality::TonalityAnalysisState;
+pub use tonality::{BedAnalysis, Prepared, TonalityAnalysisState};
 
 pub const LEAK_BANDS: usize = 19;
 

@@ -49,6 +49,85 @@ use super::{AnalysisInfo, AnalysisPcm, LEAK_BANDS, is_digital_silence};
 
 use crate::celt::mathops::{float2int, mac};
 
+#[cfg(hz_avx512)]
+#[path = "wide.rs"]
+#[allow(unsafe_code)]
+mod wide;
+
+const STREAMS: usize = 7;
+
+/// Shared 48 kHz tonality analysis for a 7.1.4 bed (five pairs, two singles).
+/// Each lane keeps its own resampler, overlap and phase history.
+pub struct BedAnalysis {
+    #[cfg(hz_avx512)]
+    state: Box<wide::History>,
+    frame: usize,
+}
+
+/// The analysis for one substream of one IAMF unit.
+#[derive(Clone, Copy, Default)]
+pub struct Prepared {
+    pub(crate) frame: usize,
+    pub(crate) channels: usize,
+    windows: [Window; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Status {
+    #[default]
+    Partial,
+    Silent,
+    Invalid,
+    Active,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Window {
+    status: Status,
+    hp: f32,
+    stats: Stats,
+}
+
+impl BedAnalysis {
+    /// Returns None when the build, CPU, OS or frame size lacks support.
+    pub fn new(frame: usize) -> Option<Self> {
+        #[cfg(hz_avx512)]
+        if matches!(frame, 480 | 960 | 1920 | 2880) {
+            return Some(Self {
+                frame,
+                state: Box::new(wide::History::new()?),
+            });
+        }
+        let _ = frame;
+        None
+    }
+
+    /// Analyse one unit in substream order. Each slice holds one complete
+    /// interleaved Opus frame. Pass each result to [crate::Encoder::encode_prepared].
+    pub fn analyse(&mut self, pcm: [&[f32]; STREAMS]) -> [Prepared; STREAMS] {
+        #[cfg_attr(not(hz_avx512), allow(unused_mut))]
+        let mut results = std::array::from_fn(|i| {
+            let channels = if i < 5 { 2 } else { 1 };
+            assert_eq!(pcm[i].len(), self.frame * channels);
+            Prepared {
+                frame: self.frame,
+                channels,
+                ..Default::default()
+            }
+        });
+        #[cfg(hz_avx512)]
+        self.state.run(pcm, &mut results, self.frame);
+        results
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stats {
+    dc: f32,
+    // Energy, tonal energy, noise and bandwidth energy. The last sum
+    // scales after addition, the first scales each bin before addition.
+    bands: [[f32; 4]; NB_TBANDS],
+}
 pub const NB_FRAMES: usize = 8;
 
 pub const NB_TBANDS: usize = 18;
@@ -234,7 +313,13 @@ impl TonalityAnalysisState {
         self.read_subframe = cursor.1;
     }
 
-    pub fn run(&mut self, pcm: AnalysisPcm<'_>, frame_size: usize, lsb_depth: i32) -> AnalysisInfo {
+    pub fn run(
+        &mut self,
+        pcm: AnalysisPcm<'_>,
+        frame_size: usize,
+        lsb_depth: i32,
+        prepared: Option<&Prepared>,
+    ) -> AnalysisInfo {
         debug_assert!((8..=24).contains(&lsb_depth), "lsb_depth {lsb_depth}");
         let fs = self.fs;
         let block = fs / 50;
@@ -245,7 +330,8 @@ impl TonalityAnalysisState {
         let mut pcm_len = analysis_frame_size - self.analysis_offset;
         let mut offset = self.analysis_offset;
         while pcm_len > 0 {
-            self.tonality_analysis(&pcm, block.min(pcm_len), offset, lsb_depth);
+            let window = prepared.map(|p| &p.windows[(offset / block) as usize]);
+            self.tonality_analysis(&pcm, block.min(pcm_len), offset, lsb_depth, window);
             offset += block;
             pcm_len -= block;
         }
@@ -420,21 +506,14 @@ impl TonalityAnalysisState {
         out
     }
 
-    fn tonality_analysis(&mut self, pcm: &AnalysisPcm<'_>, len: i32, offset: i32, lsb_depth: i32) {
+    fn analyse_window(
+        &mut self,
+        pcm: &AnalysisPcm<'_>,
+        len: i32,
+        offset: i32,
+        lsb_depth: i32,
+    ) -> Window {
         let fs = self.fs;
-        if !self.initialized {
-            self.mem_fill = 240;
-            self.initialized = true;
-        }
-        let count = self.count;
-        let alpha = 1.0 / (10.min(1 + count)) as f32;
-        let alpha_e = 1.0 / (25.min(1 + count)) as f32;
-        // Noise floor related decay for bandwidth detection: -2.2 dB/second.
-        let mut alpha_e2 = 1.0 / (100.min(1 + count)) as f32;
-        if count <= 1 {
-            alpha_e2 = 1.0;
-        }
-
         // len and offset are now at 24 kHz.
         let (len, offset) = match fs {
             48000 => (len / 2, offset / 2),
@@ -456,14 +535,9 @@ impl TonalityAnalysisState {
         if mem_fill + len < buf {
             self.mem_fill = (mem_fill + len) as usize;
             // Not enough samples for a block yet.
-            return;
+            return Window::default();
         }
-        let hp_ener = self.hp_ener_accum;
-        let slot = self.write_pos;
-        self.write_pos += 1;
-        if self.write_pos >= DETECT_SIZE {
-            self.write_pos -= DETECT_SIZE;
-        }
+        let hp = self.hp_ener_accum;
 
         // C 529, is_digital_silence32, which is is_digital_silence in the
         // float build.
@@ -485,17 +559,21 @@ impl TonalityAnalysisState {
         );
         self.mem_fill = (240 + remaining) as usize;
         if is_silence {
-            // On silence, copy the previous analysis (C 549-558).
-            let prev_pos = (slot + DETECT_SIZE - 1) % DETECT_SIZE;
-            self.info[slot] = self.info[prev_pos];
-            return;
+            return Window {
+                status: Status::Silent,
+                hp,
+                ..Window::default()
+            };
         }
         transform::forward(&mut sc.fft);
         // A NaN in the input makes the whole output NaN, so one value is
         // enough to check (C 562).
         if sc.fft[0].0.is_nan() {
-            self.info[slot].valid = false;
-            return;
+            return Window {
+                status: Status::Invalid,
+                hp,
+                ..Window::default()
+            };
         }
         let out = &sc.fft;
         // Phase-based tonality of each bin (C 570-608), and the energy of
@@ -519,6 +597,83 @@ impl TonalityAnalysisState {
             tonality[i] = 0.9 * max(tonality[i], tt - 0.1);
         }
 
+        let mut stats = Stats::default();
+        // The energy of the very first band is special because of DC.
+        {
+            let x1r = 2.0 * out[0].0;
+            let x2r = 2.0 * out[0].1;
+            let mut e = mac(x2r * x2r, x1r, x1r);
+            for &energy in &bin_energy[1..4] {
+                e += energy;
+            }
+            e *= SCALE_ENER;
+            stats.dc = e;
+        }
+        for b in 0..NB_TBANDS {
+            let mut e = 0.0f32;
+            let mut t_e = 0.0f32;
+            let mut n_e = 0.0f32;
+            let mut unscaled = 0.;
+            for i in TBANDS[b]..TBANDS[b + 1] {
+                let bin_e = SCALE_ENER * bin_energy[i];
+                e += bin_e;
+                t_e = mac(t_e, bin_e, max(0.0, tonality[i]));
+                n_e = mac(n_e, bin_e + bin_e, 0.5 - noisiness[i]);
+                unscaled += bin_energy[i];
+            }
+            stats.bands[b] = [e, t_e, n_e, unscaled * SCALE_ENER];
+        }
+        Window {
+            status: Status::Active,
+            hp,
+            stats,
+        }
+    }
+
+    fn tonality_analysis(
+        &mut self,
+        pcm: &AnalysisPcm<'_>,
+        len: i32,
+        offset: i32,
+        lsb_depth: i32,
+        window: Option<&Window>,
+    ) {
+        if !self.initialized {
+            self.mem_fill = 240;
+            self.initialized = true;
+        }
+        let local;
+        let row = if let Some(row) = window {
+            row
+        } else {
+            local = self.analyse_window(pcm, len, offset, lsb_depth);
+            &local
+        };
+        if row.status == Status::Partial {
+            return;
+        }
+        let slot = self.write_pos;
+        self.write_pos = (slot + 1) % DETECT_SIZE;
+        if row.status == Status::Silent {
+            // On silence, copy the previous analysis (C 549-558).
+            self.info[slot] = self.info[(slot + DETECT_SIZE - 1) % DETECT_SIZE];
+            return;
+        }
+        if row.status == Status::Invalid {
+            self.info[slot].valid = false;
+            return;
+        }
+        let hp_ener = row.hp;
+        let stats = &row.stats;
+        let count = self.count;
+        let alpha = 1.0 / (10.min(1 + count)) as f32;
+        let alpha_e = 1.0 / (25.min(1 + count)) as f32;
+        // Noise floor related decay for bandwidth detection: -2.2 dB/second.
+        let mut alpha_e2 = 1.0 / (100.min(1 + count)) as f32;
+        if count <= 1 {
+            alpha_e2 = 1.0;
+        }
+
         let mut frame_tonality = 0.0f32;
         let mut max_frame_tonality = 0.0f32;
         self.info[slot].activity = 0.0;
@@ -533,29 +688,11 @@ impl TonalityAnalysisState {
         let mut band_log2 = [0.0f32; NB_TBANDS + 1];
         let mut log_e = [0.0f32; NB_TBANDS];
         let mut band_tonality = [0.0f32; NB_TBANDS];
-        // The energy of the very first band is special because of DC.
-        {
-            let x1r = 2.0 * out[0].0;
-            let x2r = 2.0 * out[0].1;
-            let mut e = mac(x2r * x2r, x1r, x1r);
-            for &energy in &bin_energy[1..4] {
-                e += energy;
-            }
-            e *= SCALE_ENER;
-            band_log2[0] = HALF_LOG2_E * ((e + 1e-10) as f64).ln() as f32;
-        }
+        band_log2[0] = HALF_LOG2_E * ((stats.dc + 1e-10) as f64).ln() as f32;
         let mut slope = 0.0f32;
         let e_count = self.e_count;
         for b in 0..NB_TBANDS {
-            let mut e = 0.0f32;
-            let mut t_e = 0.0f32;
-            let mut n_e = 0.0f32;
-            for i in TBANDS[b]..TBANDS[b + 1] {
-                let bin_e = SCALE_ENER * bin_energy[i];
-                e += bin_e;
-                t_e = mac(t_e, bin_e, max(0.0, tonality[i]));
-                n_e = mac(n_e, bin_e + bin_e, 0.5 - noisiness[i]);
-            }
+            let [e, t_e, n_e, _] = stats.bands[b];
             // Check for extreme band energies that could cause NaNs later.
             // (C: `!(E<1e9f) || celt_isnan(E)`.)
             if e >= 1e9 || e.is_nan() {
@@ -694,11 +831,7 @@ impl TonalityAnalysisState {
             let band_start = TBANDS[b];
             let band_end = TBANDS[b + 1];
             let width = (band_end - band_start) as f32;
-            let mut e = 0.0f32;
-            for &bin_e in &bin_energy[band_start..band_end] {
-                e += bin_e;
-            }
-            e *= SCALE_ENER;
+            let e = stats.bands[b][3];
             max_e = max(max_e, e);
             if band_start < 64 {
                 below_max_pitch += e;
@@ -730,7 +863,7 @@ impl TonalityAnalysisState {
         // The last two bands have no spectrum, only the energy above 12 kHz.
         // The high-pass filter leaks some energy of low frequencies, so the
         // threshold is higher, without cutting off the band by accident.
-        if fs == 48000 {
+        if self.fs == 48000 {
             let e = hp_ener * (1.0 / 3600.0);
             let noise_ratio = if self.prev_bandwidth == 20 {
                 10.0
@@ -1024,6 +1157,11 @@ fn downmix_and_resample(
     let tmp = &mut tmp[..2 * subframe as usize];
     let ch = pcm.channels;
     let input = &pcm.pcm[2 * offset as usize * ch..];
+    downmix(tmp, input, ch);
+    down2_hp(s, y, tmp) * SCALE_ENER
+}
+
+fn downmix(tmp: &mut [f32], input: &[f32], ch: usize) {
     for (sample, channels) in tmp.iter_mut().zip(input.chunks_exact(ch)) {
         let mut v = channels[0] * 32768.;
         if ch == 2 {
@@ -1031,5 +1169,71 @@ fn downmix_and_resample(
         }
         *sample = v;
     }
-    down2_hp(s, y, tmp) * (1. / 32768. / 32768.)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_windows_match_independent_analysis_bit_for_bit() {
+    assert!(BedAnalysis::new(240).is_none());
+    for frame in [480, 960, 1920, 2880] {
+        let Some(mut bed) = BedAnalysis::new(frame) else {
+            #[cfg(hz_avx512)]
+            assert!(!is_x86_feature_detected!("avx512f"));
+            continue;
+        };
+        let mut states: Vec<_> = (0..STREAMS)
+            .map(|_| {
+                let mut state = TonalityAnalysisState::new(48_000);
+                state.mem_fill = 240;
+                state
+            })
+            .collect();
+        let mut rng = 417123u32;
+        // Start in silence, then stagger stops and restarts across lanes.
+        for n in 0..28 {
+            let pcm: [Vec<f32>; STREAMS] = std::array::from_fn(|lane| {
+                let quiet = n == 0 || (n + 3 * lane) % 17 < 6;
+                let width = if lane < 5 { 2 } else { 1 };
+                (0..frame * width)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 17;
+                        rng ^= rng << 5;
+                        if quiet {
+                            0.
+                        } else {
+                            (rng as i32) as f32 / 2147483648.
+                        }
+                    })
+                    .collect()
+            });
+            let prepared = bed.analyse(pcm.each_ref().map(Vec::as_slice));
+            for (lane, state) in states.iter_mut().enumerate() {
+                let input = AnalysisPcm {
+                    pcm: &pcm[lane],
+                    channels: pcm[lane].len() / frame,
+                    frame_size: frame,
+                };
+                for (j, offset) in (0..frame).step_by(960).enumerate() {
+                    let row = &prepared[lane].windows[j];
+                    let result =
+                        state.analyse_window(&input, frame.min(960) as i32, offset as i32, 24);
+                    assert_eq!(row.status, result.status);
+                    if row.status != Status::Partial {
+                        assert_eq!(row.hp.to_bits(), result.hp.to_bits());
+                    }
+                    if row.status == Status::Active {
+                        assert_eq!(row.stats.dc.to_bits(), result.stats.dc.to_bits());
+                        for (a, b) in row.stats.bands.iter().zip(result.stats.bands) {
+                            assert_eq!(
+                                a.map(f32::to_bits),
+                                b.map(f32::to_bits),
+                                "frame {frame}, unit {n}, lane {lane}, window {j}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

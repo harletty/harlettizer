@@ -500,7 +500,7 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
     }
 
     let mut writer = open(&config, sample_rate, vec![Element::Channels(coded)])?
-        .with_opus_batch(coding_threads(threads), config.opus_batch);
+        .with_rendered_opus_batch(coding_threads(threads), config.opus_batch);
 
     let frame = config.frame;
     let total = config
