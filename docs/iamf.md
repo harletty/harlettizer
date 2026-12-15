@@ -606,6 +606,14 @@ sees its own samples in order and the writer keeps the trim and position
 blocks with their original unit. Neither the packet duration nor the
 pre-skip changes.
 
+FLAC's units go to the workers two at a time as well, wherever there are
+workers, with no option to say otherwise: a FLAC frame is a few
+microseconds' work for a worker, and handing each one over and waiting for
+it cost more than coding it. On a five-minute master of eleven objects this
+brought a 7.1.4 FLAC encode from 0.66 s to 0.54 s and one with `--objects`
+from 0.61 s to 0.55 s, the same bytes written; larger groups gained nothing
+more.
+
 Of those threads, the ones the substreams leave over analyse ahead for the
 native Opus encoder, a coupled pair's first. How many depends on the cores:
 on sixteen or more, seven for a bed's seven substreams and four for twelve
@@ -635,10 +643,10 @@ are retained. The ordinary `Writer::with_opus_batch` API keeps that behaviour.
 The option takes 1 to 16 units per group. Use `--opus-batch 1` to wait for
 each unit to be written, as the library’s `Writer::with_threads` still does.
 Above 1, the writer can buffer two groups (four units by default) before
-emitting the first packets, so an output failure can surface later. The
-last group may be short. The writer drains queued units before
-finalising the sequence or reporting an input failure. With a single
-substream or one coding thread the writer stays synchronous.
+emitting the first packets, so an output failure can surface later — for
+FLAC as for Opus. The last group may be short. The writer drains queued
+units before finalising the sequence or reporting an input failure. With a
+single substream or one coding thread the writer stays synchronous.
 
 The loudness and true peak a mix presentation states are measured on a
 thread of their own, a unit or more behind, on the samples a decoder hands

@@ -166,6 +166,15 @@ const fn stereo_taps(side: usize) -> [(usize, f64); 6] {
     taps
 }
 
+/// Temporal units handed to the coding threads at a time where
+/// `--opus-batch` does not say: FLAC's, and Opus's by the option's default.
+const BATCH: usize = 2;
+
+/// The units a group has: what `--opus-batch` said, or [`BATCH`].
+pub fn batch(asked: Option<u8>) -> usize {
+    asked.map_or(BATCH, usize::from)
+}
+
 /// The loudness of what a decoder hands back, measured as it goes: a 7.1.4
 /// bed, and the stereo pair it folds to the decoder's way.
 pub(crate) struct Measure {
