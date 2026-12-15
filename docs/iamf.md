@@ -648,6 +648,18 @@ FLAC as for Opus. The last group may be short. The writer drains queued
 units before finalising the sequence or reporting an input failure. With a
 single substream or one coding thread the writer stays synchronous.
 
+With no coding to wait for, what bounds a lossless encode is that
+measurement and the render before it. On x86-64 with AVX2 both have loops
+built for it, which make the calculations the baseline's make in the same
+order: the BS.1770 filters of a group of three or two channels — a 7.1.4's
+front three before its LFE, the stereo pair — run in the four-lane loop
+with idle lanes beside them, at half what the loops built for three and for
+two took, and the object mix takes four channels of a frame to a vector
+where it took two. On the same master an LPCM bed went from 0.52 s to
+0.44 s and a FLAC one from 0.56 s to 0.49 s; with `--objects`, 0.54 s to
+0.48 s and 0.57 s to 0.55 s. An Opus encode, bound by its coding, is
+unchanged.
+
 The loudness and true peak a mix presentation states are measured on a
 thread of their own, a unit or more behind, on the samples a decoder hands
 back: 7.1.4, and the stereo pair it folds to. The meters see every unit in
