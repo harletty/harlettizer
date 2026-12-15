@@ -514,6 +514,14 @@ impl<W: Write + Seek> Writer<W> {
     /// Call [Self::drain] before reporting an upstream error. A writer
     /// that returned an error is spent. Dropping it discards pending units.
     ///
+    /// Unlike [Self::with_threads], this can start more threads than there
+    /// are substreams, though never more than `threads`: with groups of two
+    /// units or more, the threads `threads` counts past one a substream each
+    /// analyse the next frame for one substream's
+    /// native Opus encoder while its own thread codes the current one
+    /// (`hz_opus::Encoder::with_helper`), a coupled pair's first. The
+    /// packets are the same.
+    ///
     /// # Panics
     /// Panics if `batch` is outside 1..=16.
     pub fn with_opus_batch(self, threads: usize, batch: usize) -> Self {
@@ -546,6 +554,7 @@ impl<W: Write + Seek> Writer<W> {
                     &self.config,
                     rendered && self.units == 0,
                     depth,
+                    threads - hands,
                 ) {
                     Ok(crew) => {
                         if depth > 1 {
@@ -1983,7 +1992,7 @@ mod tests {
                 for sample in &mut samples {
                     *sample = ((*sample as i64) << bits >> 24) as i32;
                 }
-                let write = |rendered| {
+                let write = |rendered, threads| {
                     let config = Config {
                         frame,
                         bits,
@@ -1991,9 +2000,9 @@ mod tests {
                     };
                     let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
                     let mut writer = if rendered {
-                        writer.with_rendered_opus_batch(7, 2)
+                        writer.with_rendered_opus_batch(threads, 2)
                     } else {
-                        writer.with_opus_batch(7, 2)
+                        writer.with_opus_batch(threads, 2)
                     };
                     for unit in samples.chunks(frame * 12) {
                         writer.push(unit, &[]).unwrap();
@@ -2005,7 +2014,18 @@ mod tests {
                     };
                     writer.finish([meter; 2]).unwrap().into_inner()
                 };
-                assert!(write(true) == write(false), "{bits} bits, {frame} samples");
+                let independent = write(false, 7);
+                assert!(
+                    write(true, 7) == independent,
+                    "{bits} bits, {frame} samples"
+                );
+                // With a thread analysing ahead for each substream too.
+                for rendered in [false, true] {
+                    assert!(
+                        write(rendered, 14) == independent,
+                        "{bits} bits, {frame} samples, analysed ahead, rendered {rendered}"
+                    );
+                }
             }
         }
     }
@@ -2094,11 +2114,19 @@ mod tests {
                             assert_eq!(units, 6 + usize::from(opus && flushed), "{codec:?}");
                         }
                         if opus {
-                            for depth in [2, 3, 4, 8, 16] {
-                                assert!(
-                                    write(3, depth) == alone,
-                                    "batch {depth}, {width} channels, ending {last}, Matroska {matroska}"
-                                );
+                            // Three threads; then more than there are
+                            // substreams, the rest analysing ahead: for
+                            // some of them, and for each.
+                            for (threads, depths) in
+                                [(3, &[2, 3, 4, 8, 16][..]), (24, &[2, 3]), (64, &[2, 4, 16])]
+                            {
+                                for &depth in depths {
+                                    assert!(
+                                        write(threads, depth) == alone,
+                                        "batch {depth} on {threads}, {width} channels, ending \
+                                         {last}, Matroska {matroska}"
+                                    );
+                                }
                             }
                         }
                         for threads in [2, 3, 7, 64] {
@@ -2127,10 +2155,10 @@ mod tests {
             digital_peak: -3.0,
             true_peak: -2.0,
         };
-        let encode = |depth| {
+        let encode = |threads, depth| {
             let mut writer = Writer::new(Cursor::new(Vec::new()), config.clone())
                 .unwrap()
-                .with_rendered_opus_batch(3, depth);
+                .with_rendered_opus_batch(threads, depth);
             writer.drain().unwrap();
             for (i, samples) in pcm.chunks(480 * 12).enumerate() {
                 writer.push(samples, &[]).unwrap();
@@ -2142,9 +2170,55 @@ mod tests {
             }
             writer.finish([loudness; 2]).unwrap().into_inner()
         };
-        let reference = encode(1);
+        let reference = encode(3, 1);
         for depth in [2, 4, 7, 16] {
-            assert!(reference == encode(depth));
+            assert!(reference == encode(3, depth));
+            // With threads analysing ahead, which a drain leaves waiting.
+            assert!(reference == encode(14, depth));
+        }
+    }
+
+    /// A unit Opus refuses fails where it does on one thread, with every
+    /// unit before it written, whether or not threads analyse ahead.
+    #[cfg(feature = "opus")]
+    #[test]
+    fn a_refused_unit_fails_in_its_place_with_threads_analysing_ahead() {
+        let config = Config {
+            frame: 960,
+            bits: 16,
+            ..config(Codec::Opus { bitrate: 96_000 })
+        };
+        let mut pcm = programme(12, 9 * 960);
+        for sample in &mut pcm {
+            *sample >>= 8;
+        }
+        // Past twice full scale, in the sixth unit's fourth channel.
+        pcm[(5 * 960 + 17) * 12 + 3] = 1 << 17;
+        let write = |threads, depth| {
+            let mut out = Vec::new();
+            let mut writer = Writer::new(Cursor::new(&mut out), config.clone())
+                .unwrap()
+                .with_opus_batch(threads, depth);
+            let mut failed = None;
+            for (n, unit) in pcm.chunks(960 * 12).enumerate() {
+                if writer.push(unit, &[]).is_err() {
+                    failed = Some(n);
+                    break;
+                }
+            }
+            if failed.is_none() {
+                assert!(writer.drain().is_err());
+            }
+            drop(writer);
+            let units = obus(&out).iter().filter(|o| o.0 == 4).count();
+            (failed, units, out)
+        };
+        let (failed, units, alone) = write(1, 1);
+        assert_eq!((failed, units), (Some(5), 5));
+        for (threads, depth) in [(7, 2), (14, 2), (14, 4), (64, 16)] {
+            let (_, units, out) = write(threads, depth);
+            assert_eq!(units, 5, "{threads} threads, groups of {depth}");
+            assert!(out == alone, "{threads} threads, groups of {depth}");
         }
     }
 

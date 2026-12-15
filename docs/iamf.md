@@ -592,9 +592,10 @@ encoder of its own. So `harlettizer iamf` codes each unit's substreams on up
 to sixteen threads of their own, a share of them each, and lays the frames out
 in the order it always does once every share is back. Each substream is coded
 by the same calls, in the same order, as on one thread, so the sequence is
-the same to the byte. There are never more threads than substreams, nor
-than cores: a 7.1.4 bed's seven substreams take seven on seven cores or
-more, and twelve objects' substreams take twelve. A coupled pair counts for
+the same to the byte. There are never more coding threads than substreams,
+nor more threads in all than cores, up to the sixteen: a 7.1.4 bed's seven
+substreams take seven on seven cores or more, and twelve objects'
+substreams take twelve. A coupled pair counts for
 two mono substreams when they are shared out. LPCM stays on one thread:
 copying samples is no work to share.
 
@@ -604,6 +605,23 @@ can fill a second group while the workers encode the first. Each encoder
 sees its own samples in order and the writer keeps the trim and position
 blocks with their original unit. Neither the packet duration nor the
 pre-skip changes.
+
+Of those threads, the ones the substreams leave over analyse ahead for the
+native Opus encoder, a coupled pair's first. How many depends on the cores:
+on sixteen or more, seven for a bed's seven substreams and four for twelve
+objects'; on ten, three for the bed; on eight, one. Such a thread runs the input side of
+one substream's encoder — the tonality analysis, the pitch pre-filter, the
+transform and the band energies of the next frame — while the substream's
+own thread codes the bands of the current one. A frame's analysis reads two
+values of the frame before, the rate reservoir and the comb filter's tap
+shape, and starts once that frame's coding has settled them, which is before
+it codes its bands. Each encoder still makes the same calculations in the
+same order on the same values, so the packets do not change. It takes groups
+of two units or more: with `--opus-batch 1` no unit is there to analyse
+ahead. On a five-minute 7.1.4 bed this brought the encode from 1.77 s to
+1.55 s on a 16-core desktop, for 0.9 s more CPU time; with `--objects`
+the substreams wait for the measured render either way, and it changes
+nothing.
 
 For a rendered 7.1.4 bed, the CLI uses `Writer::with_rendered_opus_batch`.
 On x86-64 with AVX-512F available to the process, the writer analyses the

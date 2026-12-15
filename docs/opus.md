@@ -174,6 +174,40 @@ Digital zero still costs more than in the C reference. The next exact
 candidates are the FFT and MDCT, together about 19% of the final mono
 profile, and the remaining pulse search.
 
+### A frame's analysis on a thread of its own
+
+A CELT frame is coded in two parts. The first goes from the input to the
+band energies: pre-emphasis, the transient and tone detectors, the pitch
+pre-filter, the transform. The second decides and codes: the dynamic
+allocation, the time-frequency choice, the coarse energies, the spreading,
+the rate, the allocation and the bands. On the worst coupled pair of a
+five-minute 7.1.4 bed the first is 296 ms of a thread's time and the second
+974 ms, of which 879 ms are the bands.
+
+The first part of a frame reads two values of the frame before it: the
+constrained VBR reservoir, which bounds the frame's bytes, and the tap
+shape the spreading decision chose for the comb filter. Both are settled
+before the allocation, so before the bands. `Encoder::with_helper` gives a
+CELT stream a second thread for the first part, with the tonality analysis
+and the DC filter that precede it. `Encoder::push` queues a packet's input
+and `Encoder::take` codes the oldest packet queued. With the next input
+pushed before a packet is taken, frame N+1 is analysed while the bands of
+frame N are coded. Two frame buffers go back and forth between the threads,
+and each thread sleeps when it has to wait for the other: looking for the
+hand-over for some tens of microseconds first cost several seconds of CPU
+time on that bed and gained nothing measurable.
+
+The two halves are two structs, so the compiler checks that the analysis
+holds nothing the coding writes. Every statement runs in the order it ran
+on one thread, on the same values, and the packets are the same:
+`tests/helper.rs` compares them over the three profiles, every packet
+duration and four rates. A SILK stream, a stream whose first packet has
+yet to choose between SILK and CELT, a stream with packets waiting and a
+thread that cannot be started keep the analysis on the caller's thread.
+The pair's own thread is left with the second part, which is the floor of
+this arrangement: the bands of one frame depend on the range coder's state
+bit by bit.
+
 ### Later experiments outside the bit-exact path
 
 - Try explicit FMA in complex FFT products and MDCT rotations where

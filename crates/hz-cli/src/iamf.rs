@@ -88,7 +88,8 @@ pub(crate) type Output = Writer<BufWriter<File>>;
 /// The most threads a unit's substreams are coded on: one each for up to
 /// sixteen substreams, and at the twenty-eight channels a sequence can carry
 /// no thread has more than two mono substreams, which is what a coupled
-/// pair's thread codes.
+/// pair's thread codes. Those fewer substreams leave over analyse ahead
+/// for Opus: a 7.1.4 bed's seven substreams have one each.
 pub(crate) const THREADS: usize = 16;
 
 /// Threads for the substreams: as many as there are cores, up to
