@@ -27,8 +27,9 @@ __device__ inline int fit_index(int ch, int k, int channels, int units,
 struct Plan {
   int q[8], shift, p, o;
 };
-// Keep both shift hypotheses in VRAM. All quantised FIR coefficients
-// fit in signed 15 bits. A negative shift still requests CPU fallback.
+// Keep the natural and the capped shift hypotheses in VRAM. All
+// quantised FIR coefficients fit in signed 15 bits. A negative shift
+// still requests CPU fallback.
 struct Cached {
   short q[8];
   int shift, p, o;
