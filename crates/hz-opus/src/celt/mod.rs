@@ -52,8 +52,12 @@ fn sort_by<T>(a: &mut [T], f: impl FnMut(&T, &T) -> std::cmp::Ordering) {
 }
 use crate::Profile;
 use analysis::{AnalysisPcm, TonalityAnalysisState};
-use encoder::CeltEncoder;
+use encoder::{Asked, CeltEncoder, Front, Go, Rest, Work};
 use range_coder::RangeCoder;
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[inline]
 fn reject_dc<const CHANNELS: usize>(input: &[f32], output: &mut [f32], state: &mut [f32; 2]) {
@@ -157,7 +161,7 @@ fn first_stereo_threshold(pcm: &[f32]) -> usize {
 
 enum Mode {
     Undecided,
-    Celt(Box<CeltEncoder>),
+    Celt(Box<Celt>),
     Silk(Box<crate::silk::State>),
 }
 impl Mode {
@@ -167,56 +171,85 @@ impl Mode {
         encoder.set_bitrate(rate as i32).unwrap();
         encoder.set_vbr(true);
         encoder.set_constrained_vbr(true);
-        Self::Celt(Box::new(encoder))
+        let (front, rest, works) = encoder.split();
+        Self::Celt(Box::new(Celt {
+            here: Some((Box::new(front), works)),
+            helper: None,
+            tail: Tail {
+                rest,
+                frames: [0; 3825],
+                lens: [0; 3],
+                end: 0,
+                rng: 0,
+            },
+        }))
     }
 }
 
-pub(super) struct State {
-    mode: Mode,
+/// The input's side of a stream: what depends on the samples alone.
+struct Head {
+    profile: Profile,
+    rate: usize,
     analysis: TonalityAnalysisState,
     dc: [f32; 2],
     history: [f32; 384],
-    rate: usize,
     previous_reduction: f32,
 }
-impl State {
-    pub(super) fn new(profile: Profile, rate: usize, frame: Option<usize>) -> Self {
-        let mode = if frame == Some(480) && rate == 12_999 && profile.channels() == 2 {
-            Mode::Undecided
-        } else if frame == Some(480) && rate < 13_000 {
-            Mode::Silk(Box::new(crate::silk::State::new(matches!(
-                profile,
-                Profile::Lfe
-            ))))
-        } else {
-            Mode::celt(profile, rate)
-        };
-        Self {
-            mode,
-            analysis: TonalityAnalysisState::new(48000),
-            dc: [0.; 2],
-            history: [0.; 384],
-            rate,
-            previous_reduction: 0.,
-        }
-    }
-    pub(super) fn packet(
-        &mut self,
-        pcm: &[f32],
-        n: usize,
-        profile: Profile,
-        prepared: Option<&crate::Prepared>,
-        out: &mut [u8],
-    ) -> Result<(usize, u32), Error> {
-        let ch = profile.channels();
+
+/// What a packet's CELT frames share.
+#[derive(Clone, Copy)]
+struct Plan {
+    /// CELT frames in the packet, and samples a channel in each.
+    count: usize,
+    frame: usize,
+    /// The last coded band and the channels coded.
+    band: usize,
+    coded: usize,
+    equivalent: usize,
+    /// The analysis the next frame is coded with.
+    info: analysis::AnalysisInfo,
+}
+
+impl Head {
+    /// Analyse a whole packet and decide what its frames share.
+    fn open(&mut self, pcm: &[f32], prepared: Option<&crate::Prepared>) -> Plan {
+        let ch = self.profile.channels();
+        let n = pcm.len() / ch;
         let frame = n.min(960);
         let count = n / frame;
-        let mut frames = [0; 3825];
-        let mut lens = [0; 3];
         // Analyse the whole input once. For 40/60 ms packets only rewind
         // the read cursor, so each 20 ms frame sees its own analysis.
         let cursor = self.analysis.read_cursor();
-        let mut info = self.analysis.run(
+        let info = self.listen(pcm, prepared);
+        let overhead = (48000 / n).saturating_sub(50);
+        let coded = if ch == 2 && self.rate <= 16_000 + 100 * overhead {
+            1
+        } else {
+            ch
+        };
+        let equivalent = self.rate - (40 * coded + 20) * overhead;
+        let band = end_band(self.profile, equivalent, coded, info);
+        if count > 1 {
+            self.analysis.set_read_cursor(cursor);
+        }
+        Plan {
+            count,
+            frame,
+            band,
+            coded,
+            equivalent,
+            info,
+        }
+    }
+
+    fn listen(
+        &mut self,
+        pcm: &[f32],
+        prepared: Option<&crate::Prepared>,
+    ) -> analysis::AnalysisInfo {
+        let ch = self.profile.channels();
+        let n = pcm.len() / ch;
+        self.analysis.run(
             AnalysisPcm {
                 pcm,
                 channels: ch,
@@ -225,95 +258,101 @@ impl State {
             n,
             24,
             prepared,
-        );
-        if matches!(self.mode, Mode::Undecided) {
-            self.mode = if first_stereo_threshold(pcm) == 10_000 {
-                Mode::Silk(Box::new(crate::silk::State::new(false)))
-            } else {
-                Mode::celt(profile, self.rate)
-            };
+        )
+    }
+
+    /// Analyse frame `index` of the packet `pcm` into `work`.
+    fn frame(
+        &mut self,
+        front: &mut Front,
+        pcm: &[f32],
+        plan: &mut Plan,
+        index: usize,
+        go: Go,
+        work: &mut Work,
+    ) {
+        let ch = self.profile.channels();
+        let frame = plan.frame;
+        let input = &pcm[index * frame * ch..][..frame * ch];
+        if plan.count > 1 {
+            plan.info = self.analysis.get_info(frame);
         }
-        let encoder = match &mut self.mode {
-            Mode::Undecided => unreachable!(),
-            Mode::Celt(celt) => celt,
-            Mode::Silk(silk) => {
-                let mut filtered = [0.; 960];
-                let dst = &mut filtered[..pcm.len()];
-                if ch == 1 {
-                    reject_dc::<1>(pcm, dst, &mut self.dc);
-                } else {
-                    reject_dc::<2>(pcm, dst, &mut self.dc);
-                }
-                return silk.packet(
-                    pcm,
-                    dst,
-                    self.rate,
-                    info.valid.then_some(info.activity_probability),
-                    out,
-                );
-            }
-        };
-        let overhead = (48000 / n).saturating_sub(50);
-        let coded = if ch == 2 && self.rate <= 16_000 + 100 * overhead {
-            1
+        // The Opus audio application adds 4 ms before CELT's 2.5 ms overlap.
+        // Retain the tail even when the frame is shorter than that delay.
+        let delay = 192 * ch;
+        let mut filtered = [0.; 2304];
+        filtered[..delay].copy_from_slice(&self.history[..delay]);
+        // Keep each DC filter's history in a register across the frame.
+        let dst = &mut filtered[delay..delay + input.len()];
+        if ch == 1 {
+            reject_dc::<1>(input, dst, &mut self.dc);
         } else {
-            ch
+            reject_dc::<2>(input, dst, &mut self.dc);
+        }
+        self.history[..delay].copy_from_slice(&filtered[input.len()..][..delay]);
+        if ch == 2 && plan.equivalent < 32_000 {
+            reduce_width(
+                &mut filtered[..input.len()],
+                plan.equivalent,
+                &mut self.previous_reduction,
+            );
+        }
+        // For long packets libopus limits each 20 ms payload to its
+        // nominal byte budget less the TOC byte.
+        let max = if plan.count == 1 {
+            1275
+        } else {
+            (self.rate / 400 - 1).min(1275)
         };
-        let equivalent = self.rate - (40 * coded + 20) * overhead;
-        let band = end_band(profile, equivalent, coded, info);
-        if count > 1 {
-            self.analysis.set_read_cursor(cursor);
+        work.rc = RangeCoder::new_encoder(max as u32);
+        let asked = Asked {
+            end_band: plan.band,
+            stream_channels: plan.coded,
+            analysis: plan.info,
+        };
+        front.run(&filtered[..input.len()], frame, asked, go, work);
+    }
+}
+
+/// The coded side of a CELT stream, and the packet it is filling.
+struct Tail {
+    rest: Rest,
+    frames: [u8; 3825],
+    lens: [usize; 3],
+    end: usize,
+    rng: u32,
+}
+
+impl Tail {
+    /// Code frame `index` of a packet from `work`. `go` is [Rest::run]'s.
+    fn frame(&mut self, index: usize, work: &mut Work, go: impl FnOnce(Go)) -> Result<(), Error> {
+        if index == 0 {
+            self.end = 0;
         }
-        let mut end = 0;
-        let mut rng = 0;
-        for (i, input) in pcm.chunks_exact(frame * ch).enumerate() {
-            if count > 1 {
-                info = self.analysis.get_info(frame);
-            }
-            // The Opus audio application adds 4 ms before CELT's 2.5 ms overlap.
-            // Retain the tail even when the frame is shorter than that delay.
-            let delay = 192 * ch;
-            let mut filtered = [0.; 2304];
-            filtered[..delay].copy_from_slice(&self.history[..delay]);
-            // Keep each DC filter's history in a register across the frame.
-            let dst = &mut filtered[delay..delay + input.len()];
-            if ch == 1 {
-                reject_dc::<1>(input, dst, &mut self.dc);
-            } else {
-                reject_dc::<2>(input, dst, &mut self.dc);
-            }
-            self.history[..delay].copy_from_slice(&filtered[input.len()..][..delay]);
-            if ch == 2 && equivalent < 32_000 {
-                reduce_width(
-                    &mut filtered[..input.len()],
-                    equivalent,
-                    &mut self.previous_reduction,
-                );
-            }
-            // For long packets libopus limits each 20 ms payload to its
-            // nominal byte budget less the TOC byte.
-            let max = if count == 1 {
-                1275
-            } else {
-                (self.rate / 400 - 1).min(1275)
-            };
-            let asked = encoder::Asked {
-                end_band: band,
-                stream_channels: coded,
-                analysis: info,
-            };
-            let rc = RangeCoder::new_encoder(max as u32);
-            let rc = encoder.encode(&filtered[..input.len()], frame, asked, rc);
-            rc.done();
-            if rc.error != 0 {
-                return Err(Error::NoSpace);
-            }
-            rng = rc.rng;
-            let size = rc.storage as usize;
-            lens[i] = size;
-            frames[end..end + size].copy_from_slice(&rc.buf[..size]);
-            end += size;
+        self.rest.run(work, go);
+        let rc = &mut work.rc;
+        rc.done();
+        if rc.error != 0 {
+            return Err(Error::NoSpace);
         }
+        self.rng = rc.rng;
+        let size = rc.storage as usize;
+        self.lens[index] = size;
+        self.frames[self.end..self.end + size].copy_from_slice(&rc.buf[..size]);
+        self.end += size;
+        Ok(())
+    }
+
+    /// The packet of the frames coded since the last, into `out`.
+    fn close(&self, plan: &Plan, out: &mut [u8]) -> (usize, u32) {
+        let Plan {
+            count,
+            frame,
+            band,
+            coded,
+            ..
+        } = *plan;
+        let (lens, end) = (&self.lens, self.end);
         // RFC 6716 section 3.2, including variable-length frame sizes.
         let same = lens[..count].iter().all(|&l| l == lens[0]);
         let code = match count {
@@ -346,10 +385,380 @@ impl State {
                 }
             }
         }
-        out[pos..pos + end].copy_from_slice(&frames[..end]);
-        Ok((pos + end, rng))
+        out[pos..pos + end].copy_from_slice(&self.frames[..end]);
+        (pos + end, self.rng)
     }
 }
+
+/// A CELT stream: its analysis, here or on a helper's thread, and its coding.
+struct Celt {
+    /// The analysis and the frames it fills, unless a helper has them.
+    here: Option<(Box<Front>, [Box<Work>; 2])>,
+    helper: Option<Helper>,
+    tail: Tail,
+}
+
+/// One packet's input, kept until it is analysed.
+struct Input {
+    pcm: Vec<f32>,
+    prepared: Option<crate::Prepared>,
+}
+
+pub(super) struct State {
+    mode: Mode,
+    /// The input's side, unless a helper has it.
+    head: Option<Box<Head>>,
+    profile: Profile,
+    rate: usize,
+    /// Packets pushed and not yet taken: those that are coded here, and
+    /// how many in all.
+    queue: VecDeque<Input>,
+    pushed: usize,
+    /// Buffers for the next packets pushed.
+    spent: Vec<Vec<f32>>,
+    /// A helper's stream that failed stays failed: the helper has analysed
+    /// frames past the one that failed.
+    failed: Option<Error>,
+}
+impl State {
+    pub(super) fn new(profile: Profile, rate: usize, frame: Option<usize>) -> Self {
+        let mode = if frame == Some(480) && rate == 12_999 && profile.channels() == 2 {
+            Mode::Undecided
+        } else if frame == Some(480) && rate < 13_000 {
+            Mode::Silk(Box::new(crate::silk::State::new(matches!(
+                profile,
+                Profile::Lfe
+            ))))
+        } else {
+            Mode::celt(profile, rate)
+        };
+        Self {
+            mode,
+            head: Some(Box::new(Head {
+                profile,
+                rate,
+                analysis: TonalityAnalysisState::new(48000),
+                dc: [0.; 2],
+                history: [0.; 384],
+                previous_reduction: 0.,
+            })),
+            profile,
+            rate,
+            queue: VecDeque::new(),
+            pushed: 0,
+            spent: Vec::new(),
+            failed: None,
+        }
+    }
+
+    /// Move a CELT stream's analysis to a thread of its own, which analyses
+    /// each frame while the one before it is coded. Return whether the
+    /// stream has one: not in another mode, not with packets waiting, and
+    /// not when no thread can be started. The packets are the same.
+    pub(super) fn with_helper(&mut self) -> bool {
+        let Mode::Celt(celt) = &mut self.mode else {
+            return false;
+        };
+        if celt.helper.is_some() {
+            return true;
+        }
+        if self.pushed != 0 {
+            return false;
+        }
+        let (Some(head), Some((front, works))) = (self.head.take(), celt.here.take()) else {
+            unreachable!("a stream without a helper holds its own analysis")
+        };
+        match Helper::start((head, front, works), celt.tail.rest.go()) {
+            Ok(helper) => {
+                celt.helper = Some(helper);
+                true
+            }
+            Err((head, front, works)) => {
+                self.head = Some(head);
+                celt.here = Some((front, works));
+                false
+            }
+        }
+    }
+
+    /// Queue one packet's input. [Self::take] codes the packets in order.
+    pub(super) fn push(&mut self, pcm: &[f32], prepared: Option<&crate::Prepared>) {
+        self.decide(pcm);
+        let mut buffer = self.spent.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.extend_from_slice(pcm);
+        let input = Input {
+            pcm: buffer,
+            prepared: prepared.copied(),
+        };
+        self.pushed += 1;
+        let helper = match &self.mode {
+            Mode::Celt(celt) => celt.helper.as_ref(),
+            _ => None,
+        };
+        match helper {
+            Some(helper) => helper.send(ToFront::Packet(input)),
+            None => self.queue.push_back(input),
+        }
+    }
+
+    /// Code the oldest packet pushed into `out`: its length and final range.
+    pub(super) fn take(&mut self, out: &mut [u8]) -> Result<(usize, u32), Error> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        if self.pushed == 0 {
+            return Err(Error::InvalidFrame);
+        }
+        self.pushed -= 1;
+        if let Some(input) = self.queue.pop_front() {
+            let result = self.packet(&input.pcm, input.prepared.as_ref(), out);
+            self.spent.push(input.pcm);
+            return result;
+        }
+        let Mode::Celt(celt) = &mut self.mode else {
+            unreachable!("only a helper's stream keeps its packets elsewhere")
+        };
+        let helper = celt.helper.as_mut().expect("a helper has the packet");
+        loop {
+            let Fronted {
+                plan,
+                index,
+                mut work,
+                spent,
+            } = helper.recv();
+            self.spent.extend(spent);
+            let result = celt
+                .tail
+                .frame(index, &mut work, |go| helper.send(ToFront::Go(go)));
+            helper.send(ToFront::Back(work));
+            if let Err(error) = result {
+                self.failed = Some(error);
+                return Err(error);
+            }
+            if index + 1 == plan.count {
+                return Ok(celt.tail.close(&plan, out));
+            }
+        }
+    }
+
+    /// Only the very first packet can settle an undecided mode.
+    fn decide(&mut self, pcm: &[f32]) {
+        if matches!(self.mode, Mode::Undecided) {
+            self.mode = if first_stereo_threshold(pcm) == 10_000 {
+                Mode::Silk(Box::new(crate::silk::State::new(false)))
+            } else {
+                Mode::celt(self.profile, self.rate)
+            };
+        }
+    }
+
+    /// Code one packet whole, after any that are waiting.
+    pub(super) fn packet(
+        &mut self,
+        pcm: &[f32],
+        prepared: Option<&crate::Prepared>,
+        out: &mut [u8],
+    ) -> Result<(usize, u32), Error> {
+        self.decide(pcm);
+        let Some(head) = self.head.as_mut() else {
+            self.push(pcm, prepared);
+            return self.take(out);
+        };
+        match &mut self.mode {
+            Mode::Undecided => unreachable!(),
+            Mode::Silk(silk) => {
+                let info = head.listen(pcm, prepared);
+                let mut filtered = [0.; 960];
+                let dst = &mut filtered[..pcm.len()];
+                if self.profile.channels() == 1 {
+                    reject_dc::<1>(pcm, dst, &mut head.dc);
+                } else {
+                    reject_dc::<2>(pcm, dst, &mut head.dc);
+                }
+                silk.packet(
+                    pcm,
+                    dst,
+                    self.rate,
+                    info.valid.then_some(info.activity_probability),
+                    out,
+                )
+            }
+            Mode::Celt(celt) => {
+                let (front, [work, _]) = celt.here.as_mut().expect("its analysis is here");
+                let mut plan = head.open(pcm, prepared);
+                for index in 0..plan.count {
+                    let go = celt.tail.rest.go();
+                    head.frame(front, pcm, &mut plan, index, go, work);
+                    celt.tail.frame(index, work, |_| {})?;
+                }
+                Ok(celt.tail.close(&plan, out))
+            }
+        }
+    }
+}
+
+/// How long a thread looks for the other's hand-over before it sleeps. A
+/// frame's analysis or coding takes tens of microseconds, and waking a
+/// sleeping thread costs about as much.
+const LOOK: Duration = Duration::from_micros(60);
+
+/// Receive, looking for a while before sleeping.
+fn receive<T>(from: &mpsc::Receiver<T>) -> Result<T, mpsc::RecvError> {
+    let start = Instant::now();
+    loop {
+        for _ in 0..32 {
+            match from.try_recv() {
+                Ok(message) => return Ok(message),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvError),
+                Err(mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+            }
+        }
+        if start.elapsed() >= LOOK {
+            return from.recv();
+        }
+    }
+}
+
+/// What a helper is sent.
+enum ToFront {
+    /// The next packet's input.
+    Packet(Input),
+    /// The frame last handed over has got as far as its bands.
+    Go(Go),
+    /// A frame coded: its buffers, for another.
+    Back(Box<Work>),
+}
+
+/// A frame analysed, with what its packet's frames share.
+struct Fronted {
+    plan: Plan,
+    index: usize,
+    work: Box<Work>,
+    /// The packet's input buffer, after its last frame.
+    spent: Option<Vec<f32>>,
+}
+
+/// A thread analysing a stream's frames, each as soon as the coding of the
+/// frame before it allows.
+struct Helper {
+    to: Option<mpsc::Sender<ToFront>>,
+    from: mpsc::Receiver<Fronted>,
+    thread: Option<JoinHandle<()>>,
+}
+
+type Parts = (Box<Head>, Box<Front>, [Box<Work>; 2]);
+
+impl Helper {
+    fn start(parts: Parts, go: Go) -> Result<Self, Parts> {
+        let (to, inbox) = mpsc::channel();
+        let (outbox, from) = mpsc::channel();
+        // The thread is given its parts once it exists, so that one that
+        // cannot be started leaves them here.
+        let (give, given) = mpsc::channel::<Parts>();
+        let spawned = std::thread::Builder::new()
+            .name("opus-analysis".into())
+            .spawn(move || {
+                if let Ok(parts) = given.recv() {
+                    analyse(parts, go, inbox, outbox);
+                }
+            });
+        match spawned {
+            Ok(thread) => {
+                // A thread that is gone already is found out where its
+                // first frame is waited for.
+                let _ = give.send(parts);
+                Ok(Self {
+                    to: Some(to),
+                    from,
+                    thread: Some(thread),
+                })
+            }
+            Err(_) => Err(parts),
+        }
+    }
+
+    fn send(&self, message: ToFront) {
+        // A helper that is gone is found out where its frame is waited for.
+        let _ = self.to.as_ref().expect("open until dropped").send(message);
+    }
+
+    fn recv(&mut self) -> Fronted {
+        match receive(&self.from) {
+            Ok(fronted) => fronted,
+            // Its thread ended before its work did, which only a panic does.
+            Err(_) => match self.thread.take().map(JoinHandle::join) {
+                Some(Err(panic)) => std::panic::resume_unwind(panic),
+                _ => panic!("an analysis thread ended before its work did"),
+            },
+        }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        drop(self.to.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A helper's thread: each packet opened as it arrives, each frame analysed
+/// once the frame before it says go and a buffer is free.
+fn analyse(
+    (mut head, mut front, works): Parts,
+    go: Go,
+    inbox: mpsc::Receiver<ToFront>,
+    outbox: mpsc::Sender<Fronted>,
+) {
+    let mut packets = VecDeque::new();
+    let mut go = Some(go);
+    let mut works = Vec::from(works);
+    // Take messages until there is what `$ready` looks for, or the stream
+    // is dropped.
+    macro_rules! wait {
+        ($ready:expr) => {
+            loop {
+                if let Some(found) = $ready {
+                    break found;
+                }
+                match receive(&inbox) {
+                    Ok(ToFront::Packet(input)) => packets.push_back(input),
+                    Ok(ToFront::Go(next)) => go = Some(next),
+                    Ok(ToFront::Back(work)) => works.push(work),
+                    Err(_) => return,
+                }
+            }
+        };
+    }
+    loop {
+        let Input { pcm, prepared } = wait!(packets.pop_front());
+        let mut plan = head.open(&pcm, prepared.as_ref());
+        let mut pcm = Some(pcm);
+        for index in 0..plan.count {
+            let go = wait!(go.take());
+            let mut work = wait!(works.pop());
+            let input = pcm.as_deref().expect("kept until the last frame");
+            head.frame(&mut front, input, &mut plan, index, go, &mut work);
+            let spent = if index + 1 == plan.count {
+                pcm.take()
+            } else {
+                None
+            };
+            let fronted = Fronted {
+                plan,
+                index,
+                work,
+                spent,
+            };
+            if outbox.send(fronted).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar"))))]
 use crate::pvq::search;
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]

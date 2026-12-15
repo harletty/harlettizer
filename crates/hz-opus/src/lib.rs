@@ -155,6 +155,50 @@ impl Encoder {
     }
 
     fn encode_inner(&mut self, pcm: &[f32], prepared: Option<&Prepared>) -> Result<&[u8], Error> {
+        self.check(pcm)?;
+        let (size, range) = self.state.packet(pcm, prepared, &mut self.packet)?;
+        self.final_range = range;
+        Ok(&self.packet[..size])
+    }
+
+    /// Analyse each frame on a thread of this encoder's own while the frame
+    /// before it is coded, where the stream allows it. The packets are the
+    /// same. It pays when a packet's input is pushed before the packet
+    /// before it is taken: see [Self::push]. Return whether the encoder
+    /// has such a thread.
+    pub fn with_helper(&mut self) -> bool {
+        self.state.with_helper()
+    }
+
+    /// Queue a packet's input, as [Self::encode] takes it, for [Self::take]
+    /// to code. Pushing the next packet's before taking this one lets a
+    /// helper thread work ahead.
+    pub fn push(&mut self, pcm: &[f32]) -> Result<(), Error> {
+        self.check(pcm)?;
+        self.state.push(pcm, None);
+        Ok(())
+    }
+
+    /// [Self::push] for a frame analysed by [BedAnalysis], on the terms of
+    /// [Self::encode_prepared].
+    pub fn push_prepared(&mut self, pcm: &[f32], prepared: &Prepared) -> Result<(), Error> {
+        if self.frame != Some(prepared.frame) || self.profile.channels() != prepared.channels {
+            return Err(Error::InvalidFrame);
+        }
+        self.check(pcm)?;
+        self.state.push(pcm, Some(prepared));
+        Ok(())
+    }
+
+    /// The packet of the oldest input pushed and not yet taken. An encoder
+    /// with a helper thread that fails once fails from then on.
+    pub fn take(&mut self) -> Result<&[u8], Error> {
+        let (size, range) = self.state.take(&mut self.packet)?;
+        self.final_range = range;
+        Ok(&self.packet[..size])
+    }
+
+    fn check(&self, pcm: &[f32]) -> Result<(), Error> {
         let channels = self.profile.channels();
         let n = pcm.len() / channels;
         if self.frame.is_some_and(|frame| frame != n)
@@ -166,10 +210,6 @@ impl Encoder {
         if pcm.iter().any(|v| !v.is_finite() || v.abs() > 2.) {
             return Err(Error::InvalidSample);
         }
-        let (size, range) = self
-            .state
-            .packet(pcm, n, self.profile, prepared, &mut self.packet)?;
-        self.final_range = range;
-        Ok(&self.packet[..size])
+        Ok(())
     }
 }

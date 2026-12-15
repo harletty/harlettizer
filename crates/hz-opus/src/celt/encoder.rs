@@ -1314,8 +1314,7 @@ struct Seen {
     pitch_change: bool,
 }
 
-/// A stream's two halves and the frame between them, for a caller that
-/// codes each frame whole.
+/// A stream being set up: its two halves and a frame to pass between them.
 pub struct CeltEncoder {
     front: Front,
     rest: Rest,
@@ -2219,25 +2218,16 @@ impl CeltEncoder {
         self.setup(|set| set.constrained_vbr = cvbr);
     }
 
-    /// Code one frame whole into `rc`: its analysis, then its coding.
-    pub fn encode(
-        &mut self,
-        pcm: &[f32],
-        api_frame_size: usize,
-        asked: Asked,
-        rc: RangeCoder,
-    ) -> &mut RangeCoder {
-        self.work.rc = rc;
-        let go = self.rest.go();
-        self.front
-            .run(pcm, api_frame_size, asked, go, &mut self.work);
-        self.rest.run(&mut self.work, |_| {});
-        &mut self.work.rc
+    /// The stream's two halves, and the two frames that go back and forth
+    /// between them.
+    pub(super) fn split(self) -> (Front, Rest, [Box<Work>; 2]) {
+        let spare = Work::new(self.front.set.mode, self.front.set.channels);
+        (self.front, self.rest, [self.work, spare])
     }
 }
 
 impl Work {
-    pub(super) fn new(mode: &'static CeltMode, channels: usize) -> Box<Self> {
+    fn new(mode: &'static CeltMode, channels: usize) -> Box<Self> {
         let nb_x_ch = mode.nb_ebands * channels;
         Box::new(Self {
             rc: RangeCoder::new_encoder(1),
