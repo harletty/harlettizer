@@ -5,30 +5,42 @@
 //! streams, not from a specification:
 //!
 //! ```text
-//! high: 0x18 (8) | offset / 4 (11) | 13 zero bits
+//! high: 0x0c (7) | offset / 4 (12) | 13 zero bits
 //! low:  0x4514 (15) | (size − 24) / 4 (11) | 6 zero bits
 //! ```
 //!
-//! The size field is eleven bits, not ten: blocks over 4,116 bytes carry the
-//! eleventh in what reads, on smaller blocks, as the last bit of a `0x8a28`
-//! marker. That was established on the standard-profile streams to hand,
-//! whose blocks run to 5,056 bytes (`cargo xtask dts`, every frame matching
-//! the block the decoder locates). Whether either field is wider still is
-//! not established — no offset over 7,884 bytes and no block over 5,056 has
-//! been seen — so, **as it is read today**, the word cannot point past
-//! [`MAX_OFFSET`] nor describe a block over [`MAX_SIZE`], and
-//! [`Navigation::word`] refuses what does not fit rather than truncate it: a
-//! frame it cannot navigate is the encoder's to reject or reshape, never to
-//! write wrong.
+//! Both fields are a bit wider than the streams first read showed, each
+//! taking what looked like the last bit of the marker before it:
+//!
+//! - **The size is eleven bits, not ten.** Blocks over 4,116 bytes carry the
+//!   eleventh in what reads, on smaller blocks, as the last bit of a `0x8a28`
+//!   marker: established on standard-profile streams whose blocks run to
+//!   5,056 bytes (`cargo xtask dts`, every frame matching the block the
+//!   decoder locates).
+//! - **The offset is twelve bits, not eleven.** A frame whose bed passes
+//!   8,188 bytes carries the twelfth in what reads, on smaller beds, as the
+//!   last bit of a `0x18` marker. Established on a wider survey of
+//!   standard-profile streams: every frame whose block starts past 8,188
+//!   bytes — 3,340 of them, in eleven streams, up to 9,528 bytes — states
+//!   its offset so (`docs/dts.md`).
+//!
+//! Whether either field is wider still is not established — in that survey
+//! no offset is over 9,528 bytes and no block over 5,432 — so, **as it is read
+//! today**, the word cannot point past [`MAX_OFFSET`] nor describe a block
+//! over [`MAX_SIZE`], and [`Navigation::word`] refuses what does not fit
+//! rather than truncate it: a frame it cannot navigate is the encoder's to
+//! reject or reshape, never to write wrong. Nothing measured comes near
+//! either: eight channels of full-scale white noise are 12,288 bytes of
+//! samples, four heights 6,144.
 
 /// The furthest offset the word can name, in bytes.
-pub const MAX_OFFSET: usize = 2047 * 4;
+pub const MAX_OFFSET: usize = 4095 * 4;
 /// The largest block the word can describe, in bytes.
 pub const MAX_SIZE: usize = 2047 * 4 + 24;
 
 const HIGH_MARKER: u32 = 0x1800_0000;
 const LOW_MARKER: u32 = 0x8a28_0000;
-const OFFSET_FIELD: u32 = 0x00ff_e000;
+const OFFSET_FIELD: u32 = 0x01ff_e000;
 const SIZE_FIELD: u32 = 0x0001_ffc0;
 
 /// Where the extension block sits in the lossless frame.
@@ -148,6 +160,27 @@ mod tests {
             })
         );
         assert_eq!(Navigation::read(word).unwrap().word(), Ok(word));
+    }
+
+    #[test]
+    fn a_bed_over_8188_bytes_uses_the_twelfth_offset_bit() {
+        // Words read from streams: a 1,216-byte block 8,192 bytes in, the
+        // first offset the eleven bits cannot state, and a 5,244-byte block
+        // 9,296 bytes in.
+        for (word, offset, size) in [
+            (0x1900_0000_8a28_4a80u64, 8192, 1216),
+            (0x1922_8000_8a29_4640u64, 9296, 5244),
+        ] {
+            let nav = Navigation { offset, size };
+            assert_eq!(Navigation::read(word), Some(nav));
+            assert_eq!(nav.word(), Ok(word));
+        }
+        // The largest offset eleven bits state keeps the word it had.
+        let before = Navigation {
+            offset: 8188,
+            size: 528,
+        };
+        assert_eq!(before.word(), Ok(0x18ff_e000_8a28_1f80));
     }
 
     #[test]

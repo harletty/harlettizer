@@ -489,12 +489,12 @@ mod tests {
     }
 
     /// Phase C3's acceptance (e): white noise in all twelve channels, 24-bit
-    /// at half scale so that no fold passes 24 bits, is refused by the
-    /// navigation check at its first frame, as the domain says: the bed
-    /// alone passes the furthest offset the word can name. At an eighth of
-    /// full scale it is still refused; at a 4096th the stream is lossless.
+    /// at half scale so that no fold passes 24 bits, comes back bit for bit,
+    /// as it does at an eighth of full scale and at a 4096th. At the first
+    /// two the bed alone passes the 8,188 bytes the offset's first eleven
+    /// bits reach, and the navigation word's twelfth points past it.
     #[test]
-    fn white_noise_is_refused_by_the_navigation_check_or_comes_back() {
+    fn white_noise_comes_back_whatever_its_level() {
         let noise = |shift: u32| {
             let mut state = 0x2545_f491u32;
             (0..48000 * 12)
@@ -506,17 +506,10 @@ mod tests {
                 })
                 .collect::<Vec<i32>>()
         };
-        for shift in [9, 11] {
-            let e = encode_file(&format!("noise-{shift}"), &noise(shift), 12, false)
-                .expect_err("white noise past the navigation word's reach");
-            let message = e.to_string();
-            assert!(
-                message.contains("frame 0 (from sample 0)")
-                    && message.contains("cannot be navigated"),
-                "{message}"
-            );
+        for shift in [9, 11, 20] {
+            encode_file(&format!("noise-{shift}"), &noise(shift), 12, false)
+                .unwrap_or_else(|e| panic!("shift {shift}: {e}"));
         }
-        encode_file("noise-20", &noise(20), 12, false).unwrap();
     }
 
     /// Phase C4's worst case: 24-bit white noise at full scale in every
@@ -527,8 +520,7 @@ mod tests {
     /// bit for bit through `dca` and FFmpeg, every substream feeding the
     /// buffer as both keep it; the noise alone is refused at its first
     /// frame, which no earlier substream can help carry. The same burst in a
-    /// 7.1.4, at 2^-10 of full scale where the navigation word still
-    /// reaches the heights, is smoothed under 8 Mb/s.
+    /// 7.1.4, at 2^-10 of full scale, is smoothed under 8 Mb/s.
     #[test]
     fn white_noise_bursts_are_smoothed_under_the_ceiling_or_refused() {
         let pcm = |channels: usize, shift: u32, burst: std::ops::Range<usize>| {

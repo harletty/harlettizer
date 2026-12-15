@@ -22,13 +22,13 @@
 //! cost of a gain that dips where the composite peaks. What it did is
 //! reported.
 //!
-//! A 7.1.4 frame whose bed is too large for the navigation word to point
-//! past ([`hz_dca::navigation::MAX_OFFSET`]) ends the encode with an error
-//! naming it. The programme material measured fits — the bed reaches 7,572
-//! bytes of the 8,188 on the four standard-profile reference streams' 7.1.4,
-//! 7,716 on a rendered master — but white noise peaking at −48 dBFS in every
-//! channel does not (`docs/dts.md`). What was encoded before it is left
-//! written, and a Matroska file is closed around it.
+//! A frame the encoder refuses ends the encode with an error naming it; what
+//! was encoded before it is left written, and a Matroska file is closed
+//! around it. No input measured is refused: the stream's ceiling is above
+//! the largest frame of these layouts, and the navigation word of a 7.1.4
+//! points 16,380 bytes in ([`hz_dca::navigation::MAX_OFFSET`]), where eight
+//! channels of white noise at full scale make a bed under 14,400
+//! (`docs/dts.md`).
 //!
 //! The output is a raw elementary stream — each frame its core, then its
 //! extension substream — or, when `--out` ends in `.mka` or `.mkv`, the one
@@ -234,6 +234,12 @@ pub fn run(config: Config) -> Result<()> {
 /// [`run`], the lossless layer on `threads` threads of its own — nought for
 /// everything on this one.
 fn encode_on(config: Config, threads: usize) -> Result<()> {
+    encode_under(config, threads, hz_dca::peak::Config::default())
+}
+
+/// [`encode_on`], the stream held under `peak` rather than the default
+/// ceiling, which no frame of these layouts passes.
+fn encode_under(config: Config, threads: usize, peak: hz_dca::peak::Config) -> Result<()> {
     let path = config.input.as_path();
     let mut source = Source::open(path, config.mono_prefix.as_deref())?;
     // Creating the output truncates it, and every file of the input is still
@@ -322,6 +328,7 @@ fn encode_on(config: Config, threads: usize) -> Result<()> {
 
     let mut dca = DcaConfig::reference(config.layout, config.bits);
     dca.core.adpcm = config.adpcm;
+    dca.peak = peak;
     let encoder = Encoder::new(dca).map_err(|e| Error::unsupported(&config.out, e.0))?;
     let mut encoder = match config.gpu {
         #[cfg(hz_gpu)]
@@ -639,9 +646,18 @@ mod tests {
             .unwrap();
     }
 
+    /// A ceiling the tones pass under and a frame of white noise does not,
+    /// with no buffer to send it ahead into: the one refusal an input can
+    /// reach here, the default ceiling being above every frame.
+    const TIGHT: hz_dca::peak::Config = hz_dca::peak::Config {
+        ceiling: 8_000_000,
+        buffer_code: 0,
+        lookahead: 0,
+    };
+
     /// A 7.1.4 bed in `dir`, [`SAMPLES`] long: tones, then from frame 22
-    /// on white noise at −6 dBFS in every channel, which no navigation word
-    /// can reach past (docs/dts.md): its config's path.
+    /// on white noise at −6 dBFS in every channel, which [`TIGHT`] cannot
+    /// carry: its config's path.
     fn noise_from_frame_22(dir: &Path) -> PathBuf {
         const BED: [(&str, u32); 12] = [
             ("L", 0),
@@ -712,8 +728,9 @@ mod tests {
     ///
     /// From the tones, the read fails: one thread has sent 23 frames, the
     /// 24th waiting for the core that decodes to it, and the threads' are
-    /// sent when the read fails. From the noise, frame 22 is refused: one
-    /// thread meets the refusal sending it, before the read; on threads
+    /// sent when the read fails. From the noise, frame 22 is refused under
+    /// [`TIGHT`]: one thread meets the refusal sending it, before the read;
+    /// on threads
     /// the read can fail first, and the refusal comes back from the frames
     /// the threads still have, the stream ending at it as on one thread.
     #[test]
@@ -731,7 +748,7 @@ mod tests {
             input
         };
         let every = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1));
-        for (input, layout, mka, adpcm, sent, said) in [
+        for (input, layout, mka, adpcm, sent, said, peak) in [
             (
                 &tones,
                 DcaLayout::FivePointOne,
@@ -739,6 +756,7 @@ mod tests {
                 false,
                 Some(23),
                 "failed to fill",
+                hz_dca::peak::Config::default(),
             ),
             (
                 &tones,
@@ -747,6 +765,7 @@ mod tests {
                 false,
                 Some(23),
                 "failed to fill",
+                hz_dca::peak::Config::default(),
             ),
             (
                 &tones,
@@ -755,6 +774,7 @@ mod tests {
                 false,
                 None,
                 "failed to fill",
+                hz_dca::peak::Config::default(),
             ),
             (
                 &tones,
@@ -763,6 +783,7 @@ mod tests {
                 true,
                 Some(23),
                 "failed to fill",
+                hz_dca::peak::Config::default(),
             ),
             (
                 &tones,
@@ -771,6 +792,7 @@ mod tests {
                 true,
                 None,
                 "failed to fill",
+                hz_dca::peak::Config::default(),
             ),
             (
                 &noise,
@@ -778,7 +800,8 @@ mod tests {
                 false,
                 false,
                 Some(22),
-                "frame 22",
+                "frame 22 (from sample 11264): its lossless data is",
+                TIGHT,
             ),
             (
                 &noise,
@@ -786,7 +809,8 @@ mod tests {
                 true,
                 false,
                 None,
-                "frame 22",
+                "frame 22 (from sample 11264): its lossless data is",
+                TIGHT,
             ),
         ] {
             let out = input.with_file_name(if mka { "cut.mka" } else { "cut.dts" });
@@ -802,7 +826,7 @@ mod tests {
                     adpcm,
                     progress: false,
                 };
-                let ended = encode_on(config, threads).map_err(|e| e.to_string());
+                let ended = encode_under(config, threads, peak).map_err(|e| e.to_string());
                 (ended, std::fs::read(&out).unwrap())
             };
             let case = format!("{layout:?}, mka {mka}, adpcm {adpcm}, {said}");
