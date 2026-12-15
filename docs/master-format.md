@@ -64,6 +64,19 @@ force. A reader that fills omitted fields with defaults re-asserts values that
 were never sent, which is why every field in the model is an `Option` and why
 nothing is defaulted on read.
 
+**It is long, and read in parts.** A feature's event stream is megabytes of
+YAML, and parsing it was most of what a command did before its first
+sample. A stream of a megabyte or more whose every line is in the shape the
+writer writes — the `sampleRate` line or nothing, `events:`, then entries of
+one `key: value` a line, a value a plain scalar or a flow sequence closed on
+its line — is cut where entries begin and each part handed to the same
+parser on a thread of its own, eight at most. Nothing in that shape reaches
+from one entry into another, so the parts read as the whole does. Any other
+text, and any part the parser refuses, leaves the whole document to the
+parser: an error is the one it always gave, with its own line numbers. On a
+five-minute master with eleven objects (17 MB of events) a command's start
+went from 0.41 s to 0.13 s.
+
 ## Three traps in the encoding
 
 ### `gain: -inf`
