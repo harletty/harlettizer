@@ -741,7 +741,7 @@ fn run_plain(
             Quantiser::bits(config.bits).stepped(f64::from(1u32 << (config.bits - depth))),
         )?))
     } else {
-        Feed::Direct(fill)
+        Feed::Direct(fill, Block::default())
     };
 
     let mut lines = Vec::new();
@@ -1686,10 +1686,85 @@ impl Overlay {
     }
 }
 
+/// One object's samples of a unit on their way into the codec's integers:
+/// scaled and gained first, then coded together.
+///
+/// A sample at a time, the rounding was a call each and kept the caller's
+/// thread busier than any coding thread. [`Quantiser::code_block`] rounds,
+/// clamps and counts as [`Quantiser::code`] does, several samples at once.
+#[derive(Default)]
+struct Block {
+    /// The unit's samples at ±1, the object's gain applied.
+    exact: Vec<f64>,
+    /// And in the codec's integers.
+    coded: Vec<i32>,
+}
+
+impl Block {
+    /// `got` frames of `element`'s master channel from `raw`, `stride`
+    /// channels a frame — the programme's samples from `at` on, which is
+    /// where its path is read — into its channel of `q`, `width` channels a
+    /// frame.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &mut self,
+        raw: &[i32],
+        stride: usize,
+        got: usize,
+        at: u64,
+        scale: &Scale,
+        element: &mut Carried,
+        q: &mut [i32],
+        width: usize,
+        account: &mut Account,
+    ) {
+        let input = element.input.expect("an object carries one channel");
+        let samples = raw[input..].iter().step_by(stride).take(got);
+        self.exact.clear();
+        match &mut element.placement {
+            Placement::Path(moving) => {
+                // A stretch of the path at a time: a hold's gain is found
+                // once, a ramp's at each sample, as [`Path::gain`] finds it.
+                let mut samples = samples;
+                let end = at + got as u64;
+                let mut t = at;
+                while t < end {
+                    let segment = *moving.path.segment(t, &mut moving.audio);
+                    let stretch = samples.by_ref().take((segment.end.min(end) - t) as usize);
+                    if segment.end == u64::MAX || segment.from == segment.to {
+                        let gain = segment.from.gain;
+                        self.exact
+                            .extend(stretch.map(|&x| f64::from(x) * scale.input * gain));
+                    } else {
+                        self.exact.extend(
+                            stretch
+                                .zip(t..)
+                                .map(|(&x, t)| f64::from(x) * scale.input * segment.at(t).gain),
+                        );
+                    }
+                    t = segment.end.min(end);
+                }
+            }
+            Placement::Still => self
+                .exact
+                .extend(samples.map(|&x| f64::from(x) * scale.input)),
+            Placement::Folded(_) => unreachable!("nothing is folded"),
+        }
+        self.coded.resize(got, 0);
+        scale
+            .output
+            .code_block(&self.exact, &mut self.coded, &mut account.levels);
+        let channel = element.channel;
+        for (frame, &code) in q.chunks_exact_mut(width).zip(&self.coded) {
+            frame[channel] = code;
+        }
+    }
+}
+
 /// What fills each unit's elements.
 enum Feed {
     /// The bed element and every object as it is.
-    Direct(BedFill),
+    Direct(BedFill, Block),
     /// The bed element, and the objects folded into the object elements: on
     /// a lane of its own ([`Ahead`]).
     Folded(Box<Folding>),
@@ -1720,7 +1795,7 @@ impl Feed {
                 return overlay.fill(source, stride, want, scale, q, account);
             }
             Self::Folded(_) => unreachable!("a fold fills on its own lane"),
-            Self::Direct(_) => {}
+            Self::Direct(..) => {}
         }
         raw.resize(want * stride, 0);
         let got = source.fill(raw, want)?;
@@ -1728,29 +1803,12 @@ impl Feed {
             return Ok(0);
         }
         match self {
-            Self::Direct(bed) => {
+            Self::Direct(bed, block) => {
                 bed.fill(raw, stride, got, at, scale, q, width, account);
                 // Each object's samples, its gain applied, in the codec's
                 // integers; a bed channel left over stands at unity.
                 for element in carried.iter_mut() {
-                    let input = element.input.expect("an object carries one channel");
-                    let channel = element.channel;
-                    match &mut element.placement {
-                        Placement::Path(moving) => {
-                            for n in 0..got {
-                                let gain = moving.path.gain(at + n as u64, &mut moving.audio);
-                                let x = f64::from(raw[n * stride + input]) * scale.input * gain;
-                                q[n * width + channel] = scale.code(x, account);
-                            }
-                        }
-                        Placement::Still => {
-                            for n in 0..got {
-                                let x = f64::from(raw[n * stride + input]) * scale.input;
-                                q[n * width + channel] = scale.code(x, account);
-                            }
-                        }
-                        Placement::Folded(_) => unreachable!("nothing is folded"),
-                    }
+                    block.fill(raw, stride, got, at, scale, element, q, width, account);
                 }
                 Ok(got)
             }
@@ -2558,7 +2616,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     }
     let mut verdict = Ok(());
     match &feed {
-        Feed::Direct(_) => {}
+        Feed::Direct(..) => {}
         Feed::Folded(folding) => {
             let smoothing = folding.fold.folder.placer.smoothing();
             println!(
@@ -2792,6 +2850,87 @@ mod tests {
             gain,
             ramp_samples,
             ..Keyframe::default()
+        }
+    }
+
+    /// An object's unit coded as a block is its samples coded one at a
+    /// time: across holds, ramps, a ramp cut short and the breaks between
+    /// them, at every place a unit can start and end, and past full scale.
+    #[test]
+    fn an_object_unit_codes_as_its_samples_do_one_at_a_time() {
+        let keyframes = [
+            keyframe(0, 0.0, 0.5, 0),
+            keyframe(5, 0.0, 1.0, 40),
+            keyframe(30, 0.0, 0.25, 7),
+            keyframe(64, 0.0, 2.5, 100),
+            keyframe(200, 0.0, 0.0, 0),
+            keyframe(203, 0.0, 1.0, 1),
+        ];
+        let (stride, input, width, channel) = (3, 1, 4, 2);
+        let frames = 260usize;
+        for bits in [16, 24] {
+            let full = 1i64 << (bits - 1);
+            let scale = Scale {
+                input: 1.0 / full as f64,
+                output: Quantiser::bits(bits),
+            };
+            // Loud enough for a gain of 2.5 to clip some of it, and both
+            // ends of the domain.
+            let mut seed = 5u32;
+            let mut raw: Vec<i32> = (0..frames * stride)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (i64::from(seed as i32) * full >> 31) as i32
+                })
+                .collect();
+            raw[input] = (full - 1) as i32;
+            raw[stride + input] = (-full) as i32;
+            for moving in [true, false] {
+                for unit in [1, 3, 7, 8, 9, 31, 64, 260] {
+                    let path = Path::new(&keyframes);
+                    let mut element = if moving {
+                        Carried::moving(channel, input, path.clone())
+                    } else {
+                        Carried::still(channel, input, [0.0, 1.0, 0.0])
+                    };
+                    let mut block = Block::default();
+                    let (mut actual, mut expected) = (Account::default(), Account::default());
+                    let mut hint = 0;
+                    for (index, raw) in raw.chunks(unit * stride).enumerate() {
+                        let at = (index * unit) as u64;
+                        let got = raw.len() / stride;
+                        let mut q = vec![99; got * width];
+                        block.fill(
+                            raw,
+                            stride,
+                            got,
+                            at,
+                            &scale,
+                            &mut element,
+                            &mut q,
+                            width,
+                            &mut actual,
+                        );
+                        for (n, frame) in q.chunks_exact(width).enumerate() {
+                            let gain = if moving {
+                                path.gain(at + n as u64, &mut hint)
+                            } else {
+                                1.0
+                            };
+                            let x = f64::from(raw[n * stride + input]) * scale.input;
+                            let code = scale.code(if moving { x * gain } else { x }, &mut expected);
+                            assert_eq!(
+                                frame,
+                                &[99, 99, code, 99],
+                                "{bits} bits, units of {unit}, sample {}",
+                                at + n as u64
+                            );
+                        }
+                    }
+                    assert_eq!(actual.levels, expected.levels);
+                    assert_eq!(moving, expected.levels.clipped > 0);
+                }
+            }
         }
     }
 
