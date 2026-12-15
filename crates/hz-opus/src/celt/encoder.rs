@@ -1178,43 +1178,65 @@ fn push_prefilter_history(mem: &mut [f32], frame: &[f32]) {
 
 const STRIDE_ACCESS_PAD: usize = crate::celt::pvq::MAX_PVQ_N;
 
-pub struct CeltEncoder {
+/// What a stream is set up with. Nothing in it changes while frames are coded.
+#[derive(Clone, Copy)]
+struct Setup {
     mode: &'static CeltMode,
     channels: usize,
     upsample: usize,
-    end_band: usize,
     start_band: usize,
-    pub complexity: i32,
+    complexity: i32,
+    lsb_depth: i32,
+    bitrate: i32,
+    vbr: bool,
+    constrained_vbr: bool,
+    loss_rate: i32,
+    silk_offset: i32,
+    silk_signal_type: i32,
+    lfe: bool,
+    energy_mask: Option<[f32; CELT_NB_X_CH]>,
+    disable_pf: bool,
+    disable_inv: bool,
+    force_intra: bool,
+}
+
+/// A frame's analysis: from the input to the band energies. Its state is
+/// the input's history and the pre-filter's. Of the frame before it reads
+/// only [`Go`], which that frame's coding knows before it codes its bands.
+pub(super) struct Front {
+    set: Setup,
     in_mem: FixedVec<f32, CELT_IN_MEM>,
-    old_band_e: FixedVec<f32, CELT_NB_X_CH>,
     preemph_mem: FixedVec<f32, CELT_MAX_CHANNELS>,
+    prefilter_buf: FixedVec<f32, CELT_PREFILTER_BUF>,
+    prefilter_period: usize,
+    prefilter_gain: f32,
+    prefilter_tapset: i32,
+    overlap_max: f32,
+    w_band_e2: FixedVec<f32, CELT_NB_X_CH>,
+    w_prefilter_pitch_buf: FixedVec<f32, CELT_PREFILTER_PITCH>,
+    w_prefilter_before: FixedVec<f32, CELT_MAX_CHANNELS>,
+    w_prefilter_after: FixedVec<f32, CELT_MAX_CHANNELS>,
+    w_analysis_tmp: FixedVec<f32, CELT_ANALYSIS_TMP>,
+}
+
+/// A frame's coding, from its band energies to the last bit: the decisions,
+/// the allocation and the bands. Its state is what the frames before were
+/// coded to.
+pub(super) struct Rest {
+    set: Setup,
+    old_band_e: FixedVec<f32, CELT_NB_X_CH>,
     tonal_average: i32,
     hf_average: i32,
     tapset_decision: i32,
     spread_decision: i32,
     intensity: i32,
     last_coded_bands: i32,
-    prefilter_buf: FixedVec<f32, CELT_PREFILTER_BUF>,
-    prefilter_period: usize,
-    prefilter_gain: f32,
-    prefilter_tapset: i32,
     old_band_e2: FixedVec<f32, CELT_NB_X_CH>,
     old_band_e3: FixedVec<f32, CELT_NB_X_CH>,
     last_band_log_e: FixedVec<f32, CELT_NB_X_CH>,
     delayed_intra: f32,
-    lsb_depth: i32,
-    overlap_max: f32,
-    bitrate: i32,
-    vbr: bool,
-    constrained_vbr: bool,
     vbr_state: VbrState,
-    w_in_buf: FixedVec<f32, CELT_BUFSTRIDE>,
-    w_freq: FixedVec<f32, CELT_W_FREQ>,
-    w_band_e: FixedVec<f32, CELT_NB_X_CH>,
-    w_band_e2: FixedVec<f32, CELT_NB_X_CH>,
     w_x: FixedVec<f32, CELT_W_X_ENC>,
-    w_band_log_e: FixedVec<f32, CELT_NB_X_CH>,
-    w_band_log_e2: FixedVec<f32, CELT_NB_X_CH>,
     w_error: FixedVec<f32, CELT_NB_X_CH>,
     w_tf_res: FixedVec<i32, CELT_NB_EBANDS>,
     w_cap: FixedVec<i32, CELT_NB_EBANDS>,
@@ -1225,23 +1247,79 @@ pub struct CeltEncoder {
     w_collapse_masks: FixedVec<u32, CELT_NB_X_CH>,
     consec_transient: i32,
     rng: u32,
-    w_prefilter_pitch_buf: FixedVec<f32, CELT_PREFILTER_PITCH>,
-    w_prefilter_before: FixedVec<f32, CELT_MAX_CHANNELS>,
-    w_prefilter_after: FixedVec<f32, CELT_MAX_CHANNELS>,
-    w_analysis_tmp: FixedVec<f32, CELT_ANALYSIS_TMP>,
-    loss_rate: i32,
-    silk_offset: i32,
-    silk_signal_type: i32,
-    analysis: AnalysisInfo,
-    lfe: bool,
-    energy_mask: Option<[f32; CELT_NB_X_CH]>,
-    pub(super) stream_channels: usize,
-    disable_pf: bool,
-    disable_inv: bool,
-    force_intra: bool,
     energy_error: FixedVec<f32, CELT_NB_X_CH>,
     spec_avg: f32,
     stereo_saving: f32,
+}
+
+/// What a frame's analysis reads of the frame before it. The coding of that
+/// frame settles both before it codes its bands.
+#[derive(Clone, Copy)]
+pub(super) struct Go {
+    /// The constrained VBR reservoir, which bounds the frame's bytes.
+    reservoir: i32,
+    /// The comb filter's tap shape the spreading decision chose.
+    tapset: i32,
+}
+
+/// What a frame is asked for, which the packet decides.
+#[derive(Clone, Copy)]
+pub(super) struct Asked {
+    pub end_band: usize,
+    pub stream_channels: usize,
+    pub analysis: AnalysisInfo,
+}
+
+/// A frame between its analysis and its coding: the range coder with the
+/// first flags in it, the pre-filtered input, the spectrum and the band
+/// energies, and what the analysis decided.
+pub(super) struct Work {
+    pub rc: RangeCoder,
+    in_buf: FixedVec<f32, CELT_BUFSTRIDE>,
+    freq: FixedVec<f32, CELT_W_FREQ>,
+    band_e: FixedVec<f32, CELT_NB_X_CH>,
+    band_log_e: FixedVec<f32, CELT_NB_X_CH>,
+    band_log_e2: FixedVec<f32, CELT_NB_X_CH>,
+    seen: Seen,
+}
+
+/// What a frame's analysis found and its coding goes by.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    analysis: AnalysisInfo,
+    cc: usize,
+    channels: usize,
+    frame_size: usize,
+    end: usize,
+    lm: usize,
+    vbr_rate: Option<i32>,
+    tell_initial_frac: i32,
+    nb_compressed_bytes: usize,
+    effective_bytes: usize,
+    total_bits: i32,
+    nb_available_bytes: usize,
+    silence: bool,
+    hybrid_low_rate: bool,
+    equiv_rate: i32,
+    tf_estimate: f32,
+    tf_chan: usize,
+    weak_transient: bool,
+    tone_freq: f32,
+    toneishness: f32,
+    is_transient: bool,
+    short_blocks: bool,
+    transient_got_disabled: bool,
+    second_mdct: bool,
+    pf_on: bool,
+    pitch_change: bool,
+}
+
+/// A stream's two halves and the frame between them, for a caller that
+/// codes each frame whole.
+pub struct CeltEncoder {
+    front: Front,
+    rest: Rest,
+    work: Box<Work>,
 }
 
 const DELAYED_INTRA_RESET: f32 = 1.0;
@@ -2038,53 +2116,64 @@ fn constrained_vbr_bytes(
 
 impl CeltEncoder {
     pub fn new(mode: &'static CeltMode, channels: usize) -> Self {
-        let upsample = 1;
         let overlap = mode.overlap;
         let nb_ebands = mode.nb_ebands;
         let nb_x_ch = nb_ebands * channels;
         let frame_x_ch = CELT_ENC_MAX_FRAME * channels;
-        let bufstride_x_ch = (CELT_ENC_MAX_FRAME + overlap) * channels;
-        Self {
+        let set = Setup {
             mode,
             channels,
-            upsample,
-            end_band: mode.nb_ebands,
+            upsample: 1,
             start_band: 0,
             complexity: 9,
+            lsb_depth: 24,
+            bitrate: OPUS_BITRATE_MAX,
+            vbr: false,
+            constrained_vbr: true,
+            loss_rate: 0,
+            silk_offset: 0,
+            silk_signal_type: 0,
+            lfe: false,
+            energy_mask: None,
+            disable_pf: false,
+            disable_inv: false,
+            force_intra: false,
+        };
+        let front = Front {
+            set,
             in_mem: FixedVec::from_value(0.0, channels * overlap),
-            old_band_e: FixedVec::from_value(0.0, nb_x_ch),
             preemph_mem: FixedVec::from_value(0.0, channels),
-            tonal_average: 256,
-            hf_average: 0,
-            tapset_decision: 0,
-            spread_decision: SPREAD_NORMAL,
-            intensity: 0,
-            last_coded_bands: 0,
             prefilter_buf: FixedVec::from_value(0.0, channels * PREFILTER_STRIDE),
             // libopus clears its state, so the first frame has no pitch
             // period to continue.
             prefilter_period: 0,
             prefilter_gain: 0.0,
             prefilter_tapset: 0,
+            overlap_max: 0.0,
+            w_band_e2: FixedVec::from_value(0.0, nb_x_ch),
+            w_prefilter_pitch_buf: FixedVec::from_value(
+                0.0,
+                (COMBFILTER_MAXPERIOD + CELT_ENC_MAX_FRAME) >> 1,
+            ),
+            w_prefilter_before: FixedVec::from_value(0.0, channels),
+            w_prefilter_after: FixedVec::from_value(0.0, channels),
+            w_analysis_tmp: FixedVec::from_value(0.0, CELT_ANALYSIS_TMP),
+        };
+        let rest = Rest {
+            set,
+            old_band_e: FixedVec::from_value(0.0, nb_x_ch),
+            tonal_average: 256,
+            hf_average: 0,
+            tapset_decision: 0,
+            spread_decision: SPREAD_NORMAL,
+            intensity: 0,
+            last_coded_bands: 0,
             old_band_e2: FixedVec::from_value(OLD_LOG_E_RESET, nb_x_ch),
             old_band_e3: FixedVec::from_value(OLD_LOG_E_RESET, nb_x_ch),
             last_band_log_e: FixedVec::from_value(0.0, nb_x_ch),
             delayed_intra: DELAYED_INTRA_RESET,
-            lsb_depth: 24,
-            overlap_max: 0.0,
-            bitrate: OPUS_BITRATE_MAX,
-            vbr: false,
-            constrained_vbr: true,
             vbr_state: VbrState::default(),
-
-            w_in_buf: FixedVec::from_value(0.0, bufstride_x_ch),
-            w_freq: FixedVec::from_value(0.0, frame_x_ch + 4),
-            w_band_e: FixedVec::from_value(0.0, nb_x_ch),
-            w_band_e2: FixedVec::from_value(0.0, nb_x_ch),
-
             w_x: FixedVec::from_value(0.0, frame_x_ch + STRIDE_ACCESS_PAD),
-            w_band_log_e: FixedVec::from_value(0.0, nb_x_ch),
-            w_band_log_e2: FixedVec::from_value(0.0, nb_x_ch),
             w_error: FixedVec::from_value(0.0, nb_x_ch),
             w_tf_res: FixedVec::from_value(0, nb_ebands),
             w_cap: FixedVec::from_value(0, nb_ebands),
@@ -2093,70 +2182,108 @@ impl CeltEncoder {
             w_ebits: FixedVec::from_value(0, nb_x_ch),
             w_fine_priority: FixedVec::from_value(0, nb_x_ch),
             w_collapse_masks: FixedVec::from_value(0, nb_x_ch),
-
-            w_prefilter_pitch_buf: FixedVec::from_value(
-                0.0,
-                (COMBFILTER_MAXPERIOD + CELT_ENC_MAX_FRAME) >> 1,
-            ),
-            w_prefilter_before: FixedVec::from_value(0.0, channels),
-            w_prefilter_after: FixedVec::from_value(0.0, channels),
-            w_analysis_tmp: FixedVec::from_value(0.0, CELT_ANALYSIS_TMP),
             consec_transient: 0,
             rng: 0,
-
-            loss_rate: 0,
-            silk_offset: 0,
-            silk_signal_type: 0,
-            analysis: AnalysisInfo::default(),
-            lfe: false,
-            energy_mask: None,
-            stream_channels: channels,
-            disable_pf: false,
-            disable_inv: false,
-            force_intra: false,
             energy_error: FixedVec::from_value(0.0, nb_x_ch),
             spec_avg: 0.0,
             stereo_saving: 0.0,
+        };
+        Self {
+            front,
+            rest,
+            work: Work::new(mode, channels),
         }
     }
 
-    pub fn set_end_band(&mut self, end: usize) {
-        self.end_band = end;
+    fn setup(&mut self, change: impl Fn(&mut Setup)) {
+        change(&mut self.front.set);
+        change(&mut self.rest.set);
+    }
+
+    pub fn set_complexity(&mut self, complexity: i32) {
+        self.setup(|set| set.complexity = complexity);
     }
 
     pub fn set_bitrate(&mut self, bitrate: i32) -> Result<(), Error> {
         if bitrate <= 500 && bitrate != OPUS_BITRATE_MAX {
             return Err(Error::InvalidFrame);
         }
-        self.bitrate = bitrate.min(750_000 * self.channels as i32);
+        let channels = self.front.set.channels as i32;
+        self.setup(|set| set.bitrate = bitrate.min(750_000 * channels));
         Ok(())
     }
     pub fn set_vbr(&mut self, vbr: bool) {
-        self.vbr = vbr;
+        self.setup(|set| set.vbr = vbr);
     }
     pub fn set_constrained_vbr(&mut self, cvbr: bool) {
-        self.constrained_vbr = cvbr;
+        self.setup(|set| set.constrained_vbr = cvbr);
     }
 
-    pub fn set_analysis(&mut self, info: &AnalysisInfo) {
-        self.analysis = *info;
+    /// Code one frame whole into `rc`: its analysis, then its coding.
+    pub fn encode(
+        &mut self,
+        pcm: &[f32],
+        api_frame_size: usize,
+        asked: Asked,
+        rc: RangeCoder,
+    ) -> &mut RangeCoder {
+        self.work.rc = rc;
+        let go = self.rest.go();
+        self.front
+            .run(pcm, api_frame_size, asked, go, &mut self.work);
+        self.rest.run(&mut self.work, |_| {});
+        &mut self.work.rc
     }
+}
 
-    pub fn encode(&mut self, pcm: &[f32], api_frame_size: usize, rc: &mut RangeCoder) {
-        let mode = self.mode;
-        let start_band = self.start_band;
+impl Work {
+    pub(super) fn new(mode: &'static CeltMode, channels: usize) -> Box<Self> {
+        let nb_x_ch = mode.nb_ebands * channels;
+        Box::new(Self {
+            rc: RangeCoder::new_encoder(1),
+            in_buf: FixedVec::from_value(0.0, (CELT_ENC_MAX_FRAME + mode.overlap) * channels),
+            freq: FixedVec::from_value(0.0, CELT_ENC_MAX_FRAME * channels + 4),
+            band_e: FixedVec::from_value(0.0, nb_x_ch),
+            band_log_e: FixedVec::from_value(0.0, nb_x_ch),
+            band_log_e2: FixedVec::from_value(0.0, nb_x_ch),
+            seen: Seen::default(),
+        })
+    }
+}
+
+impl Front {
+    /// Analyse one frame of `pcm` into `work`, whose range coder is new.
+    pub(super) fn run(
+        &mut self,
+        pcm: &[f32],
+        api_frame_size: usize,
+        asked: Asked,
+        go: Go,
+        work: &mut Work,
+    ) {
+        let Work {
+            rc,
+            in_buf,
+            freq,
+            band_e,
+            band_log_e,
+            band_log_e2,
+            seen,
+        } = work;
+        let mode = self.set.mode;
+        let start_band = self.set.start_band;
         // C `CC`: the channels of the input. `channels` is C `C`, the
         // channels coded in the packet. The input analyses and the
         // pre-filter work on `cc` channels, everything from the band
         // energies on on `channels`.
-        let cc = self.channels;
+        let cc = self.set.channels;
         let pcm = &pcm[..api_frame_size * cc];
-        let channels = self.stream_channels.min(cc);
-        let upsample = self.upsample;
+        let channels = asked.stream_channels.min(cc);
+        let upsample = self.set.upsample;
         // Internal (48 kHz) frame size; `pcm` is at the API rate.
         let frame_size = api_frame_size * upsample;
         let nb_ebands = mode.nb_ebands;
-        let end = self.end_band.clamp(1, nb_ebands).max(start_band);
+        let end = asked.end_band.clamp(1, nb_ebands).max(start_band);
         let overlap = mode.overlap;
 
         // The encoder geometry requires frame_size == short_mdct_size << lm
@@ -2174,16 +2301,22 @@ impl CeltEncoder {
 
         // C `vbr_rate`: under VBR, the bits the frame should take, in 1/8
         // bit. `None` under CBR.
-        let vbr_rate = (self.vbr && self.bitrate != OPUS_BITRATE_MAX)
-            .then(|| bitrate_to_bits(self.bitrate, mode.fs, frame_size) << BITRES);
+        let vbr_rate = (self.set.vbr && self.set.bitrate != OPUS_BITRATE_MAX)
+            .then(|| bitrate_to_bits(self.set.bitrate, mode.fs, frame_size) << BITRES);
         let hybrid = start_band != 0;
         // C `nbCompressedBytes` on entry: the room the packet has.
         let packet_bytes = rc.storage as usize;
         let tell_initial = rc.tell();
         let tell_initial_frac = rc.tell_frac();
         let nb_filled_bytes_initial = ((tell_initial + 4) >> 3).max(0) as usize;
-        let (mut nb_compressed_bytes, mut effective_bytes) =
-            self.frame_bytes(rc, vbr_rate, packet_bytes, tell_initial);
+        let (mut nb_compressed_bytes, mut effective_bytes) = frame_bytes(
+            self.set.constrained_vbr,
+            go.reservoir,
+            rc,
+            vbr_rate,
+            packet_bytes,
+            tell_initial,
+        );
         let mut total_bits = (nb_compressed_bytes * 8) as i32;
 
         // `in_buf` holds, per channel, `overlap` samples of history and then
@@ -2198,7 +2331,7 @@ impl CeltEncoder {
         // reads as a transient on steady pitched input.
         let buf_stride = frame_size + overlap;
         let max_period = COMBFILTER_MAXPERIOD;
-        let in_buf = &mut self.w_in_buf[..buf_stride * cc];
+        let in_buf = &mut in_buf[..buf_stride * cc];
         for (c, channel) in in_buf.chunks_exact_mut(buf_stride).enumerate() {
             let history_end = c * PREFILTER_STRIDE + max_period;
             channel[..overlap]
@@ -2240,7 +2373,7 @@ impl CeltEncoder {
         if new_overlap_max > sample_max {
             sample_max = new_overlap_max;
         }
-        let threshold = 1.0 / ((1 << self.lsb_depth) as f32);
+        let threshold = 1.0 / ((1 << self.set.lsb_depth) as f32);
         let mut silence = sample_max <= threshold;
         if tell_initial == 1 {
             rc.encode_bit_logp(silence, 15);
@@ -2271,7 +2404,7 @@ impl CeltEncoder {
             rc.nbits_total += tell_c - cur_tell;
         }
         // C 2032: Hybrid at a low CELT rate, on anything but voiced speech.
-        let hybrid_low_rate = hybrid && effective_bytes < 15 && self.silk_signal_type != 2;
+        let hybrid_low_rate = hybrid && effective_bytes < 15 && self.set.silk_signal_type != 2;
         // C `nbAvailableBytes`: what the packet has left, after the VBR bound.
         let nb_available_bytes = if silent_vbr {
             2
@@ -2281,8 +2414,8 @@ impl CeltEncoder {
         // C 1928-1930: the rate the allocation decisions go by.
         let frame_overhead = (40 * channels as i32 + 20) * ((400 >> lm) - 50);
         let mut equiv_rate = ((packet_bytes as i32 * 8 * 50) << (3 - lm)) - frame_overhead;
-        if self.bitrate != OPUS_BITRATE_MAX {
-            equiv_rate = equiv_rate.min(self.bitrate - frame_overhead);
+        if self.set.bitrate != OPUS_BITRATE_MAX {
+            equiv_rate = equiv_rate.min(self.set.bitrate - frame_overhead);
         }
 
         // Tone detection (C 2022) and transient analysis (C 2027), both on
@@ -2297,7 +2430,7 @@ impl CeltEncoder {
         // second half.
         let (mix, envelope) = self.w_analysis_tmp.split_at_mut(CELT_ANALYSIS_TMP / 2);
         // C 2027: an LFE frame is never analysed for transients.
-        let passes = if self.complexity >= 1 && !self.lfe {
+        let passes = if self.set.complexity >= 1 && !self.set.lfe {
             Some(transient_passes(
                 in_buf,
                 buf_stride,
@@ -2355,20 +2488,20 @@ impl CeltEncoder {
         // above 12 bytes per channel (3 bytes for LFE), outside Hybrid, not
         // in a silent frame, and with 16 bits left for the flag and the
         // period.
-        let pf_enabled = ((self.lfe && nb_available_bytes > 3)
+        let pf_enabled = ((self.set.lfe && nb_available_bytes > 3)
             || nb_available_bytes > 12 * channels)
             && !hybrid
             && !silence
             && tell_c + 16 <= total_bits
-            && !self.disable_pf;
+            && !self.set.disable_pf;
         // C 2043: the tapset this frame's comb filter uses and signals. The
         // spreading decision further down picks `tapset_decision` for the
         // *next* frame, so the value is taken here.
-        let prefilter_tapset = self.tapset_decision;
+        let prefilter_tapset = go.tapset;
         // What `run_prefilter` does with the frame: search for a new filter
         // (a tone at any complexity, a pitch from complexity 5 up), or fade
         // out the filter of the frame before.
-        let pf_search = pf_enabled && (toneishness > 0.99 || self.complexity >= 5);
+        let pf_search = pf_enabled && (toneishness > 0.99 || self.set.complexity >= 5);
         let (pf_on, gain1, pitch_index) = if pf_search || self.prefilter_gain != 0.0 {
             run_prefilter(
                 in_buf,
@@ -2384,14 +2517,17 @@ impl CeltEncoder {
                 &mut self.w_prefilter_pitch_buf,
                 &mut self.w_prefilter_before,
                 &mut self.w_prefilter_after,
-                self.loss_rate,
+                self.set.loss_rate,
                 tf_estimate,
                 nb_available_bytes,
                 tone_freq,
                 toneishness,
-                self.complexity,
+                self.set.complexity,
                 pf_enabled,
-                self.analysis.valid.then_some(self.analysis.max_pitch_ratio),
+                asked
+                    .analysis
+                    .valid
+                    .then_some(asked.analysis.max_pitch_ratio),
             )
         } else {
             // Nothing to search for and nothing to fade out: `run_prefilter`
@@ -2416,7 +2552,7 @@ impl CeltEncoder {
             let old_period = self.prefilter_period.max(COMBFILTER_MINPERIOD) as f64;
             let pitch = pitch_index as f64;
             (gain1 > 0.4 || self.prefilter_gain > 0.4)
-                && (!self.analysis.valid || self.analysis.tonality as f64 > 0.3)
+                && (!asked.analysis.valid || asked.analysis.tonality as f64 > 0.3)
                 && (pitch > 1.26 * old_period || pitch < 0.79 * old_period)
         };
 
@@ -2431,14 +2567,9 @@ impl CeltEncoder {
         }
         // Room for the spectra of all input channels: a mono stream of a
         // stereo input is mixed from both (`compute_mdcts`).
-        let freq = &mut self.w_freq[..frame_size * cc];
-        let band_e = &mut self.w_band_e[..nb_ebands * channels];
-        let band_log_e = &mut self.w_band_log_e[..nb_ebands * channels];
-        let x_pad_end = (frame_size * channels + STRIDE_ACCESS_PAD).min(self.w_x.len());
-        let x = &mut self.w_x[..x_pad_end];
-
-        self.w_error[..nb_ebands * channels].fill(0.0);
-        let error = &mut self.w_error[..nb_ebands * channels];
+        let freq = &mut freq[..frame_size * cc];
+        let band_e = &mut band_e[..nb_ebands * channels];
+        let band_log_e = &mut band_log_e[..nb_ebands * channels];
 
         if start_band == 0 && !silence && rc.tell() + 16 <= total_bits {
             rc.encode_bit_logp(pf_on, 1);
@@ -2472,10 +2603,10 @@ impl CeltEncoder {
             is_transient = false;
             transient_got_disabled = true;
         }
-        let second_mdct = short_blocks && self.complexity >= 8;
+        let second_mdct = short_blocks && self.set.complexity >= 8;
         // C `bandLogE2`: the energies from long blocks, which the dynamic
         // allocation compares with those of the frame before.
-        let band_log_e2 = &mut self.w_band_log_e2[..nb_ebands * channels];
+        let band_log_e2 = &mut band_log_e2[..nb_ebands * channels];
         if second_mdct {
             compute_mdcts(
                 mode, false, in_buf, buf_stride, freq, frame_size, channels, cc, lm, upsample,
@@ -2502,7 +2633,7 @@ impl CeltEncoder {
             upsample,
         );
         compute_band_energies(mode, freq, band_e, end, channels, lm);
-        if self.lfe {
+        if self.set.lfe {
             // C 2101-2108: everything of interest in an LFE channel is in
             // bands 0 and 1. The other bands are held 80 dB below band 0,
             // so they cost next to nothing. An LFE frame is never
@@ -2517,11 +2648,118 @@ impl CeltEncoder {
         // them.
         amp2log2_enc(mode, end, band_e, band_log_e, channels);
 
+        // C 2772: remember the tapset this frame was filtered with. The
+        // decoder cross-fades from it at the start of the next frame, so it
+        // must not be the `tapset_decision` just updated for the next frame.
+        // The period is kept even when the filter is off (C 2770). The next
+        // frame then takes up a pitch that continues it more readily
+        // (run_prefilter: `pf_threshold`, and `remove_doubling`).
+        self.prefilter_period = pitch_index;
+        self.prefilter_gain = gain1;
+        self.prefilter_tapset = prefilter_tapset;
+
+        *seen = Seen {
+            analysis: asked.analysis,
+            cc,
+            channels,
+            frame_size,
+            end,
+            lm,
+            vbr_rate,
+            tell_initial_frac,
+            nb_compressed_bytes,
+            effective_bytes,
+            total_bits,
+            nb_available_bytes,
+            silence,
+            hybrid_low_rate,
+            equiv_rate,
+            tf_estimate,
+            tf_chan,
+            weak_transient,
+            tone_freq,
+            toneishness,
+            is_transient,
+            short_blocks,
+            transient_got_disabled,
+            second_mdct,
+            pf_on,
+            pitch_change,
+        };
+    }
+}
+
+impl Rest {
+    /// What the next frame's analysis reads of this stream's coding.
+    pub(super) fn go(&self) -> Go {
+        Go {
+            reservoir: self.vbr_state.reservoir,
+            tapset: self.tapset_decision,
+        }
+    }
+
+    /// Code the frame analysed into `work`. `go` is called once, as soon as
+    /// the next frame's analysis has all it reads of this one.
+    pub(super) fn run(&mut self, work: &mut Work, go: impl FnOnce(Go)) {
+        let Work {
+            rc,
+            in_buf,
+            freq,
+            band_e,
+            band_log_e,
+            band_log_e2,
+            seen,
+        } = work;
+        let Seen {
+            analysis,
+            cc,
+            channels,
+            frame_size,
+            end,
+            lm,
+            vbr_rate,
+            tell_initial_frac,
+            mut nb_compressed_bytes,
+            effective_bytes,
+            mut total_bits,
+            nb_available_bytes,
+            silence,
+            hybrid_low_rate,
+            equiv_rate,
+            mut tf_estimate,
+            tf_chan,
+            weak_transient,
+            tone_freq,
+            toneishness,
+            mut is_transient,
+            mut short_blocks,
+            transient_got_disabled,
+            second_mdct,
+            pf_on,
+            pitch_change,
+        } = *seen;
+        let mode = self.set.mode;
+        let start_band = self.set.start_band;
+        let upsample = self.set.upsample;
+        let nb_ebands = mode.nb_ebands;
+        let hybrid = start_band != 0;
+        let buf_stride = frame_size + mode.overlap;
+        let in_buf = &mut in_buf[..buf_stride * cc];
+        let freq = &mut freq[..frame_size * cc];
+        let band_e = &mut band_e[..nb_ebands * channels];
+        let band_log_e = &mut band_log_e[..nb_ebands * channels];
+        let band_log_e2 = &mut band_log_e2[..nb_ebands * channels];
+        let x_pad_end = (frame_size * channels + STRIDE_ACCESS_PAD).min(self.w_x.len());
+        let x = &mut self.w_x[..x_pad_end];
+
+        self.w_error[..nb_ebands * channels].fill(0.0);
+        let error = &mut self.w_error[..nb_ebands * channels];
+
         // C 2111-2188: with an energy mask, find out how much the other
         // surround channels mask this stream. Not for Hybrid and not for LFE.
         let mut surround_dynalloc = [0.0f32; CELT_NB_EBANDS];
-        let (surround_masking, surround_trim) = match &self.energy_mask {
-            Some(energy_mask) if !hybrid && !self.lfe => surround_masking_analysis(
+        let (surround_masking, surround_trim) = match &self.set.energy_mask {
+            Some(energy_mask) if !hybrid && !self.set.lfe => surround_masking_analysis(
                 mode,
                 energy_mask,
                 channels,
@@ -2535,7 +2773,7 @@ impl CeltEncoder {
         // is above the slow average `spec_avg` gets more bits, a quieter
         // one fewer.
         let mut temporal_vbr = 0.0f32;
-        if !self.lfe && end > start_band {
+        if !self.set.lfe && end > start_band {
             let mut follow = -10.0f32;
             let mut frame_avg = 0.0f32;
             let offset = if short_blocks { 0.5 * lm as f32 } else { 0.0 };
@@ -2562,8 +2800,8 @@ impl CeltEncoder {
         if lm > 0
             && rc.tell() + 3 <= total_bits
             && !is_transient
-            && self.complexity >= 5
-            && !self.lfe
+            && self.set.complexity >= 5
+            && !self.set.lfe
             && !hybrid
             && patch_transient_decision(
                 band_log_e,
@@ -2600,8 +2838,8 @@ impl CeltEncoder {
         // except for Hybrid, LFE, tones and very low bitrates.
         let enable_tf_analysis = effective_bytes >= 15 * channels
             && !hybrid
-            && self.complexity >= 2
-            && !self.lfe
+            && self.set.complexity >= 2
+            && !self.set.lfe
             && toneishness < 0.98;
 
         // C 2250: the dynamic allocation looks at the energies of the frame
@@ -2619,19 +2857,19 @@ impl CeltEncoder {
             end,
             channels,
             offsets,
-            self.lsb_depth,
+            self.set.lsb_depth,
             is_transient,
-            self.vbr,
-            self.constrained_vbr,
+            self.set.vbr,
+            self.set.constrained_vbr,
             lm,
             effective_bytes as i32,
-            self.lfe,
+            self.set.lfe,
             &surround_dynalloc,
             &mut importance,
             &mut spread_weight,
             tone_freq,
             toneishness,
-            self.analysis.valid.then_some(&self.analysis.leak_boost),
+            analysis.valid.then_some(&analysis.leak_boost),
         );
 
         self.w_tf_res[..nb_ebands].fill(0);
@@ -2690,11 +2928,11 @@ impl CeltEncoder {
             channels,
             lm,
             nb_available_bytes,
-            self.force_intra,
+            self.set.force_intra,
             &mut self.delayed_intra,
-            self.complexity >= 4,
-            self.loss_rate,
-            self.lfe,
+            self.set.complexity >= 4,
+            self.set.loss_rate,
+            self.set.lfe,
         );
 
         // C 2360: the caps of the bands (init_caps).
@@ -2747,7 +2985,7 @@ impl CeltEncoder {
         // complexity. The next frame's decision starts from the value kept
         // here.
         if rc.tell() + 4 <= total_bits {
-            if self.lfe {
+            if self.set.lfe {
                 // C 2307-2310: LFE always uses normal spreading and the
                 // first comb-filter tap shape.
                 self.tapset_decision = 0;
@@ -2755,15 +2993,16 @@ impl CeltEncoder {
             } else if hybrid {
                 // C 2311-2318: Hybrid spreads its two or four bands hard,
                 // except on transients.
-                self.spread_decision = if self.complexity == 0 {
+                self.spread_decision = if self.set.complexity == 0 {
                     SPREAD_NONE
                 } else if short_blocks {
                     SPREAD_NORMAL
                 } else {
                     crate::celt::bands::SPREAD_AGGRESSIVE
                 };
-            } else if short_blocks || self.complexity < 3 || nb_available_bytes < 10 * channels {
-                self.spread_decision = if self.complexity == 0 {
+            } else if short_blocks || self.set.complexity < 3 || nb_available_bytes < 10 * channels
+            {
+                self.spread_decision = if self.set.complexity == 0 {
                     SPREAD_NONE
                 } else {
                     SPREAD_NORMAL
@@ -2793,7 +3032,7 @@ impl CeltEncoder {
         }
 
         // C 2353-2355: for LFE, everything interesting is in the first band.
-        if self.lfe {
+        if self.set.lfe {
             offsets[0] = (effective_bytes / 3).min(8) as i32;
         }
 
@@ -2837,7 +3076,7 @@ impl CeltEncoder {
         // differently and the rest of the frame decodes as noise.
         let mut alloc_trim = 5;
         if rc.tell_frac() + (6 << BITRES) <= total_bits_bitres - total_boost {
-            if hybrid || self.lfe {
+            if hybrid || self.set.lfe {
                 // C 2414-2418: Hybrid and LFE keep the neutral trim of 5,
                 // and have no stereo saving.
                 self.stereo_saving = 0.0;
@@ -2855,7 +3094,7 @@ impl CeltEncoder {
                     self.intensity,
                     surround_trim,
                     equiv_rate,
-                    self.analysis.valid.then_some(self.analysis.tonality_slope),
+                    analysis.valid.then_some(analysis.tonality_slope),
                 );
             }
             rc.encode_icdf(alloc_trim, &TRIM_ICDF, 7);
@@ -2868,10 +3107,10 @@ impl CeltEncoder {
                 lm,
                 channels,
                 hybrid,
-                constrained_vbr: self.constrained_vbr,
-                lfe: self.lfe,
-                has_surround_mask: self.energy_mask.is_some(),
-                silk_offset: self.silk_offset,
+                constrained_vbr: self.set.constrained_vbr,
+                lfe: self.set.lfe,
+                has_surround_mask: self.set.energy_mask.is_some(),
+                silk_offset: self.set.silk_offset,
                 last_coded_bands: self.last_coded_bands,
                 intensity: self.intensity,
                 stereo_saving: self.stereo_saving,
@@ -2883,7 +3122,7 @@ impl CeltEncoder {
                 surround_masking,
                 temporal_vbr,
                 silence,
-                analysis: self.analysis,
+                analysis,
                 pitch_change,
             };
             nb_compressed_bytes =
@@ -2892,6 +3131,13 @@ impl CeltEncoder {
             total_bits = (nb_compressed_bytes * 8) as i32;
             rc.shrink(nb_compressed_bytes as u32);
         }
+
+        // The next frame's analysis reads nothing else of this one: it can
+        // start while the bands are coded.
+        go(Go {
+            reservoir: self.vbr_state.reservoir,
+            tapset: self.tapset_decision,
+        });
 
         // C 2632: the allocator lowers `st->intensity` to the coded bands,
         // or sets it to 0 when the packet has no room to signal it. The next
@@ -2931,7 +3177,7 @@ impl CeltEncoder {
         // that grows with the rate per coded channel. LFE keeps bands 0 and
         // 1 only.
         let mut signal_bandwidth = end as i32 - 1;
-        if self.analysis.valid {
+        if analysis.valid {
             let c = channels as i32;
             let min_bandwidth = if equiv_rate < 32000 * c {
                 13
@@ -2944,9 +3190,9 @@ impl CeltEncoder {
             } else {
                 20
             };
-            signal_bandwidth = self.analysis.bandwidth.max(min_bandwidth);
+            signal_bandwidth = analysis.bandwidth.max(min_bandwidth);
         }
-        if self.lfe {
+        if self.set.lfe {
             signal_bandwidth = 1;
         }
         let coded_bands = clt_compute_allocation(
@@ -3023,8 +3269,8 @@ impl CeltEncoder {
             lm as i32,
             coded_bands,
             &mut seed,
-            self.complexity,
-            self.disable_inv,
+            self.set.complexity,
+            self.set.disable_inv,
         );
 
         if anti_collapse_rsv > 0 {
@@ -3095,16 +3341,6 @@ impl CeltEncoder {
         // that moves raw bits that are not written out yet away from the
         // end of the packet, and the decoder reads zeros in their place.
 
-        // C 2772: remember the tapset this frame was filtered with. The
-        // decoder cross-fades from it at the start of the next frame, so it
-        // must not be the `tapset_decision` just updated for the next frame.
-        // The period is kept even when the filter is off (C 2770). The next
-        // frame then takes up a pitch that continues it more readily
-        // (run_prefilter: `pf_threshold`, and `remove_doubling`).
-        self.prefilter_period = pitch_index;
-        self.prefilter_gain = gain1;
-        self.prefilter_tapset = prefilter_tapset;
-
         // C 2809-2812: every 2.5 ms frame, and every frame without room for
         // the transient flag, counts as a transient here. After two such
         // frames the next transient frame has no anti-collapse.
@@ -3117,34 +3353,32 @@ impl CeltEncoder {
         // C 2813: `st->rng = enc->rng`.
         self.rng = rc.rng;
     }
+}
 
-    fn frame_bytes(
-        &self,
-        rc: &mut RangeCoder,
-        vbr_rate: Option<i32>,
-        packet_bytes: usize,
-        tell: i32,
-    ) -> (usize, usize) {
-        let nb_filled_bytes = ((tell + 4) >> 3).max(0) as usize;
-        let nb_available = packet_bytes.saturating_sub(nb_filled_bytes);
-        let effective_bytes = match vbr_rate {
-            Some(rate) => (rate >> (BITRES + 3)).max(0) as usize,
-            None => nb_available,
-        };
-        let constrained_rate = vbr_rate.filter(|_| self.constrained_vbr);
-        let max_allowed = constrained_vbr_bytes(
-            constrained_rate,
-            self.vbr_state.reservoir,
-            tell,
-            nb_available,
-        );
-        if max_allowed < nb_available {
-            let nb_compressed_bytes = nb_filled_bytes + max_allowed;
-            rc.shrink(nb_compressed_bytes as u32);
-            (nb_compressed_bytes, effective_bytes)
-        } else {
-            (packet_bytes, effective_bytes)
-        }
+/// The bytes a frame may take, and the bytes its target rate calls for:
+/// under constrained VBR the reservoir bounds the first.
+fn frame_bytes(
+    constrained_vbr: bool,
+    reservoir: i32,
+    rc: &mut RangeCoder,
+    vbr_rate: Option<i32>,
+    packet_bytes: usize,
+    tell: i32,
+) -> (usize, usize) {
+    let nb_filled_bytes = ((tell + 4) >> 3).max(0) as usize;
+    let nb_available = packet_bytes.saturating_sub(nb_filled_bytes);
+    let effective_bytes = match vbr_rate {
+        Some(rate) => (rate >> (BITRES + 3)).max(0) as usize,
+        None => nb_available,
+    };
+    let constrained_rate = vbr_rate.filter(|_| constrained_vbr);
+    let max_allowed = constrained_vbr_bytes(constrained_rate, reservoir, tell, nb_available);
+    if max_allowed < nb_available {
+        let nb_compressed_bytes = nb_filled_bytes + max_allowed;
+        rc.shrink(nb_compressed_bytes as u32);
+        (nb_compressed_bytes, effective_bytes)
+    } else {
+        (packet_bytes, effective_bytes)
     }
 }
 

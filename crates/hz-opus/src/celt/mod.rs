@@ -163,7 +163,7 @@ enum Mode {
 impl Mode {
     fn celt(profile: Profile, rate: usize) -> Self {
         let mut encoder = CeltEncoder::new(modes::default_mode(), profile.channels());
-        encoder.complexity = 10;
+        encoder.set_complexity(10);
         encoder.set_bitrate(rate as i32).unwrap();
         encoder.set_vbr(true);
         encoder.set_constrained_vbr(true);
@@ -261,8 +261,6 @@ impl State {
         };
         let equivalent = self.rate - (40 * coded + 20) * overhead;
         let band = end_band(profile, equivalent, coded, info);
-        encoder.stream_channels = coded;
-        encoder.set_end_band(band);
         if count > 1 {
             self.analysis.set_read_cursor(cursor);
         }
@@ -272,7 +270,6 @@ impl State {
             if count > 1 {
                 info = self.analysis.get_info(frame);
             }
-            encoder.set_analysis(&info);
             // The Opus audio application adds 4 ms before CELT's 2.5 ms overlap.
             // Retain the tail even when the frame is shorter than that delay.
             let delay = 192 * ch;
@@ -300,8 +297,13 @@ impl State {
             } else {
                 (self.rate / 400 - 1).min(1275)
             };
-            let mut rc = RangeCoder::new_encoder(max as u32);
-            encoder.encode(&filtered[..input.len()], frame, &mut rc);
+            let asked = encoder::Asked {
+                end_band: band,
+                stream_channels: coded,
+                analysis: info,
+            };
+            let rc = RangeCoder::new_encoder(max as u32);
+            let rc = encoder.encode(&filtered[..input.len()], frame, asked, rc);
             rc.done();
             if rc.error != 0 {
                 return Err(Error::NoSpace);
