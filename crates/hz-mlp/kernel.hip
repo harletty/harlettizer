@@ -27,8 +27,9 @@ __device__ inline int fit_index(int ch, int k, int channels, int units,
 struct Plan {
   int q[8], shift, p, o;
 };
-// Keep both shift hypotheses in VRAM. All quantised FIR coefficients
-// fit in signed 15 bits. A negative shift still requests CPU fallback.
+// Keep the natural and the capped shift hypotheses in VRAM. All
+// quantised FIR coefficients fit in signed 15 bits. A negative shift
+// still requests CPU fallback.
 struct Cached {
   short q[8];
   int shift, p, o;
@@ -51,10 +52,13 @@ struct Cached {
     return v;
   }
 };
+// A winner's shift caps the next block's orders. Twelve and thirteen are
+// the caps the walk meets most, so both designs wait beside the natural one.
 struct Forecast {
-  Cached natural, limited;
-  unsigned bits;
+  Cached natural, limited, capped;
+  unsigned bits, capped_bits;
 };
+static_assert(sizeof(Forecast) == 92);
 // Exact per-block decision. Only the winning plane crosses PCIe.
 struct Pick {
   short q[8];
@@ -409,6 +413,13 @@ __global__ void score(Forecast *plans, const int *data, const double *win,
     cache.bits = design(fit, mode, taps, id, win, x, 12, &limited, row);
     cache.limited.save(limited);
   }
+  // Only a one-tap design reaches fourteen bits, and what follows one of
+  // those is most often capped at thirteen.
+  if (taps && natural.shift > 13) {
+    Plan capped{};
+    cache.capped_bits = design(fit, mode, taps, id, win, x, 13, &capped, row);
+    cache.capped.save(capped);
+  }
 }
 // Compare the five possible paths before the encoder knows which one wins.
 // Each 16-lane group propagates one exact history; no CPU decision between
@@ -507,6 +518,9 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
         if (cap == 12 && plan.shift > 12) {
           plan = cache.limited.load();
           fresh = cache.bits;
+        } else if (cap == 13 && plan.shift > 13) {
+          plan = cache.capped.load();
+          fresh = cache.capped_bits;
         } else if (cap && plan.shift > cap)
           fresh = design<40, 16>(f, mode, taps, id, win, x, cap, &plan, row);
       }

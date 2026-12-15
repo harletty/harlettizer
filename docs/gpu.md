@@ -87,10 +87,12 @@ features. The CLI enables the selected backend for all three together.
   Training modes share one raw cost per block. Each entropy trial
   reads the residuals once, evaluating up to two, two and three widths
   for the three books in CPU tie order. The device caches the natural
-  FIR design and an additional design when a 12-bit shift would limit
-  an IIR candidate. The history walk uses the second design only for
-  that exact cap and recomputes other limiting shifts as needed. The
-  extra storage is 38 KiB per channel per interval of slot capacity.
+  FIR design and, when a 12-bit or a 13-bit shift would limit an IIR
+  candidate, the design under each of those caps. The history walk uses
+  a capped design only for its exact cap and recomputes other limiting
+  shifts as needed. Thirteen is the cap a full search meets most, after
+  a one-tap winner. The two capped designs take 152 KiB per channel per
+  interval of slot capacity.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
   Ranking accumulates four independent source correlations together,
