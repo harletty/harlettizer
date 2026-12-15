@@ -2226,10 +2226,87 @@ impl Stage for Writing {
     }
 }
 
+/// One unit as the measurement takes it: the samples a decoder is handed,
+/// and where its renderer is told each object is going.
+struct Heard {
+    /// The unit's coded samples, interleaved over the sequence's channels.
+    samples: Vec<i32>,
+    frames: usize,
+    /// Where each stretch rendered in one go ends, in frames of the unit.
+    cuts: Vec<usize>,
+    /// Each update, with the frame its stretch starts at, in the order the
+    /// renderer is given them.
+    updates: Vec<(usize, usize, Keyframe)>,
+}
+
+/// The measured render as a [`Stage`]: each unit rendered as a decoder
+/// renders it on 7.1.4, split where any object's path breaks, then handed to
+/// the measurement, which has a thread of its own ([`Measurer`]). The
+/// renderer is given the same updates and the same stretches in the same
+/// order as when the feed's thread rendered them, and the meters the units
+/// in the same order, so they see the same samples.
+struct Hearing {
+    mixdown: Mixdown,
+    /// The dialogue alone, for the loudness anchored on it.
+    alone: Option<Mixdown>,
+    measurer: Measurer,
+    /// Channels of the sequence, and of the layout rendered on.
+    width: usize,
+    channels: usize,
+    full_scale: f64,
+    input: Vec<f32>,
+    rendered: Vec<f64>,
+}
+
+impl Stage for Hearing {
+    type In = Heard;
+    type Out = Heard;
+
+    fn run(&mut self, unit: Heard) -> Heard {
+        let (got, width, channels) = (unit.frames, self.width, self.channels);
+        for (f, &q) in self.input[..got * width]
+            .iter_mut()
+            .zip(&unit.samples[..got * width])
+        {
+            *f = (f64::from(q) / self.full_scale) as f32;
+        }
+        let rendered = &mut self.rendered[..got * channels];
+        rendered.fill(0.0);
+        let mut updates = unit.updates.iter().peekable();
+        let mut done = 0usize;
+        for &end in &unit.cuts {
+            while let Some((_, index, keyframe)) = updates.next_if(|(at, ..)| *at == done) {
+                self.mixdown.update(*index, keyframe);
+            }
+            self.mixdown.render(
+                &self.input[done * width..got * width],
+                width,
+                end - done,
+                &mut rendered[done * channels..],
+            );
+            done = end;
+        }
+        let mut measured = self.measurer.unit();
+        for (m, &r) in measured.whole.iter_mut().zip(rendered.iter()) {
+            *m = r as f32;
+        }
+        if let Some(alone) = &mut self.alone {
+            rendered.fill(0.0);
+            alone.render(&self.input[..got * width], width, got, rendered);
+            for (m, &r) in measured.dialogue.iter_mut().zip(rendered.iter()) {
+                *m = r as f32;
+            }
+        }
+        measured.len = got * channels;
+        self.measurer.push(measured);
+        unit
+    }
+}
+
 /// Write the sequence: each unit's elements from the feed, the position
 /// blocks that start in it, the trace, the measurement. The writer, its
 /// substreams and the measurement run on threads of their own (see
-/// [`Writing`], [`Measurer`]), or all on the caller's where none can be
+/// [`Writing`], [`Hearing`]), or all on the caller's where none can be
 /// started: the same sequence either way.
 fn drive(job: Drive<'_>) -> Result<()> {
     let Drive {
@@ -2308,7 +2385,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     }
     // The dialogue alone, rendered the same way, for the loudness anchored
     // on it; and within the whole mix, beside everything else.
-    let mut dialogue_alone = match &dialogue {
+    let dialogue_alone = match &dialogue {
         Some((first, channels)) => {
             route_channels(&mut mixdown, &layout, channels, *first);
             let mut alone = Mixdown::new(&layout)?;
@@ -2337,7 +2414,28 @@ fn drive(job: Drive<'_>) -> Result<()> {
         whole: Measure::new(sample_rate),
         dialogue: dialogue_alone.as_ref().map(|_| Measure::new(sample_rate)),
     };
-    let mut measurer = Measurer::new(measuring, frame * layout.channels(), threads);
+    let mut hearing = Lane::new(
+        Hearing {
+            mixdown,
+            alone: dialogue_alone,
+            measurer: Measurer::new(measuring, frame * layout.channels(), threads),
+            width,
+            channels: layout.channels(),
+            full_scale: scale.output.full_scale(),
+            input: vec![0f32; frame * width],
+            rendered: vec![0f64; frame * layout.channels()],
+        },
+        "iamf-heard",
+        threads,
+    );
+    let mut heard_spare: Vec<Heard> = (0..=LANE_DEPTH)
+        .map(|_| Heard {
+            samples: vec![0; frame * width],
+            frames: 0,
+            cuts: Vec::new(),
+            updates: Vec::new(),
+        })
+        .collect();
     let total = config
         .frames
         .map_or(source.frames(), |limit| limit.min(source.frames()));
@@ -2345,10 +2443,9 @@ fn drive(job: Drive<'_>) -> Result<()> {
 
     let mut raw = Vec::with_capacity(frame * source.channels());
     let mut filling = Filling::new(feed, source, scale, frame, threads);
-    let mut input = vec![0f32; frame * width];
-    let mut rendered = vec![0f64; frame * layout.channels()];
     let mut account = Account::default();
     let mut trace = Trace::open(width)?;
+    let mut trace_input = Vec::new();
     let mut one = Vec::new();
 
     let stopped = Arc::new(AtomicBool::new(false));
@@ -2402,12 +2499,13 @@ fn drive(job: Drive<'_>) -> Result<()> {
                     break;
                 }
                 let last = at + got as u64 >= total || got < want;
-                for (f, &q) in input[..got * width]
-                    .iter_mut()
-                    .zip(&unit.samples[..got * width])
-                {
-                    *f = (f64::from(q) / scale.output.full_scale()) as f32;
-                }
+                // The measurement's copy, taken before the writer has the
+                // unit: a unit not yet handed over, or the oldest heard.
+                let mut heard = heard_spare.pop().unwrap_or_else(|| hearing.recv());
+                heard.samples[..got * width].copy_from_slice(&unit.samples[..got * width]);
+                heard.frames = got;
+                heard.cuts.clear();
+                heard.updates.clear();
 
                 // The blocks that start with this unit, on the sequence's
                 // timeline: the unit holds the master's samples from
@@ -2457,15 +2555,21 @@ fn drive(job: Drive<'_>) -> Result<()> {
                             trace.position(unit_index, offset, first_object + e, p)?;
                         }
                     }
-                    trace.samples(&input[..got * width], width)?;
+                    trace_input.clear();
+                    trace_input.extend(
+                        unit.samples[..got * width]
+                            .iter()
+                            .map(|&q| (f64::from(q) / scale.output.full_scale()) as f32),
+                    );
+                    trace.samples(&trace_input, width)?;
                 }
                 unit.frames = got;
                 writing.send(unit);
 
-                // And measured as a decoder renders it: split where any
-                // object's path breaks, its renderer told where the object is
-                // going and how long it takes to get there.
-                rendered[..got * layout.channels()].fill(0.0);
+                // And measured as a decoder renders it, on the measurement's
+                // thread: split where any object's path breaks, its renderer
+                // told where the object is going and how long it takes to
+                // get there.
                 let mut done = 0usize;
                 while done < got {
                     let now = at + done as u64;
@@ -2493,53 +2597,24 @@ fn drive(job: Drive<'_>) -> Result<()> {
                                     (target, if j == 0 { 0 } else { (end - now) as u32 }, end)
                                 }
                             };
-                            mixdown.update(
+                            heard.updates.push((
+                                done,
                                 index,
-                                &Keyframe {
+                                Keyframe {
                                     position: target,
                                     ramp_samples: ramp,
                                     ..Keyframe::default()
                                 },
-                            );
+                            ));
                             element.next_update = until;
                         }
                         next = next.min(element.next_update);
                     }
                     let end = (next - at) as usize;
-                    mixdown.render(
-                        &input[done * width..got * width],
-                        width,
-                        end - done,
-                        &mut rendered[done * layout.channels()..got * layout.channels()],
-                    );
+                    heard.cuts.push(end);
                     done = end;
                 }
-                let mut measured = measurer.unit();
-                for (m, &r) in measured
-                    .whole
-                    .iter_mut()
-                    .zip(&rendered[..got * layout.channels()])
-                {
-                    *m = r as f32;
-                }
-                if let Some(alone) = dialogue_alone.as_mut() {
-                    rendered[..got * layout.channels()].fill(0.0);
-                    alone.render(
-                        &input[..got * width],
-                        width,
-                        got,
-                        &mut rendered[..got * layout.channels()],
-                    );
-                    for (m, &r) in measured
-                        .dialogue
-                        .iter_mut()
-                        .zip(&rendered[..got * layout.channels()])
-                    {
-                        *m = r as f32;
-                    }
-                }
-                measured.len = got * layout.channels();
-                measurer.push(measured);
+                hearing.send(heard);
 
                 // A fold's history is only looked at a unit or two back.
                 let next_a = (unit_index as i64 + 1) * frame as i64 - delay;
@@ -2580,7 +2655,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     }
     let feed = filling.finish();
 
-    let Measuring { whole, dialogue } = measurer.finish();
+    let Measuring { whole, dialogue } = hearing.into_stage().measurer.finish();
     let loudness = whole.finish();
     let anchored = dialogue.map(|dialogue| {
         let [stereo, native] = dialogue.finish();
