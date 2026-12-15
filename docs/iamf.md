@@ -589,13 +589,14 @@ encapsulation requires (§6.2.2), from the codec config's roll distance.
 A unit's substreams are coded apart from each other. A FLAC frame depends on
 nothing but its own samples and its number, and each Opus substream has an
 encoder of its own. So `harlettizer iamf` codes each unit's substreams on up
-to eight threads of their own, a share of them each, and lays the frames out
+to sixteen threads of their own, a share of them each, and lays the frames out
 in the order it always does once every share is back. Each substream is coded
 by the same calls, in the same order, as on one thread, so the sequence is
 the same to the byte. There are never more threads than substreams, nor
 than cores: a 7.1.4 bed's seven substreams take seven on seven cores or
-more. A coupled pair counts for two mono substreams when they are shared
-out. LPCM stays on one thread: copying samples is no work to share.
+more, and twelve objects' substreams take twelve. A coupled pair counts for
+two mono substreams when they are shared out. LPCM stays on one thread:
+copying samples is no work to share.
 
 The CLI defaults to `--opus-batch 2` for Opus, both for a 7.1.4 bed and with
 `--objects`. Each worker receives two consecutive units together. The writer

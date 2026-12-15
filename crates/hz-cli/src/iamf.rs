@@ -85,8 +85,11 @@ pub const OPUS_BITRATE: u32 = 96;
 /// The output, open, with its descriptors written.
 pub(crate) type Output = Writer<BufWriter<File>>;
 
-/// The most threads a unit's substreams are coded on.
-pub(crate) const THREADS: usize = 8;
+/// The most threads a unit's substreams are coded on: one each for up to
+/// sixteen substreams, and at the twenty-eight channels a sequence can carry
+/// no thread has more than two mono substreams, which is what a coupled
+/// pair's thread codes.
+pub(crate) const THREADS: usize = 16;
 
 /// Threads for the substreams: as many as there are cores, up to
 /// [`THREADS`], or the caller's alone.
