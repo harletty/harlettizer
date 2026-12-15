@@ -2880,6 +2880,145 @@ fn cluster_subblocks(
 mod tests {
     use super::*;
 
+    /// The measured render on its own stage hears what the feed's thread
+    /// heard: every update given to the renderer at the frame the feed says,
+    /// with its ramp, the stretches between them rendered in order.
+    #[test]
+    fn the_measured_render_moves_objects_where_the_feed_says() {
+        let layout = Layout::surround_7_1_4();
+        let (frame, width, channels) = (960usize, 2usize, layout.channels());
+        let full_scale = f64::from(1u32 << 23);
+        let room = || {
+            let mut mixdown = Mixdown::new(&layout).unwrap();
+            let objects = [mixdown.object(0), mixdown.object(1)];
+            (mixdown, objects)
+        };
+        let to = |x: f64, ramp: u32| Keyframe {
+            position: [x, 1.0 - x.abs(), 0.5],
+            ramp_samples: ramp,
+            ..Keyframe::default()
+        };
+        // The dialogue alone: the second object, where it starts.
+        let voice = || {
+            let mut alone = Mixdown::new(&layout).unwrap();
+            let object = alone.object(1);
+            alone.update(object, &to(0.2, 0));
+            alone
+        };
+        let mut units: Vec<Heard> = (0..80usize)
+            .map(|n| {
+                let samples = (0..frame * width)
+                    .map(|i| {
+                        let t = (n * frame + i / width) as f64 / 48_000.0;
+                        let tone = (t * (300.0 + 200.0 * (i % width) as f64) * 6.283).sin();
+                        (tone * 0.3 * full_scale) as i32
+                    })
+                    .collect();
+                let x = n as f64 / 40.0 - 1.0;
+                Heard {
+                    samples,
+                    frames: frame,
+                    cuts: vec![300, 700, frame],
+                    updates: vec![
+                        (0, 0, to(x, 0)),
+                        (300, 1, to(-x, 400)),
+                        (700, 0, to(-x, 260)),
+                        (700, 1, to(x, 0)),
+                    ],
+                }
+            })
+            .collect();
+        // The programme ends in a short unit.
+        let last = units.last_mut().unwrap();
+        last.frames = 500;
+        last.cuts = vec![300, 500];
+        last.updates.truncate(2);
+
+        // As the feed's thread did it, and with every update moved to the
+        // unit's start, which is not what a decoder hears.
+        let alone = |at_once: bool| {
+            let (mut mixdown, objects) = room();
+            let mut voice = voice();
+            let mut measure = Measure::new(48_000);
+            let mut dialogue = Measure::new(48_000);
+            for unit in &units {
+                let frame = unit.frames;
+                let input: Vec<f32> = unit.samples[..frame * width]
+                    .iter()
+                    .map(|&q| (f64::from(q) / full_scale) as f32)
+                    .collect();
+                let mut rendered = vec![0f64; frame * channels];
+                let mut done = 0;
+                for &end in &unit.cuts {
+                    for &(at, object, keyframe) in &unit.updates {
+                        if at == done || (at_once && done == 0) {
+                            mixdown.update(objects[object], &keyframe);
+                        }
+                    }
+                    mixdown.render(
+                        &input[done * width..],
+                        width,
+                        end - done,
+                        &mut rendered[done * channels..],
+                    );
+                    done = end;
+                }
+                let weighed: Vec<f32> = rendered.iter().map(|&r| r as f32).collect();
+                measure.push(&weighed);
+                rendered.fill(0.0);
+                voice.render(&input, width, frame, &mut rendered);
+                let weighed: Vec<f32> = rendered.iter().map(|&r| r as f32).collect();
+                dialogue.push(&weighed);
+            }
+            (measure.finish(), dialogue.finish())
+        };
+
+        for threads in [false, true] {
+            let (mixdown, objects) = room();
+            assert_eq!(objects, [0, 1]);
+            let measuring = Measuring {
+                whole: Measure::new(48_000),
+                dialogue: Some(Measure::new(48_000)),
+            };
+            let mut hearing = Lane::new(
+                Hearing {
+                    mixdown,
+                    alone: Some(voice()),
+                    measurer: Measurer::new(measuring, frame * channels, threads),
+                    width,
+                    channels,
+                    full_scale,
+                    input: vec![0f32; frame * width],
+                    rendered: vec![0f64; frame * channels],
+                },
+                "test-heard",
+                threads,
+            );
+            // Handed over as the feed does: a unit not yet handed over, or
+            // the oldest heard.
+            let mut spare: Vec<Heard> = (0..=LANE_DEPTH)
+                .map(|_| Heard {
+                    samples: vec![0; frame * width],
+                    frames: 0,
+                    cuts: Vec::new(),
+                    updates: Vec::new(),
+                })
+                .collect();
+            for unit in &units {
+                let mut heard = spare.pop().unwrap_or_else(|| hearing.recv());
+                heard.samples.copy_from_slice(&unit.samples);
+                heard.frames = unit.frames;
+                heard.cuts.clone_from(&unit.cuts);
+                heard.updates.clone_from(&unit.updates);
+                hearing.send(heard);
+            }
+            let Measuring { whole, dialogue } = hearing.into_stage().measurer.finish();
+            let heard = (whole.finish(), dialogue.unwrap().finish());
+            assert_eq!(heard, alone(false), "threads: {threads}");
+            assert_ne!(heard.0, alone(true).0);
+        }
+    }
+
     #[test]
     fn routed_bed_keeps_the_quantiser_levels_and_clipping() {
         let mut bed = BedFill {
