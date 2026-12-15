@@ -728,9 +728,24 @@ Worth 4.6 % of the wall clock. The phase timing said the fold was 11 % and it is
 measured alone; hiding it behind the coder only pays where there is a core idle
 to hide it in, and by that point the coder was using most of them.
 
-A plain encode does not go through any of this: without `--cluster` nothing is
-mixed, and it keeps its own loop — a unit at a time, straight from the source.
-The two had stopped being the same shape.
+A plain encode mixes nothing, but it reads beside the coder too. Without
+`--cluster` its reader takes a unit at a time straight from the source, spreads
+it across the elements, writes its payload where one is due and measures its
+level, and hands the units to the writing side in runs of 128 — a restart
+interval at 48 kHz — at most two runs ahead. The reader owns the source, the
+live objects, the level detectors and the payload count; what it decides rides
+each unit, and the encoder is told it in the order one loop told it: the
+presentations, the payload, the dynamic range, the samples. The runs go round
+and are refilled, about five of them for the whole encode.
+
+The coder's own stages are on threads of theirs, so the thread that read was
+what a plain encode waited for. Five minutes at twelve elements went from
+3.54 s to 3.21 s, and from 6.69 s to 5.53 s carrying folds; with the filter
+search on a device, from 1.79 s to 1.56 s and from 4.65 s to 3.44 s.
+
+Where no thread can be started either producer runs on the writer's, handing
+over as it goes: the same stream, and the same error said when a read or a
+write fails.
 
 ## The protection field, and the key that fills it
 

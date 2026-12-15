@@ -1336,6 +1336,10 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
                     // Units the writer is done with, to be refilled: a few
                     // runs of memory for the whole encode.
                     let mut used: Vec<Ready> = Vec::new();
+                    // A run the writer handed back, its units all taken out
+                    // again: the next run is filled into it, so that once
+                    // the first few have gone round nothing is allocated.
+                    let mut emptied: Option<Vec<Ready>> = None;
                     // What stopped the reader goes after the units read
                     // before it, which are written first.
                     let stop = |run: Vec<Ready>,
@@ -1357,7 +1361,10 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
                         if used.is_empty()
                             && let Ok(back) = spare.try_recv()
                         {
-                            used = back;
+                            let drained = std::mem::replace(&mut used, back);
+                            if drained.capacity() >= RUN_UNITS {
+                                emptied = Some(drained);
+                            }
                         }
                         let mut ready = used.pop().unwrap_or_else(|| Ready {
                             samples: vec![0i32; frame * elements],
@@ -1433,7 +1440,10 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
                             break;
                         }
                         if run.len() == RUN_UNITS {
-                            let full = std::mem::replace(&mut run, Vec::with_capacity(RUN_UNITS));
+                            let next = emptied
+                                .take()
+                                .unwrap_or_else(|| Vec::with_capacity(RUN_UNITS));
+                            let full = std::mem::replace(&mut run, next);
                             if !hand(Ok(full)) {
                                 return;
                             }
