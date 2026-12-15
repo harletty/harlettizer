@@ -114,6 +114,32 @@ impl ChannelWeight {
     }
 }
 
+/// Four channels' filters and sums over `lanes`, interleaved four to a
+/// frame, built for AVX2: a vector holds the four. Built once and not
+/// inlined, so that a caller with lanes it knows to be idle is not built a
+/// narrower loop of its own — the ones built for two and three channels
+/// took twice the time of this one.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn four_lanes_avx2(
+    filter: &KWeighting,
+    states: &mut [(State, State); 4],
+    sums: &mut [f64; 4],
+    lanes: &[f32],
+) {
+    let mut now = *states;
+    let mut total = *sums;
+    for frame in lanes.chunks_exact(4) {
+        for i in 0..4 {
+            let y = filter.step(&mut now[i], f64::from(frame[i]));
+            total[i] += y * y;
+        }
+    }
+    *states = now;
+    *sums = total;
+}
+
 /// A streaming BS.1770 meter.
 ///
 /// Everything it needs is allocated when it is built or grows once per block,
@@ -124,6 +150,10 @@ pub struct Meter {
     weights: Vec<f64>,
     filter: KWeighting,
     states: Vec<(State, State)>,
+    /// A group of three or two channels, idle lanes beside them: four to a
+    /// frame. Grown once.
+    #[cfg(target_arch = "x86_64")]
+    padded: Vec<f32>,
 
     /// Samples per 100 ms sub-block.
     subblock_frames: usize,
@@ -163,6 +193,8 @@ impl Meter {
             weights: weights.iter().map(|w| w.factor()).collect(),
             filter: KWeighting::new(f64::from(sample_rate)),
             states: vec![(State::default(), State::default()); channels],
+            #[cfg(target_arch = "x86_64")]
+            padded: Vec::new(),
             subblock_frames,
             frames_in_subblock: 0,
             sums: vec![0.0; channels],
@@ -183,6 +215,16 @@ impl Meter {
 
     /// Feed interleaved samples, normalised so full scale is ±1.
     pub fn push(&mut self, interleaved: &[f32]) {
+        self.push_on(interleaved, true);
+    }
+
+    /// [`Self::push`], in the builds for AVX2 where `wide` and the CPU has
+    /// it, in the baseline builds otherwise: the same sums either way.
+    fn push_on(&mut self, interleaved: &[f32], wide: bool) {
+        #[cfg(target_arch = "x86_64")]
+        let wide = wide && std::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = wide;
         let channels = self.weights.len();
         if channels == 0 {
             return;
@@ -214,9 +256,16 @@ impl Meter {
                     .count();
                 match active {
                     #[cfg(target_arch = "x86_64")]
-                    4 if std::is_x86_feature_detected!("avx2") => {
-                        // SAFETY: the CPU supports the four-channel build.
-                        unsafe { self.accumulate_avx2(block, first) }
+                    few @ 2..=4 if wide => {
+                        // SAFETY: `wide` only where the CPU has AVX2, the
+                        // one feature these builds are for.
+                        unsafe {
+                            match few {
+                                4 => self.accumulate_avx2(block, first),
+                                3 => self.accumulate_few_avx2::<3>(block, first),
+                                _ => self.accumulate_few_avx2::<2>(block, first),
+                            }
+                        }
                     }
                     4 => self.accumulate::<4>(block, first),
                     3 => self.accumulate::<3>(block, first),
@@ -236,6 +285,36 @@ impl Meter {
     #[target_feature(enable = "avx2")]
     fn accumulate_avx2(&mut self, input: &[f32], first: usize) {
         self.accumulate::<4>(input, first);
+    }
+
+    /// `FEW` channels, three or two, in the four-lane build, the lanes left
+    /// over idle: such a group — a 7.1.4's front three before its LFE, a
+    /// stereo pair — took more than twice what four channels take when it
+    /// was built by itself. An idle lane filters noughts from a state of
+    /// noughts and is not kept; a channel's lane makes the calculations it
+    /// always made, in the same order, so its filter and its sum are the
+    /// same to the bit wherever they are numbers — a NaN is a NaN in every
+    /// build, though not always the same one. No channel outside the group
+    /// is read.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn accumulate_few_avx2<const FEW: usize>(&mut self, input: &[f32], first: usize) {
+        const LANES: usize = 4;
+        let mut padded = std::mem::take(&mut self.padded);
+        let frames = input.chunks_exact(self.weights.len());
+        padded.clear();
+        padded.resize(frames.len() * LANES, 0.0);
+        for (lanes, frame) in padded.chunks_exact_mut(LANES).zip(frames) {
+            lanes[..FEW].copy_from_slice(&frame[first..first + FEW]);
+        }
+        let mut states = [(State::default(), State::default()); LANES];
+        let mut sums = [0.0f64; LANES];
+        states[..FEW].copy_from_slice(&self.states[first..first + FEW]);
+        sums[..FEW].copy_from_slice(&self.sums[first..first + FEW]);
+        four_lanes_avx2(&self.filter, &mut states, &mut sums, &padded);
+        self.states[first..first + FEW].copy_from_slice(&states[..FEW]);
+        self.sums[first..first + FEW].copy_from_slice(&sums[..FEW]);
+        self.padded = padded;
     }
 
     #[inline(always)]
@@ -433,13 +512,50 @@ mod tests {
             if channels > 3 {
                 weights[3] = ChannelWeight::Excluded;
             }
-            let mut batch = Meter::new(44100, &weights);
-            let mut scalar = Meter::new(44100, &weights);
-            let x: Vec<_> = (0..channels * 19001)
-                .map(|i| (i as f32 * 0.013).cos())
+            grouped_as_scalar(&weights);
+        }
+        // Groups of every size, begun and ended by an excluded channel or
+        // by the layout's edge: one, two, three, four, and five as four and
+        // one.
+        use ChannelWeight::{Excluded as X, Surround as S, Unity as U};
+        for weights in [
+            &[X, U, X, U, U, X, S, U, U, X, U, S, U, U, X, U, U, U, U, U][..],
+            &[U, U, X, X, U, S, U, X],
+            &[X, X],
+            &[U, X, U, U, U],
+        ] {
+            grouped_as_scalar(weights);
+        }
+    }
+
+    /// A meter pushed in chunks reads, to the bit, what one filtering each
+    /// counted channel by itself does — whatever an excluded channel holds.
+    fn grouped_as_scalar(weights: &[ChannelWeight]) {
+        let channels = weights.len();
+        {
+            let mut batch = Meter::new(44100, weights);
+            let mut plain = Meter::new(44100, weights);
+            let mut scalar = Meter::new(44100, weights);
+            let mut x: Vec<_> = (0..channels * 19001)
+                .map(|i| (i as f32 * 0.013).cos() * (1.0 + (i % channels) as f32 / 7.0))
                 .collect();
+            // What is not counted is not read: nothing in it reaches a sum.
+            for (i, sample) in x.iter_mut().enumerate() {
+                if batch.weights[i % channels] == 0.0 {
+                    *sample = [f32::NAN, f32::INFINITY, 1.0e30][i % 3];
+                }
+            }
+            // Counted channels hold what a build could round another way:
+            // noughts of both signs, and numbers too small to be normal.
+            for (i, sample) in x.iter_mut().enumerate().skip(5 * channels) {
+                if i % 97 < 3 && batch.weights[i % channels] != 0.0 {
+                    *sample = [-0.0, 1.0e-42, -3.0e-39][i % 97];
+                }
+            }
             for chunk in x.chunks(107 * channels) {
                 batch.push(chunk);
+                // The builds every CPU has, which one with AVX2 leaves.
+                plain.push_on(chunk, false);
             }
             for frame in x.chunks_exact(channels) {
                 for (i, &sample) in frame.iter().enumerate() {
@@ -454,9 +570,20 @@ mod tests {
                     scalar.close_subblock();
                 }
             }
-            assert_eq!(batch.sums, scalar.sums);
-            assert_eq!(batch.history, scalar.history);
-            assert_eq!(batch.blocks, scalar.blocks);
+            let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            let states = |meter: &Meter| {
+                let all = meter.states.iter().zip(&meter.weights);
+                let counted = all.filter(|(_, weight)| **weight != 0.0);
+                format!("{:?}", counted.map(|(state, _)| state).collect::<Vec<_>>())
+            };
+            for meter in [&batch, &plain] {
+                assert_eq!(bits(&meter.sums), bits(&scalar.sums), "{weights:?}");
+                assert_eq!(bits(&meter.history), bits(&scalar.history), "{weights:?}");
+                assert_eq!(bits(&meter.blocks), bits(&scalar.blocks), "{weights:?}");
+                assert_eq!(states(meter), states(&scalar), "{weights:?}");
+            }
+            let counted = scalar.weights.iter().any(|&weight| weight != 0.0);
+            assert_eq!(scalar.history.iter().any(|&energy| energy > 0.0), counted);
         }
     }
 
