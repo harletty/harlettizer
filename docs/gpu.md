@@ -93,6 +93,13 @@ features. The CLI enables the selected backend for all three together.
   extra storage is 38 KiB per channel per interval of slot capacity.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
+  With the search on the device the encoder's pool has at most eight
+  threads rather than two a channel: the matrices are what is left for
+  it, and more threads only spin beside them. On five-minute programmes
+  that took a twelve-element full search from 1.75 s to 1.56 s and from
+  12.1 s of CPU to 6.2 s, and one carrying folds from 4.58 s to 4.04 s
+  and from 55.9 s to 19.8 s. An interval the CPU has to recompute, and
+  `--gpu-verify`, run on those eight threads too.
   Ranking accumulates four independent source correlations together,
   retaining chronological sample order and source order for ties. The
   substream CRC processes eight bytes at a time after framing.

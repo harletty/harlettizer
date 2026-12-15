@@ -252,11 +252,38 @@ impl Default for Decided {
 /// fixture are as fast or faster at four and twelve threads, for a fifth
 /// less.
 ///
+/// With the filter search on a device the trials are not here to fill
+/// them, and what is left for the pool — the matrices, a destination a
+/// task, and their application in [`APPLY_RUNS`] runs — is short work that
+/// every further thread only spins beside: see [`ACCELERATED_THREADS`].
+///
 /// Without the feature it is a unit, and every `install` below is the closure
 /// called where it stands.
 #[cfg(feature = "parallel")]
 #[derive(Debug)]
 struct Threads(Option<rayon::ThreadPool>);
+
+/// The most threads the pool has when a device runs the filter search.
+///
+/// Measured on five-minute programmes, the search on a device, at 2, 4, 6,
+/// 8, 12, 16 and 24 threads, the median of three: twelve elements took
+/// 2.04, 1.64, 1.58, 1.57, 1.57, 1.66 and 1.74 s for 4.4, 4.8, 5.4, 6.2,
+/// 7.9, 9.2 and 12.1 s of CPU; sixteen folded elements 3.20, 2.75, 2.68,
+/// 2.67, 2.71, 2.78 and 2.88 s for 6.6 to 14.2 s; twelve carrying folds
+/// 5.83, 4.36, 4.06, 4.03, 4.13, 4.28 and 4.56 s for 12.6 to 55.6 s. Six
+/// and eight are within the noise of each other for time everywhere, and
+/// eight is the count [`APPLY_RUNS`] splits an interval into.
+#[cfg_attr(not(all(feature = "parallel", any(hz_gpu, test))), allow(dead_code))]
+const ACCELERATED_THREADS: usize = 8;
+
+/// How many threads the pool has: two a channel, never fewer than one
+/// channel's trials, never more than the machine has — and, where a device
+/// runs the search, never more than [`ACCELERATED_THREADS`].
+#[cfg(feature = "parallel")]
+fn pool_size(channels: usize, cores: usize, most: Option<usize>) -> usize {
+    let size = (2 * channels).max(filter::MOST_TRIALS).min(cores);
+    most.map_or(size, |most| size.min(most))
+}
 
 #[cfg(not(feature = "parallel"))]
 #[derive(Debug)]
@@ -268,10 +295,24 @@ impl Threads {
         // Even one channel has its second-filter trials to spread, which it
         // used to hand to the global pool; and a pool that cannot be built
         // is not a failure: the search runs where it stands.
+        Self::sized(channels, None)
+    }
+
+    /// The pool of an encoder whose filter search runs on a device.
+    #[cfg(hz_gpu)]
+    fn accelerated(channels: usize) -> Self {
+        #[cfg(feature = "parallel")]
+        return Self::sized(channels, Some(ACCELERATED_THREADS));
+        #[cfg(not(feature = "parallel"))]
+        Self::new(channels)
+    }
+
+    #[cfg(feature = "parallel")]
+    fn sized(channels: usize, most: Option<usize>) -> Self {
         let cores = std::thread::available_parallelism().map_or(channels, |n| n.get());
         Self(
             rayon::ThreadPoolBuilder::new()
-                .num_threads((2 * channels).max(filter::MOST_TRIALS).min(cores))
+                .num_threads(pool_size(channels, cores, most))
                 .build()
                 .ok(),
         )
@@ -828,8 +869,13 @@ impl Stats {
 
 impl Encoder {
     pub fn new(config: Config) -> Result<Self, Unsupported> {
+        Self::on(config, Threads::new)
+    }
+
+    /// An encoder whose pool is what `threads` makes of its channel count.
+    fn on(config: Config, threads: fn(usize) -> Threads) -> Result<Self, Unsupported> {
         let coded = config.resolve()?;
-        let threads = std::sync::Arc::new(Threads::new(config.channels));
+        let threads = std::sync::Arc::new(threads(config.channels));
         Ok(Self {
             coded,
             sample_rate: config.sample_rate,
@@ -1174,7 +1220,7 @@ impl Encoder {
     /// and entropy data on CPU and asserts equality before emitting a block.
     #[cfg(hz_gpu)]
     pub fn new_accelerated(config: Config, verify: bool) -> Result<Self, Unsupported> {
-        let mut encoder = Self::new(config)?;
+        let mut encoder = Self::on(config, Threads::accelerated)?;
         let pool = gpu::Pool::new(encoder.channels, encoder.coded, verify).ok_or_else(|| {
             Unsupported("GPU unavailable or incompatible with this frame size".into())
         })?;
@@ -4595,6 +4641,28 @@ fn least_squares(gram: &[Vec<f64>], k: usize) -> Option<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool is what it was for every channel count and machine, and
+    /// with the search on a device it is that capped — never raised: a
+    /// stereo stream on a device keeps its five threads, a machine of four
+    /// cores its four.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn a_device_caps_the_pool_and_nothing_else_changes_it() {
+        for channels in 1..=crate::format::MAX_CHANNELS {
+            for cores in [1, 2, 4, 8, 12, 16, 32, 64] {
+                let plain = (2 * channels).max(filter::MOST_TRIALS).min(cores);
+                assert_eq!(pool_size(channels, cores, None), plain);
+                let capped = pool_size(channels, cores, Some(ACCELERATED_THREADS));
+                assert_eq!(capped, plain.min(ACCELERATED_THREADS));
+                assert!((1..=plain).contains(&capped));
+            }
+        }
+        assert_eq!(pool_size(2, 32, Some(ACCELERATED_THREADS)), 5);
+        assert_eq!(pool_size(12, 32, Some(ACCELERATED_THREADS)), 8);
+        assert_eq!(pool_size(16, 4, Some(ACCELERATED_THREADS)), 4);
+        assert_eq!(pool_size(12, 32, None), 24);
+    }
     use crate::format::SampleBits;
 
     /// A channel holding a hundredth of its element can only be written at a
