@@ -34,6 +34,8 @@ Both under the BSD terms above. */
 
 #![deny(unsafe_code)]
 
+pub use celt::analysis::{BedAnalysis, Prepared};
+
 pub mod bands;
 mod celt;
 mod cwrs;
@@ -139,6 +141,20 @@ impl Encoder {
     /// Full scale is 1.0. Reject non-finite samples and magnitudes above
     /// 2.0 before advancing either the analysis or the coding state.
     pub fn encode(&mut self, pcm: &[f32]) -> Result<&[u8], Error> {
+        self.encode_inner(pcm, None)
+    }
+
+    /// Encode a frame analysed by [BedAnalysis]. Use the same PCM and lane,
+    /// in order, from the first packet through the delay flush. Switching
+    /// between shared and independent analysis would lose filter history.
+    pub fn encode_prepared(&mut self, pcm: &[f32], prepared: &Prepared) -> Result<&[u8], Error> {
+        if self.frame != Some(prepared.frame) || self.profile.channels() != prepared.channels {
+            return Err(Error::InvalidFrame);
+        }
+        self.encode_inner(pcm, Some(prepared))
+    }
+
+    fn encode_inner(&mut self, pcm: &[f32], prepared: Option<&Prepared>) -> Result<&[u8], Error> {
         let channels = self.profile.channels();
         let n = pcm.len() / channels;
         if self.frame.is_some_and(|frame| frame != n)
@@ -150,7 +166,9 @@ impl Encoder {
         if pcm.iter().any(|v| !v.is_finite() || v.abs() > 2.) {
             return Err(Error::InvalidSample);
         }
-        let (size, range) = self.state.packet(pcm, n, self.profile, &mut self.packet)?;
+        let (size, range) = self
+            .state
+            .packet(pcm, n, self.profile, prepared, &mut self.packet)?;
         self.final_range = range;
         Ok(&self.packet[..size])
     }

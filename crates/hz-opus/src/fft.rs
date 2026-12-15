@@ -32,36 +32,53 @@ use crate::tables::TWIDDLE;
 use std::ops::{Add, Mul, Sub};
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Complex(pub f32, pub f32);
+pub(super) struct Complex<T = f32>(pub T, pub T);
 
-impl Add for Complex {
+// The butterflies have identical operation order for scalar samples and
+// independent lanes. All twiddles stay scalar in both cases.
+pub(super) trait Sample:
+    Copy
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<f32, Output = Self>
+    + std::ops::Neg<Output = Self>
+{
+}
+impl Sample for f32 {}
+
+impl<T: Sample> Add for Complex<T> {
     type Output = Self;
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self {
         Self(self.0 + rhs.0, self.1 + rhs.1)
     }
 }
-impl Sub for Complex {
+impl<T: Sample> Sub for Complex<T> {
     type Output = Self;
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         Self(self.0 - rhs.0, self.1 - rhs.1)
     }
 }
-impl Mul<f32> for Complex {
+impl<T: Sample> Mul<f32> for Complex<T> {
     type Output = Self;
+    #[inline(always)]
     fn mul(self, rhs: f32) -> Self {
         Self(self.0 * rhs, self.1 * rhs)
     }
 }
-impl Mul for Complex {
+impl<T: Sample> Mul<Complex> for Complex<T> {
     type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
+    #[inline(always)]
+    fn mul(self, rhs: Complex) -> Self {
         Self(
             self.0 * rhs.0 - self.1 * rhs.1,
             self.0 * rhs.1 + self.1 * rhs.0,
         )
     }
 }
-impl Complex {
+impl<T: Sample> Complex<T> {
+    #[inline(always)]
     fn minus_i(self) -> Self {
         Self(self.1, -self.0)
     }
@@ -117,20 +134,20 @@ pub(super) fn order(n: usize) -> &'static [u16] {
 pub(super) fn forward(x: &mut [Complex]) {
     // All lengths begin with four-point butterflies. Specialise the remaining
     // stages so the twiddle stride and radix are constant in each loop.
-    stage::<4, 1>(x);
+    stage::<4, 1, _>(x);
     match x.len() {
         60 => finish::<4, 12>(x),
         120 => {
-            stage::<2, 4>(x);
+            stage::<2, 4, _>(x);
             finish::<8, 24>(x);
         }
         240 => {
-            stage::<4, 4>(x);
+            stage::<4, 4, _>(x);
             finish::<16, 48>(x);
         }
         480 => {
-            stage::<2, 4>(x);
-            stage::<4, 8>(x);
+            stage::<2, 4, _>(x);
+            stage::<4, 8, _>(x);
             finish::<32, 96>(x);
         }
         _ => unreachable!("validated MDCT size"),
@@ -139,11 +156,12 @@ pub(super) fn forward(x: &mut [Complex]) {
 
 fn finish<const M: usize, const TRIPLE: usize>(x: &mut [Complex]) {
     debug_assert_eq!(TRIPLE, M * 3);
-    stage::<3, M>(x);
-    stage::<5, TRIPLE>(x);
+    stage::<3, M, _>(x);
+    stage::<5, TRIPLE, _>(x);
 }
 
-fn stage<const RADIX: usize, const M: usize>(x: &mut [Complex]) {
+#[inline(always)]
+pub(super) fn stage<const RADIX: usize, const M: usize, T: Sample>(x: &mut [Complex<T>]) {
     let radix = RADIX;
     let m = M;
     let size = m * radix;
@@ -175,7 +193,7 @@ fn stage<const RADIX: usize, const M: usize>(x: &mut [Complex]) {
                     group[j + 2 * m] = mid + delta;
                 }
                 4 => {
-                    let rotate = |z: Complex, k| if m == 1 { z } else { z * twiddle(k) };
+                    let rotate = |z: Complex<T>, k| if m == 1 { z } else { z * twiddle(k) };
                     let b = rotate(b, t);
                     let c = rotate(group[j + 2 * m], 2 * t);
                     let d = rotate(group[j + 3 * m], 3 * t);

@@ -8,6 +8,8 @@
 //! does. The bytes are the same whichever thread coded what.
 
 use crate::stream::{Coder, Substream, carried, code};
+#[cfg(feature = "opus")]
+use crate::{opus::StreamEncoder, stream::opus_samples};
 use std::io;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -26,6 +28,30 @@ impl Share {
         batch.payload.clear();
         batch.ends.clear();
         batch.failed = None;
+        #[cfg(feature = "opus")]
+        if !batch.prepared.is_empty() {
+            let Coder::Opus { encoders, .. } = &mut self.coder else {
+                unreachable!()
+            };
+            for (local, (pcm, analysis)) in batch.prepared.iter().enumerate() {
+                let encoder = match &mut encoders[local] {
+                    StreamEncoder::Native(e) => e,
+                    #[cfg(all(feature = "libopus", test))]
+                    StreamEncoder::Libopus(_) => unreachable!(),
+                };
+                match encoder.encode_prepared(pcm, analysis) {
+                    Ok(packet) => {
+                        batch.payload.extend_from_slice(packet);
+                        batch.ends.push(batch.payload.len());
+                    }
+                    Err(e) => {
+                        batch.failed = Some((local, io::Error::other(e)));
+                        return;
+                    }
+                }
+            }
+            return;
+        }
         for (local, indices) in self.substreams.iter().enumerate() {
             let (slices, count) = carried(&batch.channels, indices);
             if let Err(e) = code(
@@ -51,6 +77,9 @@ struct Batch {
     number: u64,
     /// The share's channels, a frame each.
     channels: Vec<Vec<i32>>,
+    /// Replaces the planar channels when the writer analyses a whole bed.
+    #[cfg(feature = "opus")]
+    prepared: Vec<(Vec<f32>, hz_opus::Prepared)>,
     /// Its substreams' payloads, back to back.
     payload: Vec<u8>,
     /// Where each one's ends in `payload`.
@@ -82,6 +111,8 @@ struct Hand {
 /// The threads coding a writer's substreams.
 pub(crate) struct Crew {
     hands: Vec<Hand>,
+    #[cfg(feature = "opus")]
+    bed: Option<(hz_opus::BedAnalysis, u32)>,
     depth: usize,
     filling: usize,
     in_flight: usize,
@@ -97,10 +128,34 @@ impl Crew {
         coder: Coder,
         substreams: &[Substream],
         hands: usize,
-        frame: usize,
-        bits: u32,
+        config: &crate::stream::Config,
+        rendered: bool,
         depth: usize,
     ) -> Result<Self, Box<Coder>> {
+        let (frame, bits) = (config.frame, config.bits);
+        #[cfg(feature = "opus")]
+        let bed = match &coder {
+            Coder::Opus { encoders, .. }
+                if rendered
+                    && config.elements
+                        == [crate::stream::Element::Channels(
+                            crate::layout::SEVEN_ONE_FOUR,
+                        )]
+                    && encoders
+                        .iter()
+                        .all(|e| matches!(e, StreamEncoder::Native(_))) =>
+            {
+                hz_opus::BedAnalysis::new(frame).map(|state| (state, bits))
+            }
+            _ => None,
+        };
+        #[cfg(feature = "opus")]
+        let shared = bed.is_some();
+        #[cfg(not(feature = "opus"))]
+        let shared = {
+            let _ = rendered;
+            false
+        };
         // Every thread first, each waiting for its share: one that cannot
         // be started leaves every share, and so `coder`, here.
         let mut started = Vec::with_capacity(hands);
@@ -160,6 +215,8 @@ impl Crew {
 
         let mut crew = Self {
             hands: Vec::with_capacity(hands),
+            #[cfg(feature = "opus")]
+            bed,
             depth,
             filling: 0,
             in_flight: 0,
@@ -200,7 +257,25 @@ impl Crew {
                 frames: (0..depth)
                     .map(|_| Batch {
                         number: 0,
-                        channels: vec![vec![0; frame]; channels.len()],
+                        channels: if shared {
+                            Vec::new()
+                        } else {
+                            vec![vec![0; frame]; channels.len()]
+                        },
+                        #[cfg(feature = "opus")]
+                        prepared: if shared {
+                            substreams_of
+                                .iter()
+                                .map(|&s| {
+                                    (
+                                        Vec::with_capacity(frame * substreams[s].channels.len()),
+                                        hz_opus::Prepared::default(),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        },
                         payload: Vec::with_capacity(capacity),
                         ends: Vec::with_capacity(substreams_of.len()),
                         failed: None,
@@ -220,9 +295,38 @@ impl Crew {
         Ok(crew)
     }
 
+    #[cfg(all(feature = "opus", test))]
+    pub(crate) fn shared_analysis(&self) -> bool {
+        self.bed.is_some()
+    }
+
     /// Queue a unit. Return the number of consecutive units ready for
     /// output, starting with the oldest outstanding one.
-    pub(crate) fn code(&mut self, channels: &[Vec<i32>], number: u64) -> usize {
+    pub(crate) fn code(
+        &mut self,
+        channels: &[Vec<i32>],
+        number: u64,
+        _streams: &[Substream],
+    ) -> usize {
+        #[cfg(feature = "opus")]
+        if let Some((bed, bits)) = &mut self.bed {
+            // Lane order is the writer's, independent of how many workers
+            // there are or how the load was balanced between them.
+            for (stream, &(h, local)) in _streams.iter().zip(&self.at) {
+                let batch = &mut self.hands[h].group.as_mut().unwrap().frames[self.filling];
+                let (slices, count) = carried(channels, &stream.channels);
+                opus_samples(&mut batch.prepared[local].0, &slices[..count], *bits);
+            }
+            let pcm = std::array::from_fn(|s| {
+                let (h, local) = self.at[s];
+                let batch = &self.hands[h].group.as_ref().unwrap().frames[self.filling];
+                batch.prepared[local].0.as_slice()
+            });
+            for (analysis, &(h, local)) in bed.analyse(pcm).into_iter().zip(&self.at) {
+                let batch = &mut self.hands[h].group.as_mut().unwrap().frames[self.filling];
+                batch.prepared[local].1 = analysis;
+            }
+        }
         for hand in &mut self.hands {
             let batch = &mut hand.group.as_mut().unwrap().frames[self.filling];
             batch.number = number;

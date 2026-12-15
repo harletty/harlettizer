@@ -516,7 +516,19 @@ impl<W: Write + Seek> Writer<W> {
     ///
     /// # Panics
     /// Panics if `batch` is outside 1..=16.
-    pub fn with_opus_batch(mut self, threads: usize, batch: usize) -> Self {
+    pub fn with_opus_batch(self, threads: usize, batch: usize) -> Self {
+        self.with_batch(threads, batch, false)
+    }
+
+    /// Like [Self::with_opus_batch] for a rendered presentation. On a
+    /// supported host a single 7.1.4 element can share Opus analysis across
+    /// its seven substreams. Object exports use [Self::with_opus_batch]
+    /// even when the input ends up contributing no objects.
+    pub fn with_rendered_opus_batch(self, threads: usize, batch: usize) -> Self {
+        self.with_batch(threads, batch, true)
+    }
+
+    fn with_batch(mut self, threads: usize, batch: usize, rendered: bool) -> Self {
         assert!((1..=16).contains(&batch));
         let depth = if matches!(self.config.codec, Codec::Opus { .. }) {
             batch
@@ -531,8 +543,8 @@ impl<W: Write + Seek> Writer<W> {
                     coder,
                     &self.substreams,
                     hands,
-                    self.config.frame,
-                    self.config.bits,
+                    &self.config,
+                    rendered && self.units == 0,
                     depth,
                 ) {
                     Ok(crew) => {
@@ -751,7 +763,7 @@ impl<W: Write + Seek> Writer<W> {
             put_obu(&mut self.unit, ObuType::ParameterBlock, None, &self.payload);
         }
         let ready = match &mut self.coding {
-            Coding::Crew(crew) => crew.code(&self.channels, self.units),
+            Coding::Crew(crew) => crew.code(&self.channels, self.units, &self.substreams),
             Coding::Here(_) => 1,
         };
         if self.pending.is_empty() {
@@ -909,7 +921,7 @@ pub(crate) fn carried<'a>(channels: &'a [Vec<i32>], indices: &[usize]) -> ([&'a 
 /// Prepare a whole mono or coupled frame at once. The channel count
 /// stays fixed, and each iterator gives the exact output length.
 #[cfg(feature = "opus")]
-fn opus_samples(scratch: &mut Vec<f32>, carried: &[&[i32]], bits: u32) {
+pub(crate) fn opus_samples(scratch: &mut Vec<f32>, carried: &[&[i32]], bits: u32) {
     let scale = 1.0 / f64::from(1u32 << (bits - 1));
     let convert = |&x: &i32| (f64::from(x) * scale) as f32;
     scratch.clear();
@@ -1927,6 +1939,77 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "opus")]
+    #[test]
+    fn only_a_rendered_seven_one_four_bed_can_share_analysis() {
+        let shared = |elements, rendered| {
+            let config = Config {
+                frame: 960,
+                elements,
+                ..config(Codec::Opus { bitrate: 96_000 })
+            };
+            let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+            let writer = if rendered {
+                writer.with_rendered_opus_batch(3, 2)
+            } else {
+                writer.with_opus_batch(3, 2)
+            };
+            let Coding::Crew(crew) = &writer.coding else {
+                panic!("expected worker threads")
+            };
+            crew.shared_analysis()
+        };
+        let bed = Element::Channels(SEVEN_ONE_FOUR);
+        let obj = object(PositionKind::Cart16);
+        assert_eq!(
+            shared(vec![bed], true),
+            hz_opus::BedAnalysis::new(960).is_some()
+        );
+        assert!(!shared(vec![bed], false)); // Object export with no retained objects.
+        assert!(!shared(vec![obj; 7], true));
+        assert!(!shared(vec![bed, obj], true));
+        assert!(!shared(
+            vec![Element::Channels(crate::layout::SEVEN_ONE_TWO)],
+            true
+        ));
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn rendered_opus_matches_independent_packets_at_every_duration() {
+        for frame in [480, 960, 1920, 2880] {
+            for bits in [16, 24, 32] {
+                let mut samples = programme(12, 4 * frame + 125);
+                for sample in &mut samples {
+                    *sample = ((*sample as i64) << bits >> 24) as i32;
+                }
+                let write = |rendered| {
+                    let config = Config {
+                        frame,
+                        bits,
+                        ..config(Codec::Opus { bitrate: 96_000 })
+                    };
+                    let writer = Writer::new(Cursor::new(Vec::new()), config).unwrap();
+                    let mut writer = if rendered {
+                        writer.with_rendered_opus_batch(7, 2)
+                    } else {
+                        writer.with_opus_batch(7, 2)
+                    };
+                    for unit in samples.chunks(frame * 12) {
+                        writer.push(unit, &[]).unwrap();
+                    }
+                    let meter = Loudness {
+                        integrated: -15.,
+                        digital_peak: -3.,
+                        true_peak: -2.,
+                    };
+                    writer.finish([meter; 2]).unwrap().into_inner()
+                };
+                assert!(write(true) == write(false), "{bits} bits, {frame} samples");
+            }
+        }
+    }
+
     /// Each unit's substreams coded on threads write what one thread writes:
     /// a 7.1.4 bed's seven substreams, and twenty — ids past eighteen, one
     /// object moving — beside an LFE; standalone and in Matroska; on two
@@ -1978,7 +2061,7 @@ mod tests {
                             let mut writer = if depth == 1 {
                                 writer.unwrap().with_threads(threads)
                             } else {
-                                writer.unwrap().with_opus_batch(threads, depth)
+                                writer.unwrap().with_rendered_opus_batch(threads, depth)
                             };
                             assert_eq!(
                                 writer.threaded(),
@@ -2047,7 +2130,7 @@ mod tests {
         let encode = |depth| {
             let mut writer = Writer::new(Cursor::new(Vec::new()), config.clone())
                 .unwrap()
-                .with_opus_batch(3, depth);
+                .with_rendered_opus_batch(3, depth);
             writer.drain().unwrap();
             for (i, samples) in pcm.chunks(480 * 12).enumerate() {
                 writer.push(samples, &[]).unwrap();
