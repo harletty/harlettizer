@@ -123,28 +123,32 @@ bytes before the block.
 
 ## The limit: where the navigation word can point
 
-The navigation word gives the block's offset in eleven bits of four bytes, so
-**the bed cannot pass 8,188 bytes a frame** (about 6.1 Mb/s for the lossless
-7.1), and the block cannot pass 8,212. No stream has been seen with a wider
-field, so none is assumed. A frame that does not fit is not cut, nor coded
-coarser: the encode stops with an error naming it.
+The navigation word gives the block's offset in twelve bits of four bytes and
+its size in eleven, so the bed can reach 16,380 bytes a frame and the block
+8,212. **Nothing measured comes near**: eight channels of white noise at
+full scale, which nothing can be saved on, make a bed under 14,400 bytes (a
+test holds it there), and four heights are 6,144 bytes of samples. That is
+measured, not proved for every input, so the check stays: a frame past
+either would not be cut, nor coded coarser, and the encode would stop with
+an error naming it (`Refused::Navigation`).
 
-```text
-frame 0 (from sample 0): an extension block 9112 bytes into the frame cannot be
-navigated (a multiple of four up to 8188), so the DTS:X extension cannot be
-located; not cut to fit
-```
+The twelfth offset bit is read from streams, like the rest of the word. The
+first streams read never had a bed over 7,884 bytes, and the offset looked
+like eleven bits after an eight-bit marker, `0x18`: 8,188 bytes at most. A
+survey of 31 standard-profile streams — feature-length ones among them, 15
+million frames — settled it. In eleven of them, 3,340 frames have their block
+past 8,188 bytes, up to 9,528; every one states its offset with the marker's
+last bit as the field's twelfth, and so do the 5,180 frames between 7,900 and
+8,188, where that bit is nought. The marker is seven bits and the field
+twelve. Nothing wider has been seen, so nothing wider is written.
 
 The bed is the composite 7.1 less what the core already carries, so what
-fills it is detail the core cannot predict:
-
-- **Programme material fits.** The four reference 7.1.4s reach 7,572 bytes at
-  most, and the reference encoder's own beds of the same material reach 7,884.
-  An 11-object master, rendered, reached 7,716: the margin is real but not
-  wide.
-- **White noise does not.** Uniform white noise in all twelve channels is
-  refused from a peak of 2⁻⁸ of full scale (−48 dBFS) upward, and encodes
-  losslessly at 2⁻⁹ (−54 dBFS) and below.
+fills it is detail the core cannot predict. The four reference 7.1.4s of the
+table above reach 7,572 bytes; dense programme material passes 8,188 on about
+one frame in a hundred — a dense 11-object master, rendered, reached 8,488 —
+and
+white noise in all twelve channels does from a peak of 2⁻⁸ of full scale
+(−48 dBFS) upward.
 
 ## Headroom
 
@@ -169,7 +173,7 @@ before it, into the decoder's smoothing buffer — as late as it can be, the
 schedule measured on the feature-length streams that smooth — and the stream
 then states that buffer: 128 kB by default, as they do. At 24.5 Mb/s no frame
 the encoder can write is that large (a 7.1.4 is bounded by the navigation
-word, 16,400 bytes, against about 30,600 of room), so the stream states no
+word, 24,592 bytes, against about 30,600 of room), so the stream states no
 buffer and every frame goes out as it is encoded. A frame that cannot reach
 the decoder in time even so is refused with `Refused::PeakRate`, named, and
 never coded coarser. `dts-encode --ceiling`, `--buffer` and `--dialnorm` set

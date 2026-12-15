@@ -309,15 +309,15 @@ fn ffmpeg_decodes_the_matroska_track_to_the_master_bit_for_bit() {
     }
 }
 
-/// A 7.1.4 whose bed the navigation word cannot point past is refused at
-/// the frame that cannot be navigated, by name, and nothing is cut to fit;
-/// the Matroska file is closed around what came before, which is nothing.
+/// A 7.1.4 of white noise, whose bed is past what the offset's first eleven
+/// bits reach, is written whole: every frame's word finds its block, and
+/// some point past 8,188 bytes.
 #[test]
-fn a_frame_the_navigation_word_cannot_reach_is_refused_by_name() {
+fn white_noise_is_navigated_past_the_eleventh_offset_bit() {
     let dir = scratch("navigation");
     let mut bed: Vec<(&str, u32)> = BED_7_1.to_vec();
     bed.extend_from_slice(&HEIGHTS);
-    // White noise at −6 dBFS in every channel: refused from −48 (docs/dts.md).
+    // White noise at −6 dBFS in every channel.
     let input = master(&dir, &bed, SAMPLES, |channel, n| {
         let mut x = (n as u64 * 12 + channel as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         x ^= x >> 29;
@@ -325,20 +325,22 @@ fn a_frame_the_navigation_word_cannot_reach_is_refused_by_name() {
         x ^= x >> 32;
         ((x as i64 % (1 << 22)) as i32).clamp(-(1 << 22), (1 << 22) - 1)
     });
-    let mka = dir.join("noise.mka");
-    let output = harlettizer(&[
-        "dts",
-        input.to_str().unwrap(),
-        "--out",
-        mka.to_str().unwrap(),
-    ]);
-    assert!(!output.status.success());
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains("refused"), "{said}");
-    assert!(said.contains("frame 0 (from sample 0)"), "{said}");
-    assert!(said.contains("not cut to fit"), "{said}");
-    let file = std::fs::read(&mka).unwrap();
-    assert!(read::blocks(&file, 1).unwrap().is_empty());
+    let raw = dir.join("noise.dts");
+    encode(&input, &raw, &[]);
+    let stream = std::fs::read(&raw).unwrap();
+    let frames = check_frames(&stream, true);
+    assert_eq!(frames.len(), SAMPLES.div_ceil(FRAME));
+    let furthest = frames
+        .iter()
+        .map(|frame| {
+            let exss = hz_dca::split::frames(frame).next().unwrap().unwrap().exss;
+            let header = ExssHeader::read(exss.unwrap()).unwrap();
+            let word = header.assets[0].tail.word64(2).unwrap();
+            Navigation::read(word).unwrap().offset
+        })
+        .max()
+        .unwrap();
+    assert!(furthest > 8188, "{furthest}");
 }
 
 /// An output that is a file of the input is refused before anything is

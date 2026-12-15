@@ -775,29 +775,48 @@ fn a_fold_past_24_bits_is_refused() {
     encoder.encode(&pcm, None).unwrap();
 }
 
-/// White noise at 24 bits codes to more than the word can point past: the
-/// frame is refused by the navigation check, named, rather than written
-/// short. The bed alone passes the furthest offset the word can name.
+/// White noise at 24 bits codes to a bed the offset's first eleven bits
+/// cannot point past, and the twelfth can: the frame is written whole, its
+/// word naming the block where it is. The largest bed there is — nothing
+/// the encoder can save on — stays well inside the word's reach.
 #[test]
-fn white_noise_is_refused_by_the_navigation_check() {
+fn white_noise_is_navigated_past_the_eleventh_offset_bit() {
     let mut state = 0x1234_5678u32;
     let mut noise = || {
         state ^= state << 13;
         state ^= state >> 17;
         state ^= state << 5;
-        // Half scale, so that no fold passes 24 bits.
-        (state as i32) >> 9 << 8
+        state as i32
     };
-    let pcm: Vec<i32> = (0..FRAME_SAMPLES * 12).map(|_| noise()).collect();
-    let mut encoder = Encoder::new(Config::reference(Layout::SevenPointOneFour, 24)).unwrap();
-    match encoder.encode(&pcm, None) {
-        Err(Refused::Navigation {
-            frame: 0,
-            cause: navigation::OutOfRange::Offset(offset),
-        }) => assert!(offset > navigation::MAX_OFFSET),
-        other => panic!("{other:?}"),
+    // Every channel at half scale, so that no fold passes 24 bits; then the
+    // bed at full scale under silent heights.
+    let half: Vec<i32> = (0..FRAME_SAMPLES * 12).map(|_| noise() >> 9 << 8).collect();
+    let full: Vec<i32> = (0..FRAME_SAMPLES * 12)
+        .map(|i| if i % 12 < 8 { noise() >> 8 << 8 } else { 0 })
+        .collect();
+    // And the rears the same full-scale noise as the sides they are mixed
+    // into, which takes the first set past 24 bits.
+    let mixed: Vec<i32> = full
+        .chunks(12)
+        .flat_map(|f| [f[0], f[1], f[2], f[3], f[6], f[7], f[6], f[7], 0, 0, 0, 0])
+        .collect();
+    for (pcm, least) in [
+        (&half, 2047 * 4),
+        (&full, 8 * FRAME_SAMPLES * 3),
+        (&mixed, 2047 * 4),
+    ] {
+        let mut encoder = Encoder::new(Config::reference(Layout::SevenPointOneFour, 24)).unwrap();
+        let frame = encoder.encode(pcm, None).unwrap().to_vec();
+        let nav = encoder.extension().expect("a 7.1.4's block");
+        assert!(nav.offset > least, "{nav:?}");
+        assert!(nav.offset < navigation::MAX_OFFSET * 7 / 8, "{nav:?}");
+        assert_eq!(navigation::Navigation::read(nav.word().unwrap()), Some(nav));
+        assert_eq!(nav.offset + nav.size, frame.len());
+        assert_eq!(
+            u32::from_be_bytes(frame[nav.offset..nav.offset + 4].try_into().unwrap()),
+            dtsx::SYNC
+        );
     }
-    assert_eq!(encoder.frames(), 0);
 }
 
 #[test]

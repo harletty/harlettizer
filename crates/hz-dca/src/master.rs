@@ -40,9 +40,10 @@
 //! stream above, its 7.1 the composite the heights are folded into, and at
 //! the end of each lossless frame the block that carries the heights. The
 //! asset still states the 7.1; its descriptor's tail carries the navigation
-//! word that locates the block. A frame the word cannot locate is refused
-//! with [`Refused::Navigation`], naming it, and the stream ends there: the
-//! frame is not cut to fit, and the stream cannot go on without it.
+//! word that locates the block. A frame the word cannot locate would be
+//! refused with [`Refused::Navigation`], naming it, the stream ending there
+//! — the frame is not cut to fit, and the stream cannot go on without it —
+//! but no input measured makes one that large ([`crate::navigation`]).
 
 use crate::bits::Bits;
 use crate::core_decode::CoreDecoder;
@@ -1487,7 +1488,8 @@ mod tests {
                 Config::reference(Layout::SevenPointOneFour, 24),
                 bursts(12, 30, 0),
             ),
-            // A bed too large for the navigation word to reach past.
+            // A bed past what the offset's first eleven bits reach: written
+            // whole, the twelfth bit pointing past it.
             (
                 Config::reference(Layout::SevenPointOneFour, 24),
                 bursts(12, 30, 1),
@@ -1495,11 +1497,15 @@ mod tests {
         ];
         let mut refusals = Vec::new();
         let mut sent_ahead = false;
+        let mut furthest = 0;
         for (case, (config, pcm)) in cases.into_iter().enumerate() {
             let alone = encode_on(config.clone(), &pcm, 0);
             match &alone.1 {
                 Err(e) => refusals.push(std::mem::discriminant(e)),
                 Ok(()) => sent_ahead |= alone.2.ahead > 0,
+            }
+            if let (Ok(()), Some((offset, _))) = (&alone.1, alone.3.2) {
+                furthest = furthest.max(offset);
             }
             for threads in [1, 3, 8] {
                 let spread = encode_on(config.clone(), &pcm, threads);
@@ -1515,17 +1521,18 @@ mod tests {
             }
         }
         assert!(sent_ahead, "no case sent a frame ahead and went on");
-        // Every way a frame is refused was taken.
+        assert!(
+            furthest > 2047 * 4,
+            "no case's bed passed the offset's first eleven bits: {furthest}"
+        );
+        // Every way a frame is refused that these inputs reach was taken:
+        // none makes a bed past the navigation word's reach.
         for refused in [
             Refused::Fold {
                 frame: 0,
                 channel: 0,
                 sample: 0,
                 value: 0,
-            },
-            Refused::Navigation {
-                frame: 0,
-                cause: crate::navigation::OutOfRange::Offset(0),
             },
             Refused::PeakRate {
                 frame: 0,
@@ -1618,7 +1625,8 @@ mod tests {
                 Config::reference(Layout::SevenPointOneFour, 24),
                 bursts(12, 25, 0),
             ),
-            // A bed too large for the navigation word to reach past.
+            // A bed past what the offset's first eleven bits reach: written
+            // whole, the twelfth bit pointing past it.
             (
                 Config::reference(Layout::SevenPointOneFour, 24),
                 bursts(12, 25, 1),
