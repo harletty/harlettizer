@@ -242,17 +242,34 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
   consider(best, c2 + (c + 3) * N, c + 2, 3);
   return best;
 }
+// A lane keeps the last eight inputs in registers. Warm-up starts
+// with zero history. A price trial sees the actual samples before x.
+struct Samples {
+  int last[8]{};
+  __device__ inline long long push(int sample, const int *q) {
+    long long sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      sum += (long long)last[j] * q[j];
+#pragma unroll
+    for (int j = 7; j > 0; --j)
+      last[j] = last[j - 1];
+    last[0] = sample;
+    return sum;
+  }
+};
 template <int N = 40, int stride = 64>
 __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
                                int b, int &prev, int &older, int *row) {
+  Samples samples;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    samples.last[j] = x[-1 - j];
   int lo = 8388607, hi = -8388608;
   bool bad = false;
 #pragma unroll 4
   for (int i = 0; i < N; i++) {
-    long long sum = 0;
-#pragma unroll
-    for (int j = 0; j < 8; j++)
-      sum += (long long)x[i - j - 1] * q[j];
+    long long sum = samples.push(x[i], q);
     long long y = (long long)x[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     bad |= y < -8388608LL || y > 8388607LL;
@@ -267,16 +284,13 @@ __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
 }
 __device__ inline void warm_history(const int *warm, const int *q, int shift,
                                     int a, int b, int &prev, int &older) {
+  Samples samples;
   prev = older = 0;
 // Reset at the start of the 64-sample warm-up, then saturate as in
 // history_after. Real PCM preceding the warm-up is not filter state.
 #pragma unroll 4
   for (int i = -64; i < 0; i++) {
-    long long sum = 0;
-#pragma unroll
-    for (int j = 0; j < 8; j++)
-      if (i - j - 1 >= -64)
-        sum += (long long)warm[i - j - 1] * q[j];
+    long long sum = samples.push(warm[i], q);
     long long y = (long long)warm[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     older = prev;
