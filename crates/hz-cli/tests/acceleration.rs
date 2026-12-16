@@ -128,3 +128,47 @@ fn unavailable_device_preserves_output() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn batch_reports_errors_and_continues_with_an_independent_file() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = fixtures::scratch("acceleration", "batch");
+    let master = fixtures::master(&dir, 6879);
+    let (reference, _) = encode(&master, &["encode", "--cluster", "16"], &[]);
+    let output = dir.join("second file.bin");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+        .args([
+            "encode-batch",
+            "--config",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "invalid").unwrap();
+    writeln!(input, "[\"encode-batch\"]").unwrap();
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!(["encode", master, "--cluster", "16", "--out", output])
+    )
+    .unwrap();
+    drop(input);
+    let response = child.wait_with_output().unwrap();
+    assert!(!response.status.success());
+    for pipe in [response.stdout, response.stderr] {
+        let text = String::from_utf8_lossy(&pipe);
+        let markers: Vec<_> = text
+            .lines()
+            .filter_map(|s| s.strip_prefix("\0HZB1 "))
+            .collect();
+        assert_eq!(markers, ["ERROR", "ERROR", "OK"]);
+    }
+    assert!(fs::read(output).unwrap() == reference);
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -134,6 +134,29 @@ pub(super) struct Pool {
     carry: Option<Arc<Vec<Vec<i32>>>>,
 }
 impl Pool {
+    pub fn reset_for(&mut self, channels: usize, layout: Coded) -> bool {
+        if self.verify
+            || !self.slots.iter_mut().all(|slot| {
+                Arc::get_mut(slot)
+                    .and_then(|m| m.get_mut().ok())
+                    .is_some_and(|s| {
+                        s.channels == channels
+                            && s.layout == layout
+                            && s.left == 0
+                            && s.batch == 0
+                            && !s.sent
+                            && s.view.is_null()
+                    })
+            })
+        {
+            return false;
+        }
+        self.next = 0;
+        self.fitted = None;
+        self.carry = None;
+        true
+    }
+
     pub fn new(ch: usize, coded: Coded, verify: bool) -> Option<Self> {
         let width = coded.frame_size;
         if width != 40 || !(1..=64).contains(&ch) {

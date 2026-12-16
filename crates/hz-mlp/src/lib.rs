@@ -35,6 +35,8 @@ mod rate;
 pub mod reader;
 
 pub use encoder::Encoder;
+#[cfg(hz_gpu)]
+pub use encoder::Workspace;
 pub use filter::Effort;
 pub use format::{Config, MAX_CHANNELS, SampleBits, Unsupported};
 pub use hz_core::bits::BitWriter;

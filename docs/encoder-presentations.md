@@ -416,3 +416,61 @@ The corresponding repeat spanned 0.701 to 0.749 s. C was slightly
 slower on CPU in the first series. The individual small gains are
 sensitive to host load. These measurements do not include source
 decoding, output storage or remuxing.
+
+## Persistent encoding
+
+`encode-batch` reads one JSON array of arguments per line on stdin.
+Each job runs a fresh `encode` with its own settings, codec state and
+writer. The GPU backend may keep up to one idle pool across compatible
+jobs. A layout change discards incompatible storage. Verification uses
+its own pool. Pass `--no-reuse` to keep just the process alive.
+
+```sh
+harlettizer encode-batch <<'JOBS'
+["encode","a.atmos","--presentations","--gpu","hip","--out","a.thd"]
+["encode","b.atmos","--presentations","--gpu","hip","--out","b.thd"]
+JOBS
+```
+
+For interactive callers the protocol version is `HZB1` in the command's
+help. Send a UTF-8 line of at most 1 MiB including the newline. Drain
+stdout and stderr concurrently. A line beginning with a NUL byte
+followed by `HZB1 OK` or `HZB1 ERROR` on **each** pipe closes one
+request. The existing progress and diagnostic lines precede the marker.
+Wait for both markers before disposing of the inputs or starting the
+next file. A rejected request clears the workspace and the process can
+accept another. An oversized line or I/O failure terminates the session.
+Close stdin after the last file. The process exits unsuccessfully if
+any request failed.
+
+### Measurements
+
+Same release binary for both paths, HIP and Opus on gfx1201. The N
+cuts are 240,137, 2,880,137 and 5,760,137 frames. C uses the same
+1,440,000 frames and 16-element clustering as above. Each pair times
+three separate processes and one three-job batch of the same input.
+Six pairs per row alternate the order. Times are medians, include
+startup and shutdown and write to `/dev/null` on CPUs 8–15.
+
+| Three jobs, HIP | Separate (s) | Persistent (s) | Time saved |
+|---|---:|---:|---:|
+| N 5 s full | 0.741944 | 0.397530 | 46.42% |
+| C 30 s full | 1.516998 | 1.180564 | 22.18% |
+| N 60 s full | 1.359052 | 1.058591 | 22.11% |
+| N 120 s full | 2.583600 | 2.106108 | 18.48% |
+| N 120 s fast | 2.391545 | 1.854240 | 22.47% |
+
+This series measures encoder wall time only. Host load varied, with
+individual C runs ranging from 1.295 to 2.184 s for three separate
+processes. Savings mostly reflect shared startup costs. The percentages
+do not predict a speedup for a single file or a complete dubbing job.
+
+A separate three-job trace with the same layout recorded 18 stream
+creations, 162 device allocations and 36 pinned allocations with
+`--no-reuse`. Reusing the pool reduced these to 6, 54 and 12.
+Nine jobs spanning both efforts, partial tails and a 12 to 16 to 12
+element transition ran separately, in a process with `--no-reuse`,
+and with default reuse. All 27 outputs matched the corresponding CPU
+reference byte for byte. The release suites passed 268 tests with HIP
+and Opus, including the device tests. Both CPU-only CLI acceleration
+tests passed. CUDA was unavailable.

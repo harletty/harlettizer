@@ -488,15 +488,25 @@ struct Live {
     state: Keyframe,
 }
 
-pub fn run(config: Config) -> Result<()> {
-    run_on(config, true)
+/// Only allocation state may survive across files. Each job opens its own
+/// input, reads its own settings and constructs a new stream encoder.
+#[derive(Default)]
+pub struct Session {
+    #[cfg(hz_gpu)]
+    workspace: hz_mlp::Workspace,
 }
 
-/// [`run`], a folding encode's spans read and folded on a thread of their own
+impl Session {
+    pub fn run(&mut self, config: Config) -> Result<()> {
+        run_on(config, true, self)
+    }
+}
+
+/// [`Session::run`], a folding encode's spans read and folded on a thread of their own
 /// when `threads` and one can be started, and a plain encode's units read
 /// on one, or on the caller's, between the writes: the same stream either
 /// way.
-fn run_on(config: Config, threads: bool) -> Result<()> {
+fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     let mut source = Source::open(&config.input, config.mono_prefix.as_deref())?;
     // Creating the output truncates it, and every file of the input is still
     // to be read: refuse one that is the input, before any work is done.
@@ -704,7 +714,9 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
     };
     let mut encoder = match config.gpu {
         #[cfg(hz_gpu)]
-        Some(verify) => Encoder::new_accelerated(stream_config, verify),
+        Some(false) => _session.workspace.start(stream_config),
+        #[cfg(hz_gpu)]
+        Some(true) => Encoder::new_accelerated(stream_config, true),
         #[cfg(not(hz_gpu))]
         Some(_) => unreachable!("GPU options require a backend"),
         None => Encoder::new(stream_config),
@@ -1753,6 +1765,10 @@ fn run_on(config: Config, threads: bool) -> Result<()> {
             BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
         );
         overlay::verdict(&remarks, &config.out)?;
+    }
+    #[cfg(hz_gpu)]
+    if config.gpu == Some(false) {
+        _session.workspace.recycle(encoder);
     }
     Ok(())
 }
@@ -5121,7 +5137,7 @@ mod thread_tests {
         if case.overlay.is_some() {
             config.overlaying.report = Some(report.clone());
         }
-        let ended = run_on(config, threads).map_err(|e| e.to_string());
+        let ended = run_on(config, threads, &mut Session::default()).map_err(|e| e.to_string());
         let stream = if read_out {
             std::fs::read(out).unwrap()
         } else {

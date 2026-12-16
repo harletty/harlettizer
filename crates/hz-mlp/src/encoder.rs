@@ -1263,6 +1263,9 @@ impl Encoder {
     /// and entropy data on CPU and asserts equality before emitting a block.
     #[cfg(hz_gpu)]
     pub fn new_accelerated(config: Config, verify: bool) -> Result<Self, Unsupported> {
+        if !verify {
+            return Workspace::default().start(config);
+        }
         let mut encoder = Self::on(config, Threads::accelerated)?;
         let pool = gpu::Pool::new(encoder.channels, encoder.coded, verify).ok_or_else(|| {
             Unsupported("GPU unavailable or incompatible with this frame size".into())
@@ -4820,6 +4823,45 @@ mod tests {
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
+    fn reused_workspace_starts_a_fresh_stream() {
+        let mut cache = Workspace::default();
+        let mut noise = 17u32;
+        for (channels, effort) in [
+            (2, Effort::Full),
+            (2, Effort::Fast),
+            (6, Effort::Fast),
+            (6, Effort::Full),
+            (2, Effort::Full),
+        ] {
+            let config = Config {
+                sample_rate: 48_000,
+                channels,
+                bits: SampleBits::TwentyFour,
+            };
+            let mut cpu = Encoder::new(config).unwrap();
+            let mut gpu = cache.start(config).unwrap();
+            cpu.set_effort(effort);
+            gpu.set_effort(effort);
+            let mut unit = vec![0; channels * 40];
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            for _ in 0..(14 * RESTART_INTERVAL + 17) {
+                for sample in &mut unit {
+                    noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *sample = (noise as i32) >> 10;
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+            reference.extend(cpu.finish(&unit[..channels * 11]));
+            actual.extend(gpu.finish(&unit[..channels * 11]));
+            assert!(reference == actual);
+            cache.recycle(gpu);
+        }
+    }
+
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
     fn gpu_effort_changes_preserve_inherited_modes() {
         let config = || Config {
             sample_rate: 48_000,
@@ -5909,3 +5951,34 @@ mod front_tests {
 mod gpu;
 #[cfg(hz_gpu)]
 pub(crate) use gpu::Lease;
+
+/// Reuse only the device resources of a completed encode.
+/// Codec state, channel histories and the writer are always new.
+#[cfg(hz_gpu)]
+#[derive(Default)]
+pub struct Workspace(Option<gpu::Pool>);
+
+#[cfg(hz_gpu)]
+impl Workspace {
+    /// Start a stream, discarding the previous pool on a layout change.
+    pub fn start(&mut self, config: Config) -> Result<Encoder, Unsupported> {
+        let mut encoder = Encoder::on(config, Threads::accelerated)?;
+        let mut pool = self.0.take();
+        if !pool
+            .as_mut()
+            .is_some_and(|p| p.reset_for(encoder.channels, encoder.coded))
+        {
+            drop(pool);
+            pool = gpu::Pool::new(encoder.channels, encoder.coded, false);
+        }
+        encoder.gpu = Some(pool.ok_or_else(|| {
+            Unsupported("GPU unavailable or incompatible with this frame size".into())
+        })?);
+        Ok(encoder)
+    }
+
+    /// Drop the writer and its leases before the next start.
+    pub fn recycle(&mut self, mut encoder: Encoder) {
+        self.0 = encoder.gpu.take();
+    }
+}
