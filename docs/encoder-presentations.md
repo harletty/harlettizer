@@ -31,13 +31,19 @@
 6. **Packet buffer** (`c49ab6f`). Validate the channel partition at
    setup and size the shared buffer for its widest substream. Keep the
    mapped output layout and packet length checks unchanged.
+7. **Autocorrelation scheduling** (`ca5eda8`). Distribute the 44
+   training windows per channel consecutively for each mode. For 144
+   planes this takes 198 blocks of 32 threads per mode instead of 288.
+   Run the restart fit in a separate block of the final pass after mode
+   selection. Keep the feedback, lag sums and reflection coefficients in
+   the same arithmetic order as before.
 
 ## Protocol
 
 The reference was `807a961`. All stages were cumulative, built
 with `cargo build --release --locked -p hz-cli --features hip,opus`
 and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
-`--gpu hip`. Only the last two changes modify device code.
+`--gpu hip`. Changes five through seven modify device code.
 The shared kernels were tested on HIP. CUDA was unavailable.
 
 - N used a 12-element native master, 2,880,137 frames at 48 kHz, including
@@ -55,7 +61,74 @@ The shared kernels were tested on HIP. CUDA was unavailable.
   The numbers below are median elapsed seconds. The totals add the two
   input medians. A saving is one minus the new time divided by the old time.
 
-## Six-step result
+## Seven-step result
+
+The reference and steps six and seven ran nine times each per input
+and backend. Each pass rotated the first build. Compare medians within
+each series. The medians include all runs, including an outlying 3.524 s HIP run on N
+with step seven and 1.554 s on C with the reference.
+
+| Engine and input | Reference | Six changes | Autocorrelation scheduling |
+|---|---:|---:|---:|
+| CPU N | 1.57748 | 1.31198 | 1.35518 |
+| CPU C | 1.05736 | 0.89868 | 0.90250 |
+| HIP N | 0.69878 | 0.48506 | 0.46959 |
+| HIP C | 0.65207 | 0.46897 | 0.47312 |
+
+| Cumulative build | CPU elapsed | CPU saving vs previous | HIP elapsed | HIP saving vs previous |
+|---|---:|---:|---:|---:|
+| Base `807a961` | 2.63484 s | — | 1.35085 s | — |
+| Six changes | 2.21066 s | 16.10% | 0.95403 s | 29.38% |
+| Autocorrelation scheduling | 2.25768 s | -2.13% | 0.94271 s | 1.19% |
+
+Overall elapsed time fell **14.31% on CPU and 30.21% with HIP**.
+Throughput rose 16.7% and 43.3%, respectively. The last change modifies
+only the device kernel and its launch. The CPU path was unchanged.
+Its measured time rose 2.13% in this series. Small differences are
+sensitive to host load.
+
+On HIP, N improved by 15.47 ms and C took 4.15 ms longer. In a separate
+trace on N, the number of encoder kernel dispatches fell from 533 to
+484. Device and host work overlap, so time saved on the device does
+not translate directly into elapsed time saved.
+
+### Longer HIP runs
+
+Six alternating pairs per effort on N extended to 5,760,137 frames.
+Both seven-step files matched the corresponding baseline CPU output.
+
+| Effort | Six changes | Seven changes | Time saved |
+|---|---:|---:|---:|
+| Full | 0.976904 s | 0.846685 s | 13.33% |
+| Fast | 0.839927 s | 0.836402 s | 0.42% |
+
+The full-effort control ranged from 0.831 to 1.338 s. An earlier six-pair
+trial of the same kernel change saved 0.67% at full effort and 1.10% in
+fast mode. The larger gain in this run is sensitive to load.
+
+### Device-only checks
+
+A local HIP harness compared the old and new window schedules on
+synthetic 24-bit input, silence and partial histories. The 120 cases
+covered 1, 12, 17, 144 and 192 planes, lengths from 1 to 128 units,
+including the 44-unit boundary, and single, fast and full modes.
+The nine raw lag slots matched bitwise across all cases. A second run
+compared the final reflection coefficients and order with identical
+results. The harness supplied fixed mode choices for the tail.
+
+HIP event times below cover training, remaining fits and restart fits
+for a batch of 128-unit intervals. Each median uses 16 alternating pairs
+after warm-up, four iterations per measurement. They exclude scoring,
+mode selection, transfer and host work.
+
+| Effort | Planes | Six-step build | Both schedule changes | Time saved |
+|---|---:|---:|---:|---:|
+| Full | 144 | 2.41471 ms | 1.90030 ms | 21.30% |
+| Full | 192 | 3.04947 ms | 2.51678 ms | 17.47% |
+| Fast | 144 | 2.38549 ms | 2.15087 ms | 9.84% |
+| Fast | 192 | 2.26150 ms | 1.82033 ms | 19.51% |
+
+## Earlier six-step series
 
 The reference and steps four, five and six ran eight times each per
 input and backend, rotating the starting build on each pass. The
@@ -129,9 +202,9 @@ and 4.30% and 5.31% with HIP (six runs per cell in each series).
 
 Separate file runs compared **all bytes** with `cmp` against the matching
 CPU reference. Both inputs ran at full effort and again with `--fast`, on
-CPU and HIP for each of the six changes. All 48 candidate comparisons
-matched across the two series. The last series also repeated all eight
-checks for step four and the four baseline HIP comparisons.
+CPU and HIP for each of the seven changes. All 56 candidate comparisons
+matched across the series. The last series also repeated all eight
+checks for step six and the four baseline HIP comparisons.
 Fast and full have independent references.
 
 | Input | Full bytes | Fast bytes |
@@ -143,7 +216,7 @@ The two longer HIP encodes matched the baseline CPU build across
 81,186,488 bytes at full effort and 81,201,394 bytes with `--fast`.
 An overlay test used 13 mono 24-bit WAVs at 48 kHz, one trailing source
 and 480,137 frames. The installed CPU and verified HIP encodes matched
-the previous four-step CPU build across all 4,558,740 bytes.
+the previous six-step CPU build across all 4,558,740 bytes.
 
 The release `hz-mlp` and `hz-cli` suites with HIP and Opus passed
 264 tests including the hardware checks. The new tests cover pivot
