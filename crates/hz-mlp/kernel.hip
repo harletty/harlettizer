@@ -75,6 +75,7 @@ struct Lpc {
   Forecast *plans{};
   unsigned *codes{}, *books{}, *mapped{};
   Layout layout{};
+  size_t packet_bytes{};
   hipEvent_t done{};
   Fit *seed{};
   unsigned *costs{};
@@ -760,7 +761,8 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
   int base = ch * units + k;
   // Channel ranges partition [0,channels). Each packet occupies n slots.
   unsigned *dst = out + capacity_words * (ch * units + n * k);
-  __shared__ unsigned buf[capacity_words * 64], scan[2], bad, meta;
+  extern __shared__ unsigned buf[];
+  __shared__ unsigned scan[2], bad, meta;
   if (i == 0)
     bad = 0;
   for (int j = i; j < capacity_words * n; j += 64)
@@ -925,9 +927,9 @@ static bool kernels(Lpc *c, int units, int modes) {
   encode_winners<<<(count + 63) / 64, 64, 0, stream>>>(
       c->data, c->win, c->picks, c->codes, c->books, units, count, c->costs);
   CHECK(hipGetLastError());
-  pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64, 0,
-                stream>>>(c->picks, c->codes, c->mapped, units, count,
-                          c->layout, modes, c->costs);
+  pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64,
+                c->packet_bytes, stream>>>(c->picks, c->codes, c->mapped, units,
+                                           count, c->layout, modes, c->costs);
   CHECK(hipGetLastError());
   return true;
 }
@@ -968,8 +970,20 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
   c->layout.channels = layout[0];
   c->layout.streams = layout[1];
-  for (int i = 0; i < 4; i++)
-    c->layout.ends[i] = layout[2 + i];
+  // A block packs one substream. Size its shared buffer once from
+  // the widest range in the channel partition.
+  int first = 0, widest = 0;
+  for (int i = 0; i < c->layout.streams; ++i) {
+    int end = layout[2 + i];
+    if (end <= first || end > c->layout.channels)
+      return false;
+    c->layout.ends[i] = end;
+    widest = std::max(widest, end - first);
+    first = end;
+  }
+  if (first != c->layout.channels)
+    return false;
+  c->packet_bytes = capacity_words * widest * sizeof(unsigned);
   CHECK(hipHostGetDevicePointer((void **)&c->mapped, c->io.host_out, 0));
   CHECK(hipMalloc(&c->codes, channels * 128 * 43 * sizeof(unsigned)));
   CHECK(hipMalloc(&c->books, 54 * sizeof(unsigned)));
