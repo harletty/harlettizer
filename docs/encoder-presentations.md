@@ -24,13 +24,21 @@
    gains for a whole group. XOR commutes with shifts and masks, so apply
    them once per channel after reducing the group. Pad the final group
    with zeroes, which stay zero through every row.
+5. **FIR window** (`88d4c43`). Keep the eight most recent inputs
+   per device lane. Start warm-up with zeroes and initialise each
+   filter trial with its actual preceding samples. Preserve the integer
+   product order, clipping, shifts and entropy decisions.
+6. **Packet buffer** (`c49ab6f`). Validate the channel partition at
+   setup and size the shared buffer for its widest substream. Keep the
+   mapped output layout and packet length checks unchanged.
 
 ## Protocol
 
-The reference was `807a961`. All stages were cumulative, built in the same
-source directory with `cargo build --release --locked -p hz-cli --features hip,opus`
+The reference was `807a961`. All stages were cumulative, built
+with `cargo build --release --locked -p hz-cli --features hip,opus`
 and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
-`--gpu hip`. The GPU kernels were unchanged.
+`--gpu hip`. Only the last two changes modify device code.
+The shared kernels were tested on HIP. CUDA was unavailable.
 
 - N used a 12-element native master, 2,880,137 frames at 48 kHz, including
   a partial final access unit.
@@ -47,7 +55,49 @@ and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
   The numbers below are median elapsed seconds. The totals add the two
   input medians. A saving is one minus the new time divided by the old time.
 
-## Four-step series
+## Six-step result
+
+The reference and steps four, five and six ran eight times each per
+input and backend, rotating the starting build on each pass. The
+four-step control was the previous installation. The same workloads
+were used for the earlier series below. Compare within each series.
+
+| Engine and input | Reference | Four host changes | FIR window | Sized packet buffer |
+|---|---:|---:|---:|---:|
+| CPU N | 1.43386 | 1.22194 | 1.22719 | 1.22441 |
+| CPU C | 1.05663 | 0.89998 | 0.89686 | 0.90063 |
+| HIP N | 0.71077 | 0.51667 | 0.48881 | 0.48746 |
+| HIP C | 0.64350 | 0.47913 | 0.47274 | 0.47593 |
+
+| Cumulative build | CPU elapsed | CPU saving vs previous | HIP elapsed | HIP saving vs previous |
+|---|---:|---:|---:|---:|
+| Base `807a961` | 2.49049 s | — | 1.35427 s | — |
+| Four host changes | 2.12192 s | 14.80% | 0.99580 s | 26.47% |
+| FIR window | 2.12405 s | -0.10% | 0.96155 s | 3.44% |
+| Sized packet buffer | 2.12504 s | -0.05% | 0.96339 s | -0.19% |
+
+Overall elapsed time fell **14.67% on CPU and 28.86% with HIP**.
+Throughput rose 17.2% and 40.6%, respectively. Together the device changes
+saved 3.25% over the four-step HIP build. The CPU path is unchanged by
+these last two steps. The small CPU differences are consistent with noise.
+
+The packet buffer change reduced shared memory per workgroup from
+12,288 bytes for packet data to 192 bytes per channel of the widest
+substream. Its elapsed time improved slightly on N and regressed on C.
+The host was in use, with individual HIP runs on C as long as 1.11 s.
+There is no reliable end-to-end speedup attributable to this step alone.
+
+### Longer HIP runs
+
+N extended to 5,760,137 frames at 48 kHz. Six alternating pairs per
+effort compared the four-step binary with the six-step binary.
+
+| Effort | Four host changes | All six changes | Time saved |
+|---|---:|---:|---:|
+| Full | 0.831145 s | 0.790652 s | 4.87% |
+| Fast | 0.762588 s | 0.750118 s | 1.64% |
+
+## Earlier four-step series
 
 | Engine and input | Reference | Matrix solves | Checked planes | Levels and peaks | Grouped checks |
 |---|---:|---:|---:|---:|---:|
@@ -79,8 +129,9 @@ and 4.30% and 5.31% with HIP (six runs per cell in each series).
 
 Separate file runs compared **all bytes** with `cmp` against the matching
 CPU reference. Both inputs ran at full effort and again with `--fast`, on
-CPU and HIP for each of the four changes. All 32 candidate comparisons
-matched. The four baseline HIP comparisons also matched the CPU reference.
+CPU and HIP for each of the six changes. All 48 candidate comparisons
+matched across the two series. The last series also repeated all eight
+checks for step four and the four baseline HIP comparisons.
 Fast and full have independent references.
 
 | Input | Full bytes | Fast bytes |
@@ -88,10 +139,11 @@ Fast and full have independent references.
 | N | 39,735,120 | 39,744,760 |
 | C | 24,798,844 | 24,867,680 |
 
-A separate release build for installation passed the same eight comparisons.
+The two longer HIP encodes matched the baseline CPU build across
+81,186,488 bytes at full effort and 81,201,394 bytes with `--fast`.
 An overlay test used 13 mono 24-bit WAVs at 48 kHz, one trailing source
 and 480,137 frames. The installed CPU and verified HIP encodes matched
-the previous three-step CPU build across all 4,558,740 bytes.
+the previous four-step CPU build across all 4,558,740 bytes.
 
 The release `hz-mlp` and `hz-cli` suites with HIP and Opus passed
 264 tests including the hardware checks. The new tests cover pivot
