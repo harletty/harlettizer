@@ -37,7 +37,6 @@
    Run the restart fit in a separate block of the final pass after mode
    selection. Keep the feedback, lag sums and reflection coefficients in
    the same arithmetic order as before.
-
 8. **Overlap on the host** (`cd7b895`). When device acceleration and
    the parallel worker pool are available, use one task to plan the new
    interval and another to write the previous result before collecting
@@ -45,13 +44,23 @@
    inside the block search pool. The caller prepares and submits the
    pending interval. The scoped join replaces three OS thread creations
    per interval and preserves the existing queue limit.
+9. **Filter pricing** (`350cd37`). Two feedback taps allow at most six
+   FIR coefficients. Limit warm-up, candidate evaluation and the matching
+   40-sample history updates to these six terms. The two omitted products
+   were always zero. Keep the existing fit schedule, rounding, saturation
+   and tie rules.
+10. **Residual costs** (`f48533d`). One 512-byte table supplies all seven
+    codebook costs for a residual. Two width differences and four leading
+    bits of the signed residual select a packed entry. The maximum sum in
+    each field over 40 samples fits without carrying into the next field.
+    The existing comparisons still break ties.
 
 ## Protocol
 
 The reference was `807a961`. All stages were cumulative, built
 with `cargo build --release --locked -p hz-cli --features hip,opus`
 and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
-`--gpu hip`. Changes five through seven modify device code.
+`--gpu hip`. Changes five through seven and nine through ten modify device code.
 Step eight changes only host scheduling for the accelerated path.
 The shared kernels were tested on HIP. CUDA was unavailable.
 
@@ -70,7 +79,81 @@ The shared kernels were tested on HIP. CUDA was unavailable.
   The numbers below are median elapsed seconds. The totals add the two
   input medians. A saving is one minus the new time divided by the old time.
 
-## Eight-step result
+## Ten-step result
+
+Each process ran once for warm-up and eight times for measurement per
+input, effort, backend and version. The four builds A through D were
+the original reference, the eight-step installation, FIR and FIR with
+the cost table. Each pass started from A, B, D, C with all four labels
+advanced cyclically by the pass number. Every build ran twice in
+each position. Negative savings mean longer elapsed times.
+
+| Input | Base | Eight | Nine | Ten | Saved vs eight |
+|---|---:|---:|---:|---:|---:|
+| N CPU | 1.423851 | 1.223114 | 1.219136 | 1.214978 | 0.67% |
+| C CPU | 1.041904 | 0.892055 | 0.887773 | 0.891564 | 0.06% |
+| N HIP | 0.694426 | 0.432058 | 0.429953 | 0.424001 | 1.86% |
+| C HIP | 0.620393 | 0.431849 | 0.434140 | 0.432023 | -0.04% |
+
+| Cumulative build | CPU elapsed | CPU saving vs previous | HIP elapsed | HIP saving vs previous |
+|---|---:|---:|---:|---:|
+| Base `807a961` | 2.465755 s | — | 1.314819 s | — |
+| Eight changes | 2.115169 s | 14.22% | 0.863907 s | 34.29% |
+| Nine (+ FIR) | 2.106909 s | 0.39% | 0.864093 s | -0.02% |
+| Ten (+ cost table) | 2.106542 s | 0.02% | 0.856024 s | 0.93% |
+
+At full effort, elapsed time fell **14.57% on CPU and 34.89% with HIP** from baseline.
+Throughput increased by 17.1% and 53.6%, respectively. The two latest changes
+saved 0.91% overall on HIP. Both modify only device code. Small changes in
+CPU elapsed time reflect run-to-run variation.
+
+### Fast effort and longer input
+
+HIP times in seconds. Extended N used 5,760,137 frames at 48 kHz.
+Each saving compares step ten to step eight in the same series.
+
+| Input | Base | Eight | Nine | Ten | Saved vs eight |
+|---|---:|---:|---:|---:|---:|
+| N fast | 0.679655 | 0.407931 | 0.404493 | 0.406601 | 0.33% |
+| C fast | 0.617705 | 0.433527 | 0.430546 | 0.428770 | 1.10% |
+| N + C fast | 1.297360 | 0.841458 | 0.835039 | 0.835371 | 0.72% |
+| Extended N full | 1.239666 | 0.691761 | 0.684477 | 0.682076 | 1.40% |
+| Extended N fast | 1.233017 | 0.659426 | 0.663699 | 0.659698 | -0.04% |
+
+A separate synthetic overlay used 13 mono 24-bit WAVs with one trailing
+voice, 5,760,137 frames and the same CLI options for both builds.
+Eight alternating HIP pairs gave median times of 0.812776 s and 0.802121 s
+for steps eight and ten, respectively (1.31% less time). Both files matched the original
+CPU reference. This measures encoding only, excluding source decoding,
+voice separation and remuxing.
+
+### Device measurements
+
+Two separate series timed the kernels with HIP events on synthetic
+128-unit batches. Each series used 24 alternating pairs after warm-up,
+four iterations per measurement. Score covers both passes of filter
+evaluation. Walk covers mode selection, history updates and final
+filter choices. Percentages compare with the eight-step build in each
+series. They exclude autocorrelations, transfers and host work.
+
+| Planes | Effort | Stage | FIR 1 | FIR 2 | Table only 1 | Table only 2 | Both 1 | Both 2 |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 144 | Fast | Score | +4.74% | +4.31% | +6.17% | +8.16% | +9.96% | +9.96% |
+| 144 | Fast | Walk | +3.04% | +6.85% | -6.12% | -0.17% | +2.35% | +1.74% |
+| 144 | Full | Score | +4.39% | +3.21% | +5.58% | +5.25% | +8.75% | +10.10% |
+| 144 | Full | Walk | +4.32% | +6.28% | +0.71% | +2.31% | +4.14% | +4.37% |
+| 192 | Fast | Score | +3.93% | +5.19% | +5.27% | +7.40% | +11.50% | +10.32% |
+| 192 | Fast | Walk | +4.46% | +4.72% | -2.98% | -2.92% | +2.05% | +1.12% |
+| 192 | Full | Score | +4.38% | +4.62% | +5.79% | +6.07% | +9.65% | +10.81% |
+| 192 | Full | Walk | +2.19% | +1.57% | +3.62% | +3.54% | +5.20% | +5.41% |
+
+A separate table-only build isolated the interaction between the two
+changes. The table alone slowed the fast history walk. Together, the two
+changes reduced scoring time by 8.75% to 11.50% and history walk time by
+1.12% to 5.41%. The host and GPU overlap and these savings affect only
+a fraction of total elapsed time.
+
+## Earlier eight-step series
 
 The reference and steps seven and eight ran nine times per input and
 backend at full effort, rotating the starting build after every pass.
@@ -259,9 +342,9 @@ and 4.30% and 5.31% with HIP (six runs per cell in each series).
 
 Separate file runs compared **all bytes** with `cmp` against the matching
 CPU reference. Both inputs ran at full effort and again with `--fast`, on
-CPU and HIP for each of the eight changes. All 64 candidate comparisons
+CPU and HIP for each of the ten changes. All 80 candidate comparisons
 matched across the series. The last series also repeated all eight
-checks for step seven and the four baseline HIP comparisons.
+checks for step eight and the four baseline HIP comparisons.
 Fast and full have independent references.
 
 | Input | Full bytes | Fast bytes |
@@ -269,17 +352,29 @@ Fast and full have independent references.
 | N | 39,735,120 | 39,744,760 |
 | C | 24,798,844 | 24,867,680 |
 
-The two longer HIP encodes matched the baseline CPU build across
-81,186,488 bytes at full effort and 81,201,394 bytes with `--fast`.
+The extended N files on CPU and HIP at steps eight through ten matched
+the baseline CPU output across 81,186,488 bytes at full effort and
+81,201,394 bytes with `--fast`.
 An overlay test used 13 mono 24-bit WAVs at 48 kHz, one trailing source
 and 480,137 frames. The installed CPU and verified HIP encodes matched
-the previous seven-step CPU build across all 4,558,740 bytes.
+the previous eight-step CPU build across all 4,558,740 bytes.
 
 The release `hz-mlp` and `hz-cli` suites with HIP and Opus passed
-264 tests including the hardware checks. The new tests cover pivot
+266 tests including the hardware checks. The new tests cover pivot
 ties, a singular basis, shifted energies, cancellation near full scale,
 cascade planes with padding, changing fold levels on short units, and
 grouped checks against a scalar reference for lengths from 0 to 160.
+The two latest hardware tests cover 72 restart fits in a batch with a
+44-unit tail, and both signs at the codebook width transitions.
+
+The final build also matched all six references with `--gpu-verify`
+and reported zero packet misses. A separate device harness compared
+the previous and revised cost functions for every signed 24-bit value
+as the first sample in a constant row and in a mixed row. Across four
+length and stride pairs (8/1, 32/16, 40/16 and 40/64), all 134,217,728
+cost words matched, including the codebook and width. A second check
+matched the fit records, mode choices, costs and winning filters across
+132 synthetic cases.
 
 ## Earlier measurements of the first three steps
 
