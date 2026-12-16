@@ -542,9 +542,7 @@ enum Command {
         lsb_split: Option<bool>,
 
         /// With `--lossless`: code every channel as itself, independent of
-        /// the core (phase C2a), rather than the channels the core carries as
-        /// their difference from it where that is cheaper, as the reference
-        /// streams do.
+        /// the core (phase C2a). A synonym for `--core-residual never`.
         #[arg(long, conflicts_with = "core_residual")]
         full_coded: bool,
 

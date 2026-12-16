@@ -167,8 +167,9 @@ pub enum CoreResidual {
     Cheapest,
     /// Every channel the core carries, on every frame, whatever coding it
     /// as itself would cost: what the reference streams carry. A diagnostic
-    /// for tests on hardware decoders, a little larger than
-    /// [`CoreResidual::Cheapest`].
+    /// for tests on hardware decoders, usually a little larger than
+    /// [`CoreResidual::Cheapest`] — not always: that choice is made a
+    /// channel at a time, from an estimate.
     Always,
 }
 

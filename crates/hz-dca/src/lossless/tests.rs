@@ -508,8 +508,9 @@ fn coded_against_the_core_it_comes_back_bit_for_bit() {
 
 /// Told to, every channel the core carries is coded against it on every
 /// frame given the core — through silence and a floor of one step too, where
-/// coding the channel as itself is the cheaper — and comes back bit for bit,
-/// at no less than the cheapest choice costs.
+/// coding the channel as itself is the cheaper — and comes back bit for bit.
+/// Nothing is held of its size: the choice by cost is made a channel at a
+/// time from an estimate, so neither is always the smaller.
 #[test]
 fn always_against_the_core_comes_back_bit_for_bit() {
     for layout in [
@@ -531,17 +532,12 @@ fn always_against_the_core_comes_back_bit_for_bit() {
             }
             let frames = (pcm.len() / per_frame) as u32;
             let given = frames - u32::from(layout != Layout::FivePointOne);
-            let (cheapest, _) = round_trip_with(Config::reference(layout, bits), &pcm, true);
             let config = Config {
                 residual: CoreResidual::Always,
                 ..Config::reference(layout, bits)
             };
-            let (always, residual) = round_trip_with(config, &pcm, true);
+            let (_, residual) = round_trip_with(config, &pcm, true);
             assert_eq!(residual, 6 * given, "{layout:?} at {bits} bits");
-            assert!(
-                always >= cheapest,
-                "{layout:?} at {bits} bits: {always} bytes always, {cheapest} the cheapest"
-            );
         }
     }
 }
