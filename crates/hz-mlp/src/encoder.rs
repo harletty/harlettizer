@@ -2453,25 +2453,16 @@ impl Encoder {
             let tries: Vec<Option<u8>> = std::iter::once(None)
                 .chain((0..=crate::frame::MAX_OUTPUT_SHIFT).map(Some))
                 .collect();
+            let want = crate::hierarchy::coordinates(held, presentation)?;
             let written = threads.map(&tries, |shift| {
-                let candidate = match shift {
-                    None => crate::hierarchy::rows_over_choosing_shifts(
-                        held,
-                        presentation,
-                        crate::hierarchy::PRESENTATION_BITS,
-                    )
-                    .map(|(rows, order, mut shifts)| {
-                        shifts.resize(presentation.channels, 0);
-                        (rows, order, shifts)
-                    }),
-                    Some(state) => crate::hierarchy::rows_over(
-                        held,
-                        presentation,
-                        &vec![*state; elements],
-                        crate::hierarchy::PRESENTATION_BITS,
-                    )
-                    .map(|(rows, order)| (rows, order, vec![*state; presentation.channels])),
-                }?;
+                let fixed = [shift.unwrap_or(0); crate::format::MAX_CHANNELS];
+                let (rows, order, mut shifts) = crate::hierarchy::rows_over_with(
+                    &want,
+                    shift.map(|_| &fixed[..elements]),
+                    crate::hierarchy::PRESENTATION_BITS,
+                )?;
+                shifts.resize(presentation.channels, shift.unwrap_or(0));
+                let candidate = (rows, order, shifts);
                 let (rows, order, shifts) = &candidate;
                 let precise = fits(order, shifts)
                     && presentation_error(held, presentation, rows, order, shifts)
