@@ -19,11 +19,16 @@
    reduction order. The meter follows each position update while the
    restart uses its final matrix, so these two paths cannot generally
    share the same mix. A covariance approximation would also change rounding.
+4. **Grouped checks** (`b9c69d5`). Reconstruct 40 frames at a time for
+   the presentation checks. Keep dependent rows in order and skip zero
+   gains for a whole group. XOR commutes with shifts and masks, so apply
+   them once per channel after reducing the group. Pad the final group
+   with zeroes, which stay zero through every row.
 
 ## Protocol
 
 The reference was `807a961`. All stages were cumulative, built in the same
-checkout with `cargo build --release --locked -p hz-cli --features hip,opus`
+source directory with `cargo build --release --locked -p hz-cli --features hip,opus`
 and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
 `--gpu hip`. The GPU kernels were unchanged.
 
@@ -37,12 +42,69 @@ and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
   8–15, nice 19, idle I/O priority, five Rayon threads and one OpenMP
   thread in the environment. The encoder also manages its own pools.
 - Timings cover complete CLI processes writing to `/dev/null`, including
-  startup. Each series has eight runs per input, engine and version. Rotate
-  the first version by one on each pass through the four builds.
+  startup. The four-step series has ten runs per input, engine and version.
+  The starting version rotated by one on each pass through the five builds.
   The numbers below are median elapsed seconds. The totals add the two
   input medians. A saving is one minus the new time divided by the old time.
 
-## Repeat under steadier load
+## Four-step series
+
+| Engine and input | Reference | Matrix solves | Checked planes | Levels and peaks | Grouped checks |
+|---|---:|---:|---:|---:|---:|
+| CPU N | 1.44667 | 1.40495 | 1.30427 | 1.25976 | 1.23794 |
+| CPU C | 1.04842 | 1.01490 | 0.94367 | 0.90349 | 0.89434 |
+| HIP N | 0.71172 | 0.69659 | 0.54901 | 0.53794 | 0.51204 |
+| HIP C | 0.63793 | 0.62370 | 0.52070 | 0.48819 | 0.46866 |
+
+| Cumulative build | CPU elapsed | CPU saving vs previous | HIP elapsed | HIP saving vs previous |
+|---|---:|---:|---:|---:|
+| Base `807a961` | 2.495 s | — | 1.350 s | — |
+| Matrix solves | 2.420 s | 3.02% | 1.320 s | 2.18% |
+| Checked planes | 2.248 s | 7.10% | 1.070 s | 18.98% |
+| Levels and peaks | 2.163 s | 3.77% | 1.026 s | 4.07% |
+| Grouped checks | 2.132 s | 1.43% | 0.981 s | 4.43% |
+
+Overall elapsed time fell **14.54% on CPU and 27.34% with HIP**.
+Throughput rose 17.0% and 37.6%, respectively.
+Host CPU time (user and system time summed across threads) changed
+from 14.172 s to 12.052 s on CPU and
+from 5.315 s to 3.200 s with HIP.
+
+The timings exclude source decoding, output storage and remuxing.
+Small differences are sensitive to load on this shared host. Two earlier
+trials of the fourth step alone saved 2.47% and 2.63% on CPU,
+and 4.30% and 5.31% with HIP (six runs per cell in each series).
+
+## Stream checks
+
+Separate file runs compared **all bytes** with `cmp` against the matching
+CPU reference. Both inputs ran at full effort and again with `--fast`, on
+CPU and HIP for each of the four changes. All 32 candidate comparisons
+matched. The four baseline HIP comparisons also matched the CPU reference.
+Fast and full have independent references.
+
+| Input | Full bytes | Fast bytes |
+|---|---:|---:|
+| N | 39,735,120 | 39,744,760 |
+| C | 24,798,844 | 24,867,680 |
+
+A separate release build for installation passed the same eight comparisons.
+An overlay test used 13 mono 24-bit WAVs at 48 kHz, one trailing source
+and 480,137 frames. The installed CPU and verified HIP encodes matched
+the previous three-step CPU build across all 4,558,740 bytes.
+
+The release `hz-mlp` and `hz-cli` suites with HIP and Opus passed
+264 tests including the hardware checks. The new tests cover pivot
+ties, a singular basis, shifted energies, cancellation near full scale,
+cascade planes with padding, changing fold levels on short units, and
+grouped checks against a scalar reference for lengths from 0 to 160.
+
+## Earlier measurements of the first three steps
+
+These two series used eight runs per cell and four builds. They predate
+the grouped checks and are included to show variation under load.
+
+### Repeat under steadier load
 
 | Engine and input | Reference | Matrix solves | Checked planes | Levels and peaks |
 |---|---:|---:|---:|---:|
@@ -57,12 +119,12 @@ and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
 | HIP | 1.65% | 19.77% | 3.78% | 24.08% |
 
 Each step is relative to the preceding build. CPU processing took
-2.503 s overall at baseline and 2.180 s after all changes. HIP took
+2.503 s overall at baseline and 2.180 s after three changes. HIP took
 1.352 s and 1.027 s respectively. The corresponding host CPU time
 (user plus system across threads) fell from 14.213 to 12.256 s on CPU
 and from 5.359 to 3.433 s with HIP.
 
-## First series under variable load
+### First series under variable load
 
 | Engine and input | Reference | Matrix solves | Checked planes | Levels and peaks |
 |---|---:|---:|---:|---:|
@@ -77,22 +139,3 @@ The corresponding repeat spanned 0.701 to 0.749 s. C was slightly
 slower on CPU in the first series. The individual small gains are
 sensitive to host load. These measurements do not include source
 decoding, output storage or remuxing.
-
-## Stream checks
-
-Separate file runs compared **all bytes** with `cmp` against the matching
-CPU reference. Both inputs ran at full effort and again with `--fast`, on
-CPU and HIP for each of the three changes. All 24 candidate comparisons
-matched. The four baseline HIP comparisons also matched the CPU reference.
-Fast and full have independent references.
-
-| Input | Full bytes | Fast bytes |
-|---|---:|---:|
-| N | 39,735,120 | 39,744,760 |
-| C | 24,798,844 | 24,867,680 |
-
-The release workspace suite with Opus passed 931 tests. The release
-`hz-mlp` and `hz-cli` suites with HIP and Opus passed 263 tests including
-the hardware checks. These suites overlap. The new tests cover pivot
-ties, a singular basis, shifted energies, cancellation near full scale,
-cascade planes with padding, and changing fold levels on short units.
