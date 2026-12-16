@@ -37,6 +37,7 @@
 use hz_cluster::mix::Limiter;
 use hz_core::{Error, Result};
 use hz_dca::encoder::FRAME_SAMPLES;
+use hz_dca::lossless::CoreResidual;
 use hz_dca::lossless::Layout as DcaLayout;
 use hz_dca::master::{Config as DcaConfig, Encoder};
 use hz_io::container::SampleFormat;
@@ -66,6 +67,8 @@ pub struct Config {
     pub bits: u8,
     /// The core's subband prediction.
     pub adpcm: bool,
+    /// Which channels of the lossless layer are coded against the core.
+    pub core_residual: CoreResidual,
     pub progress: bool,
 }
 
@@ -328,6 +331,7 @@ fn encode_under(config: Config, threads: usize, peak: hz_dca::peak::Config) -> R
 
     let mut dca = DcaConfig::reference(config.layout, config.bits);
     dca.core.adpcm = config.adpcm;
+    dca.lossless.residual = config.core_residual;
     dca.peak = peak;
     let encoder = Encoder::new(dca).map_err(|e| Error::unsupported(&config.out, e.0))?;
     let mut encoder = match config.gpu {
@@ -824,6 +828,7 @@ mod tests {
                     layout,
                     bits: 24,
                     adpcm,
+                    core_residual: CoreResidual::default(),
                     progress: false,
                 };
                 let ended = encode_under(config, threads, peak).map_err(|e| e.to_string());

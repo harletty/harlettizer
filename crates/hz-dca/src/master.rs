@@ -8,8 +8,8 @@
 //! 5.1 lossless decoder play the same mix.
 //!
 //! The lossless layer codes each channel the core carries as its difference
-//! from the core's reconstruction where that is cheaper
-//! ([`lossless::Config::residual`]), so the encoder decodes every core frame
+//! from the core's reconstruction where that is cheaper, or on every frame
+//! when told to ([`lossless::Config::residual`]), so the encoder decodes every core frame
 //! it sends as a decoder will ([`CoreDecoder`]). A decoder's core output is
 //! a frame behind its input, so the core runs a frame ahead of the lossless
 //! layer: the stream's frame *n* carries the core encoded from input frame
@@ -1295,7 +1295,7 @@ mod tests {
     #[test]
     fn full_coding_codes_no_channel_against_the_core() {
         let mut config = Config::reference(Layout::SevenPointOne, 24);
-        config.lossless.residual = false;
+        config.lossless.residual = lossless::CoreResidual::Never;
         let mut encoder = Encoder::new(config).unwrap();
         let mut stream = Vec::new();
         for frame in tones(8, 3).chunks(FRAME_SAMPLES * 8) {
@@ -1304,6 +1304,90 @@ mod tests {
         encoder.finish(&mut stream).unwrap();
         assert_eq!(residual_masks(&stream), [0x3f; 3]);
         assert_eq!(encoder.against_core(), 0);
+    }
+
+    /// Tones 48 dB down, then two frames of digital silence, then two of a
+    /// floor one 24-bit step high, then tones again: where coding a channel
+    /// as itself is the cheaper.
+    fn quiet(channels: usize) -> Vec<i32> {
+        let per_frame = FRAME_SAMPLES * channels;
+        let mut pcm: Vec<i32> = tones(channels, 8).iter().map(|&s| s >> 8 & !0xff).collect();
+        pcm[2 * per_frame..4 * per_frame].fill(0);
+        for (i, s) in pcm[4 * per_frame..6 * per_frame].iter_mut().enumerate() {
+            *s = [0, 0x100, 0, -0x100][(i / channels + i % channels) % 4];
+        }
+        pcm
+    }
+
+    fn coded(config: Config, pcm: &[i32]) -> Vec<u8> {
+        let channels = config.lossless.layout.channels();
+        let mut encoder = Encoder::new(config).unwrap();
+        let mut stream = Vec::new();
+        for frame in pcm.chunks(FRAME_SAMPLES * channels) {
+            encoder.encode(frame, &mut stream).unwrap();
+        }
+        encoder.finish(&mut stream).unwrap();
+        stream
+    }
+
+    /// The header's mask has a bit set for each channel coded as itself, so
+    /// the six channels the core carries are all coded against it where the
+    /// mask is zero: `residual 0x3f` in `cargo xtask dts`, what the
+    /// reference streams carry on every frame but the first. Here on every
+    /// frame — the silent ones and the one-step floor included — but a 7.1's
+    /// and a 7.1.4's first, which FFmpeg needs coded alone
+    /// ([`against_core_at`]).
+    #[test]
+    fn always_codes_all_six_against_the_core_on_every_frame() {
+        for layout in [
+            Layout::FivePointOne,
+            Layout::SevenPointOne,
+            Layout::SevenPointOneFour,
+        ] {
+            let pcm = quiet(layout.channels());
+            let mut config = Config::reference(layout, 24);
+            // The choice by cost leaves the quiet frames coded as themselves.
+            let cheapest = residual_masks(&coded(config.clone(), &pcm));
+            assert!(cheapest[2..6].iter().all(|&m| m != 0), "{layout:?}");
+            config.lossless.residual = lossless::CoreResidual::Always;
+            let masks = residual_masks(&coded(config, &pcm));
+            assert_eq!(masks.len(), 8, "{layout:?}");
+            for (k, &mask) in masks.iter().enumerate() {
+                let alone = k == 0 && layout != Layout::FivePointOne;
+                assert_eq!(
+                    mask,
+                    if alone { 0x3f } else { 0 },
+                    "{layout:?}, frame {k}: {masks:x?}"
+                );
+            }
+        }
+    }
+
+    /// The default is the choice by cost, and its streams are what they were
+    /// before the choice could be made: these sizes and sums were taken
+    /// from the encoder as it stood then.
+    #[test]
+    fn the_default_is_the_cheapest_and_writes_the_bytes_it_did() {
+        assert_eq!(
+            lossless::CoreResidual::default(),
+            lossless::CoreResidual::Cheapest
+        );
+        for (layout, size, sum) in [
+            (Layout::FivePointOne, 39480usize, 0x93c9_0cc4_d9c7_2d32u64),
+            (Layout::SevenPointOne, 46432, 0xd987_e243_20b3_2cc6),
+            (Layout::SevenPointOneFour, 60996, 0x0cbb_902f_95a3_d372),
+        ] {
+            let config = Config::reference(layout, 24);
+            assert_eq!(config.lossless.residual, lossless::CoreResidual::Cheapest);
+            let mut pcm = quiet(layout.channels());
+            pcm.extend(tones(layout.channels(), 4).iter().map(|&s| s >> 1 & !0xff));
+            let stream = coded(config, &pcm);
+            // FNV-1a, 64 bits.
+            let fnv = stream.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            assert_eq!((stream.len(), fnv), (size, sum), "{layout:?}");
+        }
     }
 
     #[test]

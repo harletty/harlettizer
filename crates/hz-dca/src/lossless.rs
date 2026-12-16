@@ -153,6 +153,54 @@ impl Fold {
     };
 }
 
+/// Which of the channels the core carries the lossless layer codes as their
+/// difference from the core's reconstruction. The stream decodes to the same
+/// samples whichever it is; only its size and its shape differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreResidual {
+    /// None: every channel is coded as itself, independent of the core.
+    Never,
+    /// Each channel of each frame whichever way costs fewer bits. The
+    /// default. On quiet frames that is often no channel at all, and near
+    /// the break-even the choice changes from frame to frame.
+    #[default]
+    Cheapest,
+    /// Every channel the core carries, on every frame, whatever coding it
+    /// as itself would cost: what the reference streams carry. A diagnostic
+    /// for tests on hardware decoders, usually a little larger than
+    /// [`CoreResidual::Cheapest`] — not always: that choice is made a
+    /// channel at a time, from an estimate.
+    Always,
+}
+
+impl CoreResidual {
+    /// The names [`std::str::FromStr`] takes, in the order of the variants.
+    pub const NAMES: [&'static str; 3] = ["never", "cheapest", "always"];
+
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+impl std::fmt::Display for CoreResidual {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for CoreResidual {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "never" => Ok(Self::Never),
+            "cheapest" => Ok(Self::Cheapest),
+            "always" => Ok(Self::Always),
+            other => Err(format!("`{other}`; never, cheapest or always")),
+        }
+    }
+}
+
 /// What to encode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -168,15 +216,16 @@ pub struct Config {
     pub scalable_lsbs: bool,
     /// The fold of a 7.1's rears; unused for 5.1.
     pub fold: Fold,
-    /// Code a channel the core carries as its difference from the core's
-    /// reconstruction, where that costs less — as the reference streams do —
-    /// when [`Encoder::encode`] is given that reconstruction. Off, every
-    /// channel is coded as itself, independent of the core.
-    pub residual: bool,
+    /// Which channels the core carries are coded as their difference from
+    /// the core's reconstruction, when [`Encoder::encode`] is given that
+    /// reconstruction.
+    pub residual: CoreResidual,
 }
 
 impl Config {
-    /// The reference streams' shape for `layout` at `bits`.
+    /// The reference streams' shape for `layout` at `bits` — but for
+    /// [`Config::residual`], which is [`CoreResidual::Cheapest`] where the
+    /// reference streams carry [`CoreResidual::Always`].
     pub fn reference(layout: Layout, bits: u8) -> Self {
         Self {
             layout,
@@ -184,7 +233,7 @@ impl Config {
             segments_log2: 1,
             scalable_lsbs: bits > 16,
             fold: Fold::REFERENCE,
-            residual: true,
+            residual: CoreResidual::Cheapest,
         }
     }
 }
@@ -1025,7 +1074,7 @@ impl Encoder {
             }
         }
         self.fold_rears();
-        if let Some(core) = core.filter(|_| self.config.residual) {
+        if let Some(core) = core.filter(|_| self.config.residual != CoreResidual::Never) {
             self.subtract_core(core);
         }
         for set in &mut self.sets {
@@ -1056,8 +1105,9 @@ impl Encoder {
         }
     }
 
-    /// Take the core out of each channel of the first set it carries, where
-    /// coding what is left costs less than coding the channel: the inverse
+    /// Take the core out of each channel of the first set it carries — where
+    /// coding what is left costs less than coding the channel, or wherever
+    /// the core carries it ([`CoreResidual::Always`]): the inverse
     /// of the decoder's `combine_residual_frame`. The core is brought to the
     /// set's resolution with rounding and, below a downmix, back up from its
     /// scale first and clipped to 24 bits; the decoder adds it to the
@@ -1072,6 +1122,7 @@ impl Encoder {
         let parameter_bits = self.parameter_bits;
         let search = &mut self.search;
         let mut difference = std::mem::take(&mut search.difference);
+        let always = self.config.residual == CoreResidual::Always;
         let set = &mut self.sets[0];
         for ch in 0..set.channels() {
             let Some(slot) = set.core[ch] else {
@@ -1091,6 +1142,15 @@ impl Encoder {
                         *d = x.wrapping_sub(s.wrapping_add(round) >> shift);
                     }
                 }
+            }
+            if always {
+                let against =
+                    search_prediction(&difference, parameter_bits, segment_samples, search);
+                x.copy_from_slice(&difference);
+                set.full &= !(1 << ch);
+                std::mem::swap(&mut set.cached_codes[ch], &mut search.best);
+                set.cached[ch] = Some(against);
+                continue;
             }
             let itself = search_prediction(x, parameter_bits, segment_samples, search);
             std::mem::swap(&mut set.cached_codes[ch], &mut search.best);

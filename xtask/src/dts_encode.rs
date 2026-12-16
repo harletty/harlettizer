@@ -64,8 +64,8 @@ pub struct Options {
     /// The MSB/LSB split flag, when not the reference streams' (on at 24
     /// bits, off at 16).
     pub lsb_split: Option<bool>,
-    /// Every lossless channel coded as itself, not against the core.
-    pub full_coded: bool,
+    /// Which lossless channels are coded against the core.
+    pub core_residual: Option<lossless::CoreResidual>,
     /// Bits a second the whole stream is held under, with `--lossless`.
     pub ceiling: u32,
     /// The smoothing buffer code, 0 to 15 steps of 16 kB, with `--lossless`.
@@ -79,10 +79,13 @@ pub fn run(options: Options) -> Result<()> {
     if let Some(bits) = options.lossless {
         return run_lossless(&options, bits);
     }
-    if options.segments_log2.is_some() || options.lsb_split.is_some() || options.full_coded {
+    if options.segments_log2.is_some()
+        || options.lsb_split.is_some()
+        || options.core_residual.is_some()
+    {
         return Err(Error::refused(
             &options.input,
-            "segments, the LSB split and full coding are the lossless layer's: they need \
+            "segments, the LSB split and the core residual are the lossless layer's: they need \
              --lossless",
         ));
     }
@@ -165,7 +168,9 @@ fn run_lossless(options: &Options, bits: u8) -> Result<()> {
     if let Some(split) = options.lsb_split {
         config.lossless.scalable_lsbs = split;
     }
-    config.lossless.residual = !options.full_coded;
+    if let Some(residual) = options.core_residual {
+        config.lossless.residual = residual;
+    }
     config.core.dialnorm = options.dialnorm;
     config.peak.ceiling = options.ceiling;
     config.peak.buffer_code = options.buffer;
@@ -378,26 +383,32 @@ mod tests {
     /// every header of the stream, the lossless frames' included, reads and
     /// writes back byte for byte with its checksum valid. Each with the
     /// channels the core carries coded against it (C2b), the core with ADPCM
-    /// and without, and each coded alone (C2a); and two shapes off the
+    /// and without, each coded alone (C2a) and each with all six against the
+    /// core on every frame; and two shapes off the
     /// reference streams': eight segments without the split flag at 24 bits,
     /// and 256 segments of two samples with it at 16, the core with ADPCM.
     #[test]
     fn master_audio_comes_back_bit_for_bit() {
         let mut shapes = Vec::new();
         for (channels, bits) in [(6, 16), (6, 24), (8, 16), (8, 24)] {
-            for (adpcm, full_coded) in [(false, false), (true, false), (false, true)] {
-                shapes.push((channels, bits, None, None, adpcm, full_coded));
+            for (adpcm, core_residual) in [
+                (false, None),
+                (true, None),
+                (false, Some(lossless::CoreResidual::Never)),
+                (false, Some(lossless::CoreResidual::Always)),
+            ] {
+                shapes.push((channels, bits, None, None, adpcm, core_residual));
             }
         }
-        shapes.push((8, 24, Some(3), Some(false), false, false));
-        shapes.push((6, 16, Some(8), Some(true), true, false));
-        for (channels, bits, segments_log2, lsb_split, adpcm, full_coded) in shapes {
+        shapes.push((8, 24, Some(3), Some(false), false, None));
+        shapes.push((6, 16, Some(8), Some(true), true, None));
+        for (channels, bits, segments_log2, lsb_split, adpcm, core_residual) in shapes {
             let what = format!(
                 "{channels} channels at {bits} bits, segments {segments_log2:?}, adpcm {adpcm}, \
-                 full-coded {full_coded}"
+                 core residual {core_residual:?}"
             );
             let dir = std::env::temp_dir().join(format!(
-                "hz-dts-ma-{}-{channels}-{bits}-{segments_log2:?}-{adpcm}-{full_coded}",
+                "hz-dts-ma-{}-{channels}-{bits}-{segments_log2:?}-{adpcm}-{core_residual:?}",
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
@@ -417,7 +428,7 @@ mod tests {
                 ffmpeg_lfe: false,
                 segments_log2,
                 lsb_split,
-                full_coded,
+                core_residual,
                 ceiling: hz_dca::peak::CEILING,
                 buffer: 8,
                 dialnorm: 0,
@@ -456,7 +467,7 @@ mod tests {
             ffmpeg_lfe: false,
             segments_log2: None,
             lsb_split: None,
-            full_coded: false,
+            core_residual: None,
             ceiling,
             buffer: 8,
             dialnorm: 0,

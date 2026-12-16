@@ -412,6 +412,15 @@ enum Command {
         #[arg(long)]
         adpcm: bool,
 
+        /// A diagnostic for tests on a receiver: which of the channels the
+        /// core carries the lossless layer codes as their difference from
+        /// it. `cheapest`: each channel of each frame whichever way is
+        /// smaller. `always`: all of them on every frame, as reference
+        /// streams do, a little larger. `never`: none. The stream decodes
+        /// to the same samples whichever it is.
+        #[arg(long, value_name = "MODE", default_value_t)]
+        core_residual: hz_dca::lossless::CoreResidual,
+
         /// Report progress on standard error.
         #[arg(long)]
         progress: bool,
@@ -952,6 +961,7 @@ fn main() -> ExitCode {
             layout,
             bits,
             adpcm,
+            core_residual,
             progress,
         } => {
             let layout = match layout.as_str() {
@@ -987,6 +997,7 @@ fn main() -> ExitCode {
                     layout,
                     bits: bits?,
                     adpcm,
+                    core_residual,
                     progress,
                 })
             })

@@ -506,12 +506,48 @@ fn coded_against_the_core_it_comes_back_bit_for_bit() {
     }
 }
 
+/// Told to, every channel the core carries is coded against it on every
+/// frame given the core — through silence and a floor of one step too, where
+/// coding the channel as itself is the cheaper — and comes back bit for bit.
+/// Nothing is held of its size: the choice by cost is made a channel at a
+/// time from an estimate, so neither is always the smaller.
+#[test]
+fn always_against_the_core_comes_back_bit_for_bit() {
+    for layout in [
+        Layout::FivePointOne,
+        Layout::SevenPointOne,
+        Layout::SevenPointOneFour,
+    ] {
+        for bits in [16, 24] {
+            if layout == Layout::SevenPointOneFour && bits == 16 {
+                continue;
+            }
+            let channels = layout.channels();
+            let per_frame = FRAME_SAMPLES * channels;
+            let mut pcm = signal(layout, bits, 6);
+            pcm[2 * per_frame..4 * per_frame].fill(0);
+            let step = 1i32 << (32 - u32::from(bits));
+            for (i, s) in pcm[4 * per_frame..5 * per_frame].iter_mut().enumerate() {
+                *s = [0, step, 0, -step][(i / channels + i % channels) % 4];
+            }
+            let frames = (pcm.len() / per_frame) as u32;
+            let given = frames - u32::from(layout != Layout::FivePointOne);
+            let config = Config {
+                residual: CoreResidual::Always,
+                ..Config::reference(layout, bits)
+            };
+            let (_, residual) = round_trip_with(config, &pcm, true);
+            assert_eq!(residual, 6 * given, "{layout:?} at {bits} bits");
+        }
+    }
+}
+
 /// With the residual off, the core's reconstruction is not used.
 #[test]
 fn the_residual_off_codes_every_channel_as_itself() {
     let pcm = signal(Layout::SevenPointOne, 24, 3);
     let config = Config {
-        residual: false,
+        residual: CoreResidual::Never,
         ..Config::reference(Layout::SevenPointOne, 24)
     };
     assert_eq!(round_trip_with(config, &pcm, true).1, 0);
