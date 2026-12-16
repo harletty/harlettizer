@@ -580,23 +580,41 @@ fn presentation_check<P: AsRef<[i32]>>(
     shifts: Option<&Vec<u8>>,
     frames: usize,
 ) -> u32 {
+    // Each column goes through the same rows, in the same order. Keep
+    // them side by side so a zero coefficient skips a whole base frame.
+    // Pad the last group with zeroes, which every row maps to zero.
+    const N: usize = crate::format::BASE_FRAME_SIZE;
     let mut check = 0u32;
-    let mut buffer = [0i64; crate::matrix::MAX_SOURCES];
-    for frame in 0..frames {
-        for (channel, slot) in buffer.iter_mut().enumerate().take(span + 1) {
-            *slot = i64::from(planes[channel].as_ref()[frame]);
+    for start in (0..frames).step_by(N) {
+        let count = (frames - start).min(N);
+        let mut buffer = [[0i64; N]; crate::matrix::MAX_SOURCES];
+        for (samples, plane) in buffer[..=span].iter_mut().zip(planes) {
+            for (dst, &x) in samples
+                .iter_mut()
+                .zip(&plane.as_ref()[start..start + count])
+            {
+                *dst = i64::from(x);
+            }
         }
         for row in rows {
-            let mut accumulator = 0i64;
-            for (channel, sample) in buffer.iter().enumerate().take(span + 1) {
-                accumulator += sample * i64::from(row.coefficients[channel]);
+            let mut sums = [0i64; N];
+            for (samples, &gain) in buffer[..=span].iter().zip(&row.coefficients) {
+                if gain != 0 {
+                    for (sum, &x) in sums.iter_mut().zip(samples) {
+                        *sum += x * i64::from(gain);
+                    }
+                }
             }
-            buffer[row.dest] = accumulator >> crate::matrix::FRACTION;
+            for (dst, sum) in buffer[row.dest].iter_mut().zip(sums) {
+                *dst = sum >> matrix::FRACTION;
+            }
         }
-        for (channel, sample) in buffer.iter().enumerate().take(span + 1) {
+        // Shifting and masking distribute over XOR. Do both once per
+        // channel after folding its samples, including the zero padding.
+        for (channel, samples) in buffer[..=span].iter().enumerate() {
             let shift = shifts.and_then(|s| s.get(channel)).copied().unwrap_or(0);
-            let out = (*sample as i32) << shift;
-            check ^= ((out as u32) & 0x00ff_ffff) << (channel & 7);
+            let word = samples.iter().fold(0u32, |acc, &x| acc ^ x as u32);
+            check ^= ((word << shift) & 0x00ff_ffff) << (channel & 7);
         }
     }
     check
@@ -5111,6 +5129,70 @@ mod front_tests {
                 }
             })
             .collect()
+    }
+
+    /// One sample at a time, before the grouped implementation.
+    fn scalar_check<P: AsRef<[i32]>>(
+        planes: &[P],
+        span: usize,
+        rows: &[Primitive],
+        shifts: Option<&Vec<u8>>,
+        frames: usize,
+    ) -> u32 {
+        let mut check = 0u32;
+        let mut buffer = [0i64; crate::matrix::MAX_SOURCES];
+        for frame in 0..frames {
+            for (channel, slot) in buffer.iter_mut().enumerate().take(span + 1) {
+                *slot = i64::from(planes[channel].as_ref()[frame]);
+            }
+            for row in rows {
+                let mut accumulator = 0i64;
+                for (channel, sample) in buffer.iter().enumerate().take(span + 1) {
+                    accumulator += sample * i64::from(row.coefficients[channel]);
+                }
+                buffer[row.dest] = accumulator >> crate::matrix::FRACTION;
+            }
+            for (channel, sample) in buffer.iter().enumerate().take(span + 1) {
+                let shift = shifts.and_then(|s| s.get(channel)).copied().unwrap_or(0);
+                let out = (*sample as i32) << shift;
+                check ^= ((out as u32) & 0x00ff_ffff) << (channel & 7);
+            }
+        }
+        check
+    }
+
+    #[test]
+    fn presentation_checks_match_with_ragged_tails_and_dependent_rows() {
+        let mut noise = Noise(0x125bc017);
+        for channels in [2, 6, 8] {
+            let planes: Vec<Vec<i32>> = (0..channels)
+                .map(|_| {
+                    (0..crate::format::MAX_BLOCK)
+                        .map(|_| noise.sample(24, 0))
+                        .collect()
+                })
+                .collect();
+            let shifts: Vec<_> = (0..channels).map(|i| (7 - i) as u8).collect();
+            let rows: Vec<_> = (0..channels + 2)
+                .map(|i| {
+                    let mut gains = vec![0.0; channels];
+                    let dest = i % channels;
+                    gains[dest] = 1.0;
+                    gains[(dest + channels - 1) % channels] = -0.8125;
+                    Primitive::rounded(dest, &gains, matrix::FRACTION).unwrap()
+                })
+                .collect();
+            for frames in 0..=crate::format::MAX_BLOCK {
+                for shifts in [None, Some(&shifts)] {
+                    let actual = presentation_check(&planes, channels - 1, &rows, shifts, frames);
+                    assert_eq!(
+                        actual,
+                        scalar_check(&planes, channels - 1, &rows, shifts, frames),
+                        "{channels} channels, {frames} frames"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
