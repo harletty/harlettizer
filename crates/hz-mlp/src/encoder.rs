@@ -529,7 +529,7 @@ impl Intake<'_> {
         // written in the units the shifts make, so a unit that shifted
         // differently would be decoded by matrices meant for another. Those
         // shifts are settled before any of it is prepared — see
-        // [`Planning::settle_the_shifts`]. Otherwise a silent unit measures
+        // [`ElementLevels::measure`]. Otherwise a silent unit measures
         // nothing, and takes what was in force before it.
         let mut wasted = [None; crate::format::MAX_CHANNELS];
         for (channel, slot) in wasted.iter_mut().enumerate().take(channels) {
@@ -1976,13 +1976,10 @@ impl Encoder {
     ///
     /// The units are independent of one another but for one thing, the shift
     /// a silent unit inherits from the unit before it, which is a pass of its
-    /// own and takes no time at all. Then the second pass takes the dead bits and the cascade off, unit
-    /// after unit on this thread, copying each into `prepared` — which holds
-    /// the channels as they stand before the matrices, and is what the
-    /// matrices are suggested and judged on, a destination a thread. Only
-    /// applying the decided matrices goes across the pool by units, in runs.
-    /// All of it once: this used to gather the interval for the matrices a
-    /// second time, with the cascade taken off twice.
+    /// own. When planning has already checked the exact stored planes,
+    /// reuse them. Otherwise remove the dead bits and undo the cascade
+    /// here. Either path certifies each early substream from the planes
+    /// before the coding matrices are chosen and applied.
     fn prepare(&mut self, held: &[Held], taken_in: TakenIn) {
         let width = self.coded.frame_size;
         let channels = self.channels;
@@ -2019,13 +2016,8 @@ impl Encoder {
         }
         self.output_shift[..channels].copy_from_slice(&previous);
 
-        // Pass two: the dead bits off, the cascade off, and what an early
-        // substream then puts out certified — and each unit into `prepared`
-        // while it is still in the cache. On this thread, unit after unit:
-        // it is a few dead bits and a cascade a sample, and it was the pass
-        // that woke the pool after the interval had been read, which cost
-        // three times what doing it here does. The matrices further down
-        // wake it with work that is worth waking for.
+        // Intake still computes the check over the original elements.
+        // Once measured, the input can give way to the checked planes.
         let reused = !stored.is_empty();
         if reused {
             debug_assert_eq!(stored.len(), scratch.len());
@@ -2483,7 +2475,7 @@ impl Encoder {
                 shifts.iter().enumerate().all(|(channel, shift)| {
                     let output = order.get(channel).map_or(channel, |o| usize::from(*o));
                     let peak = peaks.get(output).copied().unwrap_or(0.0);
-                    peak + f64::from(*shift + 1).exp2() + FOLD_MARGIN < FULL_SCALE
+                    fits_peak(peak, *shift)
                 })
             };
             let tries: Vec<Option<u8>> = std::iter::once(None)
@@ -3083,11 +3075,89 @@ struct Deferred {
     dynamic_range: [Option<DynamicRange>; MAX_SUBSTREAMS],
 }
 
+/// Measure the elements once, even if a common shift has to be tried.
+/// These statistics are over the original samples, before the permutation.
+#[derive(Default)]
+struct ElementLevels {
+    bits: [u32; crate::format::MAX_CHANNELS],
+    peaks: [u32; crate::format::MAX_CHANNELS],
+    energy: [f64; crate::format::MAX_CHANNELS],
+    frames: usize,
+}
+
+impl ElementLevels {
+    fn measure(units: &[Held], channels: usize) -> Self {
+        let mut levels = Self::default();
+        for unit in units {
+            levels.frames += unit.frames;
+            for frame in unit.samples.chunks_exact(channels).take(unit.frames) {
+                for (i, &sample) in frame.iter().enumerate() {
+                    let magnitude = sample.unsigned_abs();
+                    levels.bits[i] |= magnitude;
+                    levels.peaks[i] = levels.peaks[i].max(magnitude);
+                    let x = f64::from(sample);
+                    levels.energy[i] += x * x;
+                }
+            }
+        }
+        levels
+    }
+
+    fn shifts(&self, channels: usize) -> Vec<u8> {
+        self.bits[..channels]
+            .iter()
+            .map(|&bits| {
+                if bits == 0 {
+                    0
+                } else {
+                    (bits.trailing_zeros() as u8).min(crate::frame::MAX_OUTPUT_SHIFT)
+                }
+            })
+            .collect()
+    }
+
+    fn loudness(&self, i: usize, shift: u8) -> f64 {
+        // Only zero bits are discarded. Scaling by a power of two commutes
+        // exactly with each addition in this range, including rounded sums.
+        let sum = self.energy[i] / f64::from(1u32 << (2 * shift));
+        (sum / self.frames.max(1) as f64).sqrt().max(1.0).log2()
+    }
+
+    /// The peak is used only to test headroom. The absolute products in
+    /// source order bound the original dot product, including rounding.
+    /// If even the largest shift fits, all trials have the same answer.
+    fn peak_for_shifts(&self, row: &[f64], units: &[Held], elements: usize) -> f64 {
+        let bound: f64 = row
+            .iter()
+            .zip(&self.peaks[..elements])
+            .map(|(gain, &peak)| gain.abs() * f64::from(peak))
+            .sum();
+        if fits_peak(bound, crate::frame::MAX_OUTPUT_SHIFT) {
+            return bound;
+        }
+        let mut peak = 0.0f64;
+        for unit in units {
+            for frame in unit.samples.chunks_exact(elements).take(unit.frames) {
+                let value: f64 = row
+                    .iter()
+                    .zip(frame)
+                    .map(|(gain, sample)| gain * f64::from(*sample))
+                    .sum();
+                peak = peak.max(value.abs());
+            }
+        }
+        peak
+    }
+}
+
+fn fits_peak(peak: f64, shift: u8) -> bool {
+    peak + f64::from(shift + 1).exp2() + FOLD_MARGIN < FULL_SCALE
+}
+
 impl Planning {
     /// Decide an interval.
     fn plan(mut self, held: &[Held]) -> Self {
         let start = std::time::Instant::now();
-        self.settle_the_shifts(held);
         self.build_the_presentations(held);
         // Only where there are no folds to build. Building them is about as
         // long as the preparing and the trials beside it — on thirty seconds
@@ -3121,43 +3191,6 @@ impl Planning {
         self.taken_in = into;
     }
 
-    /// The shifts this interval will hold, or none where it holds none.
-    ///
-    /// The smallest any of its units offers, per channel, because a shift is
-    /// only free if every unit really has those bits — take one unit's four
-    /// and a later unit with two loses two of the programme.
-    fn settle_the_shifts(&mut self, held: &[Held]) {
-        self.interval_shift = None;
-        if self.wants.is_empty() {
-            return;
-        }
-        let mut shifts = vec![crate::frame::MAX_OUTPUT_SHIFT; self.channels];
-        let mut said = vec![false; self.channels];
-        for unit in held {
-            for (channel, shift) in shifts.iter_mut().enumerate() {
-                let mut bits = 0u32;
-                for frame in 0..unit.frames {
-                    let sample = unit.samples[frame * self.channels + channel];
-                    if sample != 0 {
-                        bits |= sample.unsigned_abs();
-                    }
-                }
-                if bits != 0 {
-                    said[channel] = true;
-                    *shift = (*shift)
-                        .min((bits.trailing_zeros() as u8).min(crate::frame::MAX_OUTPUT_SHIFT));
-                }
-            }
-        }
-        // A channel that is silent all interval has nothing to say about it.
-        for (channel, shift) in shifts.iter_mut().enumerate() {
-            if !said[channel] {
-                *shift = 0;
-            }
-        }
-        self.interval_shift = Some(shifts);
-    }
-
     /// Build the arrangement and the rows each substream declares.
     ///
     /// 🔴 In the units the shifts make. A channel shifted down by three and one
@@ -3178,9 +3211,9 @@ impl Planning {
             return;
         }
         self.stats.folds_asked += 1;
-        let Some(shifts) = self.interval_shift.clone() else {
-            return;
-        };
+        let levels = ElementLevels::measure(units, self.channels);
+        let shifts = levels.shifts(self.channels);
+        self.interval_shift = Some(shifts.clone());
 
         // 🔴 Per channel first, and a common shift if that cannot be written.
         //
@@ -3198,18 +3231,20 @@ impl Planning {
         // programme with one unrounded channel among rounded ones ends up
         // paying until the shifts are stated per substream.
         let mut stored = std::mem::take(&mut self.taken_in.stored);
-        let result = self.try_to_build(units, &shifts, &mut stored).or_else(|_| {
-            let least = shifts
-                .iter()
-                .take(self.channels)
-                .copied()
-                .min()
-                .unwrap_or(0);
-            let common = vec![least; shifts.len()];
-            let built = self.try_to_build(units, &common, &mut stored)?;
-            self.interval_shift = Some(common);
-            Ok(built)
-        });
+        let result = self
+            .try_to_build(units, &shifts, &levels, &mut stored)
+            .or_else(|_| {
+                let least = shifts
+                    .iter()
+                    .take(self.channels)
+                    .copied()
+                    .min()
+                    .unwrap_or(0);
+                let common = vec![least; shifts.len()];
+                let built = self.try_to_build(units, &common, &levels, &mut stored)?;
+                self.interval_shift = Some(common);
+                Ok(built)
+            });
         // The fit uses source order and depth. The actual intake may
         // additionally reorder 7.1 or promote narrow PCM to 24 bits.
         if result.is_err()
@@ -3282,6 +3317,7 @@ impl Planning {
         &self,
         units: &[Held],
         shifts: &[u8],
+        levels: &ElementLevels,
         stored: &mut Vec<i32>,
     ) -> Result<Built, Refusal> {
         let elements = self.channels;
@@ -3308,21 +3344,7 @@ impl Planning {
         // How loud each element is over the interval, as bits: what a channel
         // holding it raw costs, and half of what decides where it goes.
         let loudness: Vec<f64> = (0..elements)
-            .map(|element| {
-                let mut sum = 0.0f64;
-                let mut count = 0usize;
-                for unit in units {
-                    for frame in 0..unit.frames {
-                        let sample = f64::from(
-                            unit.samples[frame * self.channels + element]
-                                >> shifts.get(element).copied().unwrap_or(0),
-                        );
-                        sum += sample * sample;
-                        count += 1;
-                    }
-                }
-                (sum / count.max(1) as f64).sqrt().max(1.0).log2()
-            })
+            .map(|i| levels.loudness(i, shifts[i]))
             .collect();
 
         // Which element goes in which internal channel — see
@@ -3427,20 +3449,7 @@ impl Planning {
         let rows: Vec<&Vec<f64>> = early.iter().flat_map(|p| p.rows.iter()).collect();
         let mut loudest = self
             .threads
-            .map(&rows, |row| {
-                let mut peak = 0.0f64;
-                for unit in units {
-                    for frame in unit.samples.chunks_exact(elements).take(unit.frames) {
-                        let value: f64 = row
-                            .iter()
-                            .zip(frame)
-                            .map(|(gain, sample)| gain * f64::from(*sample))
-                            .sum();
-                        peak = peak.max(value.abs());
-                    }
-                }
-                peak
-            })
+            .map(&rows, |row| levels.peak_for_shifts(row, units, elements))
             .into_iter();
         let peaks: Vec<Vec<f64>> = early
             .iter()
@@ -5102,6 +5111,67 @@ mod front_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn one_pass_levels_preserve_shifted_energy_and_headroom_decisions() {
+        let mut noise = Noise(0x108753aa);
+        let channels = 16;
+        let mut input = units(&mut noise, channels, 40, 24);
+        for unit in &mut input {
+            for frame in unit.samples.chunks_exact_mut(channels) {
+                for (i, x) in frame.iter_mut().enumerate() {
+                    *x &= !((1 << (i % 8)) - 1);
+                }
+                frame[0] = 0;
+            }
+        }
+        let levels = ElementLevels::measure(&input, channels);
+        let shifts = levels.shifts(channels);
+        assert_eq!(shifts[0], 0);
+        for (i, &max) in shifts.iter().enumerate() {
+            for shift in 0..=max {
+                let mut sum = 0.0;
+                for u in &input {
+                    for frame in u.samples.chunks_exact(channels).take(u.frames) {
+                        let x = f64::from(frame[i] >> shift);
+                        sum += x * x;
+                    }
+                }
+                let bits = (sum / levels.frames as f64).sqrt().max(1.0).log2();
+                assert_eq!(levels.loudness(i, shift).to_bits(), bits.to_bits());
+            }
+        }
+        let mut row = vec![0.0; channels];
+        for scale in [0.01, 0.5, 1.0, 2.0] {
+            row[1] = scale;
+            row[2] = -scale;
+            let peak = levels.peak_for_shifts(&row, &input, channels);
+            let mut exact = 0f64;
+            for u in &input {
+                for frame in u.samples.chunks_exact(channels).take(u.frames) {
+                    exact = exact
+                        .max((scale * f64::from(frame[1]) - scale * f64::from(frame[2])).abs());
+                }
+            }
+            for shift in 0..=crate::frame::MAX_OUTPUT_SHIFT {
+                assert_eq!(fits_peak(peak, shift), fits_peak(exact, shift));
+            }
+        }
+    }
+
+    #[test]
+    fn headroom_bound_falls_back_when_large_terms_cancel() {
+        let input = [Held {
+            samples: vec![8_000_000, -8_000_000, 8_000_000, 368_400],
+            frames: 2,
+            ..Held::default()
+        }];
+        let levels = ElementLevels::measure(&input, 2);
+        let peak = levels.peak_for_shifts(&[1.0, 1.0], &input, 2);
+        assert_eq!(peak, 8_368_400.0);
+        assert!(fits_peak(peak, 0));
+        assert!(!fits_peak(peak, crate::frame::MAX_OUTPUT_SHIFT));
     }
 
     #[test]

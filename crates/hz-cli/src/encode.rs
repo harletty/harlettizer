@@ -2003,11 +2003,9 @@ struct Loudness {
     widths: Vec<usize>,
     /// The narrow presentations' rows over the elements, the latest the
     /// stream was handed, where it carries folds; empty where it does not.
-    /// Refilled in place, so that restating the folds allocates nothing once
-    /// the rows exist.
-    folds: Vec<Vec<Vec<f64>>>,
-    /// One frame of the fold being measured, reused.
-    folded: Vec<f64>,
+    /// Keep only nonzero sources in their original order. Each row
+    /// retains its capacity between position updates.
+    folds: Vec<Vec<Vec<(usize, f64)>>>,
 }
 
 impl Loudness {
@@ -2019,7 +2017,6 @@ impl Loudness {
                 .collect(),
             widths: widths.to_vec(),
             folds: Vec::new(),
-            folded: Vec::new(),
         }
     }
 
@@ -2030,7 +2027,11 @@ impl Loudness {
         let narrow = presentations.len().saturating_sub(1);
         self.folds.resize_with(narrow, Vec::new);
         for (into, presentation) in self.folds.iter_mut().zip(presentations) {
-            into.clone_from(&presentation.rows);
+            into.resize_with(presentation.rows.len(), Vec::new);
+            for (sparse, row) in into.iter_mut().zip(&presentation.rows) {
+                sparse.clear();
+                sparse.extend(row.iter().copied().enumerate().filter(|&(_, g)| g != 0.0));
+            }
         }
     }
 
@@ -2070,33 +2071,47 @@ impl Loudness {
         if frames == 0 {
             return;
         }
+        let mut powers = [0.0; hz_mlp::format::MAX_SUBSTREAMS];
+        if !self.folds.is_empty() {
+            // Transpose once for all folds. Each lane accumulates the same
+            // sources in order. Reduce power in frame then channel order.
+            const LANES: usize = 8;
+            let mut samples = [[0.0; LANES]; hz_mlp::MAX_CHANNELS];
+            let mut outputs = [[0.0; LANES]; hz_mlp::MAX_CHANNELS];
+            for group in unit[..frames * elements].chunks(LANES * elements) {
+                for (lane, frame) in group.chunks_exact(elements).enumerate() {
+                    for (dst, &x) in samples.iter_mut().zip(frame) {
+                        dst[lane] = f64::from(x);
+                    }
+                }
+                for (power, rows) in powers.iter_mut().zip(&self.folds) {
+                    for (out, row) in outputs.iter_mut().zip(rows) {
+                        let mut sums = [0.0; LANES];
+                        for &(channel, gain) in row {
+                            for (sum, &x) in sums.iter_mut().zip(&samples[channel]) {
+                                *sum += gain * x;
+                            }
+                        }
+                        *out = sums;
+                    }
+                    for lane in 0..group.len() / elements {
+                        for out in &outputs[..rows.len()] {
+                            let value = out[lane] / FULL_SCALE;
+                            *power += value * value;
+                        }
+                    }
+                }
+            }
+        }
         for (substream, width) in self.widths.iter().enumerate() {
             let width = (*width).min(elements);
             if width == 0 {
                 continue;
             }
-            let mut power = 0.0f64;
+            let mut power = powers[substream];
             let curve = match self.folds.get(substream) {
-                Some(rows) if !rows.is_empty() => {
-                    self.folded.resize(rows.len(), 0.0);
-                    for frame in unit.chunks_exact(elements).take(frames) {
-                        self.folded.fill(0.0);
-                        for (out, row) in self.folded.iter_mut().zip(rows) {
-                            for (gain, sample) in row.iter().zip(frame) {
-                                *out += gain * f64::from(*sample);
-                            }
-                        }
-                        for value in &self.folded {
-                            let value = value / FULL_SCALE;
-                            power += value * value;
-                        }
-                    }
-                    if rows.len() == 2 {
-                        hz_analysis::drc::STEREO
-                    } else {
-                        hz_analysis::drc::WIDE
-                    }
-                }
+                Some(rows) if rows.len() == 2 => hz_analysis::drc::STEREO,
+                Some(rows) if !rows.is_empty() => hz_analysis::drc::WIDE,
                 _ => {
                     for frame in 0..frames {
                         for channel in 0..width {
@@ -3132,6 +3147,54 @@ mod tests {
             }
         }
         assert!(reached >= 3, "the centre reached a channel of every fold");
+    }
+
+    #[test]
+    fn batched_levels_match_the_dense_mix_after_movement_and_on_short_tails() {
+        let mut meter = Loudness::new(&[2, 6, 8, 16], 1200.0);
+        let mut reference = hz_analysis::drc::Level::new(1200.0);
+        let samples: Vec<i32> = (0..640i32)
+            .map(|i| (i * 93187 % 15485863) - 8000000)
+            .collect();
+        for frames in (1..=40).cycle().take(240) {
+            let rows: Vec<Vec<f64>> = (0..2)
+                .map(|r| {
+                    (0..16)
+                        .map(|c| {
+                            if (r + c + frames) % 3 == 0 {
+                                0.0
+                            } else {
+                                ((r + c + frames) as f64).sin()
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let stereo = Presentation { channels: 2, rows };
+            let full = Presentation {
+                channels: 16,
+                rows: Vec::new(),
+            };
+            let mut power = 0.0;
+            for frame in samples.chunks_exact(16).take(frames) {
+                for row in &stereo.rows {
+                    let mut sum = 0.0;
+                    for (g, &x) in row.iter().zip(frame) {
+                        sum += g * f64::from(x);
+                    }
+                    power += (sum / FULL_SCALE) * (sum / FULL_SCALE);
+                }
+            }
+            meter.fold(&[stereo, full]);
+            let mut gains = [None; hz_mlp::format::MAX_SUBSTREAMS];
+            meter.measure(&samples, 16, frames, &mut gains);
+            let level = reference.feed(power / frames as f64);
+            assert_eq!(meter.detectors[0].level_db().to_bits(), level.to_bits());
+            assert_eq!(
+                gains[0].unwrap().to_bits(),
+                hz_analysis::drc::STEREO.gain_db(level).to_bits()
+            );
+        }
     }
 
     /// With folds, a narrow presentation's word answers to the fold's level
