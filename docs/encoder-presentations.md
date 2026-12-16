@@ -38,12 +38,21 @@
    selection. Keep the feedback, lag sums and reflection coefficients in
    the same arithmetic order as before.
 
+8. **Overlap on the host** (`cd7b895`). When device acceleration and
+   the parallel worker pool are available, use one task to plan the new
+   interval and another to write the previous result before collecting
+   the next one. This order keeps slot release separate from verification
+   inside the block search pool. The caller prepares and submits the
+   pending interval. The scoped join replaces three OS thread creations
+   per interval and preserves the existing queue limit.
+
 ## Protocol
 
 The reference was `807a961`. All stages were cumulative, built
 with `cargo build --release --locked -p hz-cli --features hip,opus`
 and `HZ_ARCH=gfx1201`. Each binary ran with the CPU default and with
 `--gpu hip`. Changes five through seven modify device code.
+Step eight changes only host scheduling for the accelerated path.
 The shared kernels were tested on HIP. CUDA was unavailable.
 
 - N used a 12-element native master, 2,880,137 frames at 48 kHz, including
@@ -61,7 +70,55 @@ The shared kernels were tested on HIP. CUDA was unavailable.
   The numbers below are median elapsed seconds. The totals add the two
   input medians. A saving is one minus the new time divided by the old time.
 
-## Seven-step result
+## Eight-step result
+
+The reference and steps seven and eight ran nine times per input and
+backend at full effort, rotating the starting build after every pass.
+The host was busy during two passes on N with HIP. All runs are included.
+The longest took 3.548 s at baseline, 1.868 s with seven changes and
+1.665 s with eight.
+
+| Engine and input | Reference | Seven changes | Eight changes |
+|---|---:|---:|---:|
+| CPU N | 1.42245 | 1.21658 | 1.22004 |
+| CPU C | 1.04549 | 0.89828 | 0.89622 |
+| HIP N | 0.72459 | 0.49474 | 0.46177 |
+| HIP C | 0.64597 | 0.47829 | 0.44899 |
+
+| Cumulative build | CPU elapsed | CPU saving vs previous | HIP elapsed | HIP saving vs previous |
+|---|---:|---:|---:|---:|
+| Base `807a961` | 2.46794 s | — | 1.37056 s | — |
+| Seven changes | 2.11486 s | 14.31% | 0.97303 s | 29.00% |
+| Eight changes | 2.11626 s | -0.07% | 0.91076 s | 6.40% |
+
+Overall elapsed time fell **14.25% on CPU and 33.55% with HIP**.
+Throughput rose 16.6% and 50.5%, respectively. Step eight left
+the CPU-only path unchanged. Its measured time differed by 1.4 ms.
+With HIP, median host CPU time summed over both inputs fell from
+3.2006 to 2.9315 s across threads, a saving of 8.41%.
+
+### Longer HIP runs
+
+Six alternating pairs per effort on N extended to 5,760,137 frames.
+Both eight-step files matched the corresponding baseline CPU output.
+
+| Effort | Seven changes | Eight changes | Time saved |
+|---|---:|---:|---:|
+| Full | 0.767386 s | 0.705409 s | 8.08% |
+| Fast | 0.734357 s | 0.656962 s | 10.54% |
+
+### Device timeline
+
+In a separate ROCm trace of N per version, both builds submitted 49
+batches. The median time between completion event submissions fell from
+7.00 to 5.43 ms. The union of kernel execution intervals covered 88.33%
+of the time between the first encoder kernel start and the last finish
+before the change and 94.48% after it. This measures gaps between
+kernels. It gives no information about compute unit occupancy.
+Blocking event waits rose from 3.6 to 13.3 ms as the CPU got further
+ahead of the device.
+
+## Earlier seven-step series
 
 The reference and steps six and seven ran nine times each per input
 and backend. Each pass rotated the first build. Compare medians within
@@ -202,9 +259,9 @@ and 4.30% and 5.31% with HIP (six runs per cell in each series).
 
 Separate file runs compared **all bytes** with `cmp` against the matching
 CPU reference. Both inputs ran at full effort and again with `--fast`, on
-CPU and HIP for each of the seven changes. All 56 candidate comparisons
+CPU and HIP for each of the eight changes. All 64 candidate comparisons
 matched across the series. The last series also repeated all eight
-checks for step six and the four baseline HIP comparisons.
+checks for step seven and the four baseline HIP comparisons.
 Fast and full have independent references.
 
 | Input | Full bytes | Fast bytes |
@@ -216,7 +273,7 @@ The two longer HIP encodes matched the baseline CPU build across
 81,186,488 bytes at full effort and 81,201,394 bytes with `--fast`.
 An overlay test used 13 mono 24-bit WAVs at 48 kHz, one trailing source
 and 480,137 frames. The installed CPU and verified HIP encodes matched
-the previous six-step CPU build across all 4,558,740 bytes.
+the previous seven-step CPU build across all 4,558,740 bytes.
 
 The release `hz-mlp` and `hz-cli` suites with HIP and Opus passed
 264 tests including the hardware checks. The new tests cover pivot
