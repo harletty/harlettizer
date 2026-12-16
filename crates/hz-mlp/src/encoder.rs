@@ -437,6 +437,9 @@ struct TakenIn {
     /// chunk a thread can own. A short unit's tail is zero, which is the
     /// silence the format says it carries.
     scratch: Vec<i32>,
+    /// Same layout as scratch. Nonempty only if the accepted plan already
+    /// computed the exact samples that the preparation pass would store.
+    stored: Vec<i32>,
     measured: Vec<Measured>,
     /// The largest magnitude of any sample that went in, in the codec's
     /// twenty-four bits.
@@ -536,6 +539,28 @@ impl Intake<'_> {
             };
         }
         Measured { check, wasted }
+    }
+}
+
+/// Undo a cascade on a unit of contiguous channel planes. Accumulate a
+/// whole plane at a time so zero coefficients cost one test per unit.
+/// Shift only after the complete sum, exactly as in arrange::unapply_within.
+fn unapply_steps(chunk: &mut [i32], width: usize, steps: &[Primitive]) {
+    for step in steps.iter().rev() {
+        let mut sums = [0i64; crate::format::MAX_BLOCK];
+        let sums = &mut sums[..width];
+        for (ch, plane) in chunk.chunks_exact(width).enumerate() {
+            let gain = i64::from(step.coefficients[ch]);
+            if ch != step.dest && gain != 0 {
+                for (sum, &sample) in sums.iter_mut().zip(plane) {
+                    *sum += gain * i64::from(sample);
+                }
+            }
+        }
+        let start = step.dest * width;
+        for (out, sum) in chunk[start..start + width].iter_mut().zip(sums) {
+            *out -= (*sum >> matrix::FRACTION) as i32;
+        }
     }
 }
 
@@ -1655,6 +1680,7 @@ impl Encoder {
             // and shifts that are not the ones in force.
             let mut buffers = planning.taken_in;
             buffers.ready = false;
+            buffers.stored.clear();
             buffers
         };
         // Taken in here where the plan did not, unit after unit on this
@@ -1973,6 +1999,7 @@ impl Encoder {
         let stride = channels * width;
         let TakenIn {
             mut scratch,
+            mut stored,
             measured,
             widest,
             ..
@@ -1999,11 +2026,17 @@ impl Encoder {
         // that woke the pool after the interval had been read, which cost
         // three times what doing it here does. The matrices further down
         // wake it with work that is worth waking for.
+        let reused = !stored.is_empty();
+        if reused {
+            debug_assert_eq!(stored.len(), scratch.len());
+            std::mem::swap(&mut scratch, &mut stored);
+            stored.clear();
+        }
         let mut planes = std::mem::take(&mut self.prepared);
         for (index, chunk) in scratch.chunks_mut(stride).enumerate() {
             self.prepared_checks[index] = self.unit_stored(
                 chunk,
-                &self.prepared_shifts[index * channels..(index + 1) * channels],
+                (!reused).then(|| &self.prepared_shifts[index * channels..(index + 1) * channels]),
                 held[index].frames,
                 self.prepared_checks[index],
             );
@@ -2061,6 +2094,7 @@ impl Encoder {
         // Back for the interval after next to be taken into.
         self.unit_scratch = TakenIn {
             scratch,
+            stored,
             measured,
             widest,
             ready: false,
@@ -2218,25 +2252,27 @@ impl Encoder {
     fn unit_stored(
         &self,
         chunk: &mut [i32],
-        shifts: &[u8],
+        shifts: Option<&[u8]>,
         frames: usize,
         mut check: [u32; MAX_SUBSTREAMS],
     ) -> [u32; MAX_SUBSTREAMS] {
         let width = self.coded.frame_size;
-        for (channel, shift) in shifts.iter().enumerate() {
-            if *shift > 0 {
-                for sample in &mut chunk[channel * width..(channel + 1) * width] {
-                    *sample >>= shift;
+        if let Some(shifts) = shifts {
+            for (plane, &shift) in chunk.chunks_exact_mut(width).zip(shifts) {
+                if shift > 0 {
+                    for sample in plane {
+                        *sample >>= shift;
+                    }
                 }
             }
+            unapply_steps(chunk, width, &self.arrangement);
         }
-        if self.arrangement.is_empty() && self.presentations.iter().all(Vec::is_empty) {
+        if self.presentations.iter().all(Vec::is_empty) {
             return check;
         }
-        let mut planes: Vec<&mut [i32]> = chunk.chunks_mut(width).collect();
-        for step in self.arrangement.iter().rev() {
-            crate::arrange::unapply_within(step, &mut planes, width);
-        }
+        let mut chunks = chunk.chunks_exact(width);
+        let planes: [&[i32]; crate::format::MAX_CHANNELS] =
+            std::array::from_fn(|_| chunks.next().unwrap_or_default());
         let early = self.coded.substreams.saturating_sub(1);
         for (substream, slot) in check.iter_mut().enumerate().take(early) {
             if let Some(rows) = self.presentations.get(substream)
@@ -3161,22 +3197,33 @@ impl Planning {
         // channel — which costs the dead bits the others had, and is what a
         // programme with one unrounded channel among rounded ones ends up
         // paying until the shifts are stated per substream.
-        if let Ok(built) = self.try_to_build(units, &shifts) {
-            self.take_what_was_built(built);
-            return;
+        let mut stored = std::mem::take(&mut self.taken_in.stored);
+        let result = self.try_to_build(units, &shifts, &mut stored).or_else(|_| {
+            let least = shifts
+                .iter()
+                .take(self.channels)
+                .copied()
+                .min()
+                .unwrap_or(0);
+            let common = vec![least; shifts.len()];
+            let built = self.try_to_build(units, &common, &mut stored)?;
+            self.interval_shift = Some(common);
+            Ok(built)
+        });
+        // The fit uses source order and depth. The actual intake may
+        // additionally reorder 7.1 or promote narrow PCM to 24 bits.
+        if result.is_err()
+            || self.shift != 0
+            || self.coded.order[..self.channels]
+                .iter()
+                .copied()
+                .ne(0..self.channels)
+        {
+            stored.clear();
         }
-        let least = shifts
-            .iter()
-            .take(self.channels)
-            .copied()
-            .min()
-            .unwrap_or(0);
-        let common = vec![least; shifts.len()];
-        match self.try_to_build(units, &common) {
-            Ok(built) => {
-                self.interval_shift = Some(common);
-                self.take_what_was_built(built);
-            }
+        self.taken_in.stored = stored;
+        match result {
+            Ok(built) => self.take_what_was_built(built),
             Err(Refusal::OverTheDomain) => self.stats.folds_over_the_domain += 1,
             Err(Refusal::Unwritable) => {}
         }
@@ -3231,7 +3278,12 @@ impl Planning {
     /// destination's own shift is the other half of the ratio and belongs to
     /// whichever internal channel ends up computing the row, which the
     /// factorisation decides, so it goes in there.
-    fn try_to_build(&self, units: &[Held], shifts: &[u8]) -> Result<Built, Refusal> {
+    fn try_to_build(
+        &self,
+        units: &[Held],
+        shifts: &[u8],
+        stored: &mut Vec<i32>,
+    ) -> Result<Built, Refusal> {
         let elements = self.channels;
         let scaled: Vec<crate::hierarchy::Presentation> = self
             .wants
@@ -3361,7 +3413,7 @@ impl Planning {
         // magnitudes, which assumes every element peaks at once and in step:
         // measured at 3.16x full scale on a programme whose cascade fits with
         // room to spare. The encoder is holding the samples; it can just look.
-        if !self.the_cascade_fits(units, shifts, &element_of, &cascade.steps) {
+        if !self.the_cascade_fits(units, shifts, &element_of, &cascade.steps, stored) {
             if fold_log {
                 eprintln!("fold: the cascade does not fit the codec's domain");
             }
@@ -3407,8 +3459,7 @@ impl Planning {
         };
         let (steps, (rows, assignment, stated)) = self.decorrelate(
             units,
-            shifts,
-            &element_of,
+            stored,
             cascade.steps,
             cascade.held,
             &internal,
@@ -3437,34 +3488,45 @@ impl Planning {
         shifts: &[u8],
         element_of: &[usize],
         steps: &[Primitive],
+        stored: &mut Vec<i32>,
     ) -> bool {
         let width = self.coded.frame_size;
-        // Each unit on its own: nothing carries from one to the next, and the
-        // answer is whether every one of them fits, which no order changes.
-        let fits = |unit: &Held| {
-            let mut scratch: Vec<Vec<i32>> = vec![vec![0; width]; self.channels];
-            for (channel, plane) in scratch.iter_mut().enumerate() {
-                let element = element_of.get(channel).copied().unwrap_or(channel);
-                let shift = shifts.get(element).copied().unwrap_or(0);
-                for (frame, slot) in plane.iter_mut().enumerate().take(width) {
-                    let sample = if frame < unit.frames {
-                        unit.samples[frame * self.channels + element]
-                    } else {
-                        0
-                    };
-                    *slot = sample >> shift;
+        stored.resize(units.len() * self.channels * width, 0);
+        self.transform_units(stored, steps, |index, chunk| {
+            let unit = &units[index];
+            for (plane, &element) in chunk.chunks_exact_mut(width).zip(element_of) {
+                let shift = shifts[element];
+                for (frame, slot) in plane[..unit.frames].iter_mut().enumerate() {
+                    *slot = unit.samples[frame * self.channels + element] >> shift;
                 }
+                plane[unit.frames..].fill(0);
             }
-            for step in steps.iter().rev() {
-                crate::arrange::unapply_within(step, &mut scratch, width);
-            }
-            !scratch.iter().any(|plane| {
-                plane
-                    .iter()
-                    .any(|sample| !(-DOMAIN..DOMAIN).contains(sample))
-            })
+        })
+    }
+
+    /// The second call starts from the checked planes and applies only
+    /// the extra decorrelation steps. A failed trial is never published.
+    fn transform_units(
+        &self,
+        stored: &mut [i32],
+        steps: &[Primitive],
+        init: impl Fn(usize, &mut [i32]) + Sync,
+    ) -> bool {
+        let width = self.coded.frame_size;
+        let stride = self.channels * width;
+        let fits = |(index, chunk): (usize, &mut [i32])| {
+            init(index, chunk);
+            unapply_steps(chunk, width, steps);
+            chunk
+                .iter()
+                .all(|sample| (-DOMAIN..DOMAIN).contains(sample))
         };
-        self.threads.map(units, fits).into_iter().all(|fit| fit)
+        #[cfg(feature = "parallel")]
+        if let Some(pool) = &self.threads.0 {
+            use rayon::prelude::*;
+            return pool.install(|| stored.par_chunks_exact_mut(stride).enumerate().all(fits));
+        }
+        stored.chunks_exact_mut(stride).enumerate().all(fits)
     }
 
     /// Take out of each early channel what the channels below it predict of
@@ -3532,8 +3594,7 @@ impl Planning {
     fn decorrelate(
         &self,
         units: &[Held],
-        shifts: &[u8],
-        element_of: &[usize],
+        stored: &mut Vec<i32>,
         steps: Vec<Primitive>,
         held: Vec<Vec<f64>>,
         internal: &[crate::hierarchy::Presentation],
@@ -3557,36 +3618,16 @@ impl Planning {
         // the same to the bit — and there are thirty-six of them, where the
         // loop was one thread and the longest thing a fold's building did.
         let width = self.coded.frame_size;
-        let stored: Vec<Vec<Vec<i32>>> = self.threads.map(units, |unit| {
-            let mut scratch: Vec<Vec<i32>> = vec![vec![0; width]; self.channels];
-            for (channel, plane) in scratch.iter_mut().enumerate() {
-                let element = element_of.get(channel).copied().unwrap_or(channel);
-                let shift = shifts.get(element).copied().unwrap_or(0);
-                for (frame, slot) in plane.iter_mut().enumerate() {
-                    *slot = if frame < unit.frames {
-                        unit.samples[frame * self.channels + element] >> shift
-                    } else {
-                        0
-                    };
-                }
-            }
-            for step in steps.iter().rev() {
-                crate::arrange::unapply_within(step, &mut scratch, width);
-            }
-            scratch.truncate(upto);
-            for plane in &mut scratch {
-                plane.truncate(unit.frames);
-            }
-            scratch
-        });
+        let stride = width * self.channels;
         let samples: usize = units.iter().map(|unit| unit.frames).sum();
         let pairs: Vec<(usize, usize)> = (0..upto)
             .flat_map(|i| (0..=i).map(move |j| (i, j)))
             .collect();
         let sums = self.threads.map(&pairs, |&(i, j)| {
             let mut sum = 0.0f64;
-            for unit in &stored {
-                for (a, b) in unit[i].iter().zip(&unit[j]) {
+            for (chunk, unit) in stored.chunks_exact(stride).zip(units) {
+                let plane = |c: usize| &chunk[c * width..c * width + unit.frames];
+                for (a, b) in plane(i).iter().zip(plane(j)) {
                     sum += f64::from(*a) * f64::from(*b);
                 }
             }
@@ -3664,9 +3705,10 @@ impl Planning {
         // And whether the codec's domain holds what they leave, which is run
         // rather than reasoned about for the same reason the cascade's is.
         let count = decorrelating.len();
-        let mut candidate = decorrelating;
-        candidate.extend_from_slice(&steps);
-        if !self.the_cascade_fits(units, shifts, element_of, &candidate) {
+        if !self.transform_units(stored, &decorrelating, |_, _| {}) {
+            // Some units may already have changed. Recreate the original
+            // cascade during preparation on this rare fallback.
+            stored.clear();
             if fold_log {
                 eprintln!("fold: decorrelating {count} channels leaves them over the domain");
             }
@@ -3675,7 +3717,8 @@ impl Planning {
         if fold_log {
             eprintln!("fold: {count} channels decorrelated");
         }
-        (candidate, rows)
+        decorrelating.extend_from_slice(&steps);
+        (decorrelating, rows)
     }
 }
 
@@ -5059,6 +5102,44 @@ mod front_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn stored_cascades_match_separate_planes_including_the_short_tail() {
+        let mut noise = Noise(0x821a2bc3);
+        for channels in [12, 16] {
+            let plan = encoder(channels, SampleBits::TwentyFour).planning();
+            let width = plan.coded.frame_size;
+            let input = units(&mut noise, channels, width, 20);
+            let order: Vec<_> = (0..channels).rev().collect();
+            let shifts: Vec<_> = (0..channels).map(|c| (c % 5) as u8).collect();
+            let steps: Vec<_> = (0..4)
+                .map(|c| {
+                    let mut gains = vec![0.0; channels];
+                    gains[c] = 1.0;
+                    gains[(c + 1) % 4] = -0.75;
+                    gains[channels - 1] = 0.125;
+                    Primitive::rounded(c, &gains, matrix::FRACTION).unwrap()
+                })
+                .collect();
+            let mut stored = vec![i32::MAX; input.len() * width * channels];
+            assert!(plan.the_cascade_fits(&input, &shifts, &order, &steps[2..], &mut stored));
+            assert!(plan.transform_units(&mut stored, &steps[..2], |_, _| {}));
+            for (unit, chunk) in input.iter().zip(stored.chunks_exact(width * channels)) {
+                let mut expected = vec![vec![0; width]; channels];
+                for (plane, &e) in expected.iter_mut().zip(&order) {
+                    for (t, x) in plane.iter_mut().enumerate().take(unit.frames) {
+                        *x = unit.samples[t * channels + e] >> shifts[e];
+                    }
+                }
+                for step in steps.iter().rev() {
+                    crate::arrange::unapply_within(step, &mut expected, width);
+                }
+                assert!(expected.iter().flatten().eq(chunk));
+            }
+            stored[0] = DOMAIN;
+            assert!(!plan.transform_units(&mut stored, &[], |_, _| {}));
+        }
     }
 
     #[test]
