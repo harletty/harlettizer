@@ -1506,6 +1506,39 @@ impl Encoder {
         // it prepared, the one before that decided block by block, and the one
         // before that written. None reads what another changes — see
         // [`Planning`], [`IntervalDecider`] and [`Writer`].
+        // The device handles the block search. Reuse the matrix pool for
+        // planning and consuming its results while the caller prepares
+        // and submits the next interval. Write the previous interval before
+        // collecting the next one so a worker never has to wait on its
+        // own slot lock if verification enters the block-search pool.
+        #[cfg(all(hz_gpu, feature = "parallel"))]
+        if self.gpu.is_some()
+            && let Some(pool) = &self.threads.clone().0
+        {
+            let mut next = None;
+            let mut written = None;
+            let mut backed = None;
+            let front = pool.in_place_scope(|scope| {
+                scope.spawn(|_| next = Some(planning.plan(&held)));
+                if decided.is_some() || fronted.is_some() {
+                    scope.spawn(|_| {
+                        written = decided.map(|record| writer.write(record));
+                        backed = fronted.map(|front| back.decide(front));
+                    });
+                }
+                planned.map(|planned| self.decide(planned))
+            });
+            self.deferred = Some(Deferred {
+                held,
+                planning: next.expect("the planning stage finished"),
+                dynamic_range,
+            });
+            self.writer = Some(writer);
+            self.back = Some(back);
+            self.fronted = front;
+            self.decided = self.take_what_was_decided(backed);
+            return self.take_what_was_written(written);
+        }
         let (planning, front, backed, written, writer, back) = std::thread::scope(|scope| {
             let plan = scope.spawn(|| planning.plan(&held));
             let write = scope.spawn(move || {
