@@ -4900,6 +4900,43 @@ mod tests {
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_prices_across_codebook_widths_match_cpu() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        let mut cpu = Encoder::new(config()).unwrap();
+        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+        // Test both signs around the 8, 9 and 15/2 width transitions.
+        // Include constant rows to exercise carries at the maximum cost.
+        for shift in 0..=20 {
+            let step = 1i32 << shift;
+            for edge in [8 * step, 9 * step, 15 * step / 2] {
+                for delta in -2..=2 {
+                    let peak = (edge + delta).min(8_388_607);
+                    for sparse in [false, true] {
+                        let mut unit = [0i32; 80];
+                        for (i, pair) in unit.chunks_exact_mut(2).enumerate() {
+                            let value = if sparse && i % 9 != 0 { 0 } else { peak };
+                            pair[0] = value;
+                            pair[1] = !value;
+                        }
+                        reference.extend(cpu.push(&unit));
+                        actual.extend(gpu.push(&unit));
+                    }
+                }
+            }
+        }
+        reference.extend(cpu.finish(&[]));
+        actual.extend(gpu.finish(&[]));
+        assert!(reference == actual);
+    }
+
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
     fn gpu_entropy_boundaries_match_cpu() {
         let config = || Config {
             sample_rate: 48_000,

@@ -222,6 +222,32 @@ __device__ inline void consider(unsigned &best, unsigned cost, unsigned w,
   if (cost < (best & 1023))
     best = cost | (w << 10) | (book << 15);
 }
+// The first two books start at widths a and b, the third at c.
+// Relative to b = nbits(span / 8), a is b or b-1 and c is b or b+1.
+// Index the four width combinations by the four high residual bits.
+// At b=0 the lowest bit is the sign, needed for abs(x) at c=0.
+struct PriceTable {
+  unsigned long long sums[64]{};
+  constexpr PriceTable() {
+    for (unsigned i = 0; i < 64; ++i) {
+      unsigned top = i & 15, z = top >> 1;
+      unsigned u = (i & 32) ? top : z;
+      unsigned twice = (i & 16) ? z : top;
+      unsigned h = twice >> 1;
+      unsigned m = (twice + 1) >> 1, n = (h + 1) >> 1, p = (h + 2) >> 2;
+      // Subtract the fixed three bits for book 1. For valid inputs
+      // u <= 8 and z, m <= 7. The seven fields sum to at most
+      // 240, 80, 280, 120, 320, 200 and 120 over 40 samples.
+      unsigned a0 = u > 2 ? u - 2 : 0;
+      unsigned a1 = (u >> 1) > 2 ? (u >> 1) - 2 : 0;
+      unsigned low = a0 | (a1 << 8) | (z << 15) | ((z >> 1) << 24);
+      unsigned high =
+          (m + (m != 0)) | ((n + (n != 0)) << 9) | ((p + (p != 0)) << 17);
+      sums[i] = low | (static_cast<unsigned long long>(high) << 32);
+    }
+  }
+};
+__device__ const PriceTable prices{};
 template <int N = 40, int stride = 64>
 __device__ inline unsigned price(const int *row, int lo, int hi) {
   unsigned span = max(-lo, hi + 1) - 1;
@@ -233,24 +259,20 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
   // value to nearest by adding half a unit before the shift.
   unsigned a = nbits(span / 9), b = nbits(span >> 3);
   unsigned c = lo >= -7 && hi <= 7 ? 0 : nbits((2 * span + 1) / 15);
-  unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, c0 = 0, c1 = 0, c2 = 0;
+  static_assert(N <= 40);
+  unsigned offset = ((b - a) << 5) | ((c - b) << 4);
+  unsigned long long total = 0;
 #pragma unroll 4
   for (int k = 0; k < N; k++) {
     int x = row[k * stride];
     unsigned v = fold(x);
-    unsigned u = v >> a;
-    a0 += max(3u, 1 + u);
-    a1 += max(3u, 1 + (u >> 1));
-    unsigned z = v >> b;
-    b0 += z;
-    b1 += z >> 1;
-    unsigned h = v >> c;
-    unsigned m = c ? (v + ((1u << c) >> 1)) >> c : unsigned(abs(x));
-    unsigned n = (h + 1) >> 1, p = (h + 2) >> 2;
-    c0 += m + (m != 0);
-    c1 += n + (n != 0);
-    c2 += p + (p != 0);
+    unsigned top = (2 * v + unsigned(x < 0)) >> b;
+    total += prices.sums[offset + top];
   }
+  unsigned a0 = (total & 255) + 3 * N, a1 = ((total >> 8) & 127) + 3 * N;
+  unsigned b0 = (total >> 15) & 511, b1 = (total >> 24) & 127;
+  unsigned c0 = (total >> 32) & 511, c1 = (total >> 41) & 255;
+  unsigned c2 = (total >> 49) & 127;
   consider(best, a0 + a * N, a, 1);
   consider(best, a1 + (a + 1) * N, a + 1, 1);
   consider(best, b0 + (b + 2) * N, b, 2);
