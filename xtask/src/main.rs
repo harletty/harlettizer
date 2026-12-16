@@ -545,8 +545,16 @@ enum Command {
         /// the core (phase C2a), rather than the channels the core carries as
         /// their difference from it where that is cheaper, as the reference
         /// streams do.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "core_residual")]
         full_coded: bool,
+
+        /// With `--lossless`: which channels the core carries are coded as
+        /// their difference from it: `cheapest`, each channel of each frame
+        /// whichever way is smaller (the default); `always`, all of them on
+        /// every frame, as the reference streams do; `never`, which is
+        /// `--full-coded`. The stream decodes to the same samples.
+        #[arg(long, value_name = "MODE")]
+        core_residual: Option<hz_dca::lossless::CoreResidual>,
 
         /// With `--lossless`: bits a second the whole stream is held under,
         /// the core and every header included.
@@ -1000,6 +1008,7 @@ fn main() -> ExitCode {
             segments,
             lsb_split,
             full_coded,
+            core_residual,
             ceiling,
             buffer,
             dialnorm,
@@ -1014,7 +1023,11 @@ fn main() -> ExitCode {
             ffmpeg_lfe,
             segments_log2: segments,
             lsb_split,
-            full_coded,
+            core_residual: if full_coded {
+                Some(hz_dca::lossless::CoreResidual::Never)
+            } else {
+                core_residual
+            },
             ceiling,
             buffer,
             dialnorm,

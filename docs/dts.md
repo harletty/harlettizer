@@ -239,6 +239,34 @@ heights where they belong. The other is (d): listening.
    receiver's DTS:X processing off, the heights should come from the corners
    at −3 dB.
 
+### The core residual, for a comparison on a receiver
+
+The lossless layer may code each of the six channels the core carries either
+as itself or as its difference from the core's reconstruction; a decoder adds
+the core back, and the samples are the same either way. `--core-residual`
+chooses, on `harlettizer dts` and on `dts-encode`:
+
+| | |
+|---|---|
+| `cheapest` | Each channel of each frame whichever way costs fewer bits. The default. On quiet frames that is often no channel at all, and near the break-even the choice changes from frame to frame. |
+| `always` | All six on every frame, whatever it costs: what the reference streams carry (every frame but the first of the ones measured). A little larger. |
+| `never` | Every channel as itself, the lossless layer independent of the core. |
+
+It is a diagnostic. All three decode bit for bit through `dca` and FFmpeg, so
+software cannot tell them apart; a hardware decoder that treats them
+differently can only be found by ear. Encode the same master twice and play
+both on the receiver, the quiet passages above all:
+
+```bash
+harlettizer dts programme.atmos --out cheapest.mka
+harlettizer dts programme.atmos --out always.mka --core-residual always
+```
+
+`cargo xtask dts` prints which channels each frame codes against the core
+(`residual 0x3f` is all six). A 7.1's and a 7.1.4's first frame is coded as
+itself in every mode: FFmpeg presents a first frame coded against the core
+from the core alone.
+
 ## Speed
 
 The lossless layer is most of the work — the predictor search alone is two
