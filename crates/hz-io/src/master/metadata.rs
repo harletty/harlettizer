@@ -6,8 +6,9 @@
 //! second pass over the text.
 //!
 //! A stream of a megabyte or more, in the shape this module writes, is
-//! parsed in parts on up to eight threads ([`EventStream::parse`]); any
-//! other text is parsed whole.
+//! read in parts on up to eight threads ([`EventStream::parse`]), and each
+//! part without the parser where its values are spelt as this module spells
+//! them; any other text is parsed whole.
 
 use crate::yaml::{Num, Real, Writer};
 use hz_core::{Error, Result};
@@ -145,8 +146,145 @@ fn in_parts(text: &str, threads: usize) -> Option<EventStream> {
 }
 
 /// The entries of a run of whole entries, if every line of it is in the
-/// writer's shape.
+/// writer's shape: read here where every value is spelt the way the writer
+/// spells it, and by the parser otherwise.
 fn entries(part: &str) -> Option<Vec<Event>> {
+    as_written(part).or_else(|| in_shape(part))
+}
+
+/// The entries of a run of whole entries whose every line is a key of an
+/// entry and a value in the one spelling the writer has for it, read without
+/// the parser; or None, for the parser to say what the part holds.
+///
+/// Each spelling taken here is one the parser reads to the same value, and
+/// everything it would read another way is left to it: a null, a number in
+/// another base, with a plus sign, an exponent or a leading nought, a key
+/// stated twice. The tests below hold the two readings together, value by
+/// value and key by key.
+fn as_written(part: &str) -> Option<Vec<Event>> {
+    /// Roughly what an entry takes in a programme's stream.
+    const BYTES_PER_EVENT: usize = 64;
+
+    fn set<T>(field: &mut Option<T>, value: T) -> Option<()> {
+        // A key stated twice is the parser's to refuse.
+        field.is_none().then(|| *field = Some(value))
+    }
+    /// Digits read the same in any base rule: no sign, no leading nought,
+    /// few enough to fit.
+    fn natural(v: &str, digits: usize) -> Option<u64> {
+        let plain = !v.is_empty()
+            && v.len() <= digits
+            && v.bytes().all(|c| c.is_ascii_digit())
+            && (v.len() == 1 || !v.starts_with('0'));
+        plain.then(|| v.bytes().fold(0, |n, c| n * 10 + u64::from(c - b'0')))
+    }
+    fn integer(v: &str, digits: usize) -> Option<i64> {
+        match v.strip_prefix('-') {
+            Some(v) => natural(v, digits).map(|n| -(n as i64)),
+            None => natural(v, digits).map(|n| n as i64),
+        }
+    }
+    /// A number as [`Num`] reads one from the parser: an integer through
+    /// the integer it is, so that `-0` is nought; a decimal fraction as a
+    /// float; and silence.
+    fn number(v: &str) -> Option<f64> {
+        /// More digits than any float is written with, and far fewer than
+        /// overflow one.
+        const LONGEST: usize = 40;
+
+        let unsigned = v.strip_prefix('-').unwrap_or(v);
+        match unsigned.split_once('.') {
+            None if v == "-inf" => Some(f64::NEG_INFINITY),
+            // Through the integer, as the parser goes, and with few enough
+            // digits for it to be a float exactly.
+            None => integer(v, 15).map(|n| n as f64),
+            Some((whole, fraction)) => {
+                let plain = v.len() <= LONGEST
+                    && !whole.is_empty()
+                    && whole.bytes().all(|c| c.is_ascii_digit())
+                    && (whole.len() == 1 || !whole.starts_with('0'))
+                    && !fraction.is_empty()
+                    && fraction.bytes().all(|c| c.is_ascii_digit());
+                if plain { v.parse().ok() } else { None }
+            }
+        }
+    }
+    fn flag(v: &str) -> Option<bool> {
+        match v {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+    fn numbers(v: &str) -> Option<Vec<Num>> {
+        let inner = v.strip_prefix('[')?.strip_suffix(']')?;
+        let mut list = Vec::with_capacity(3);
+        for number_text in inner.split(", ") {
+            list.push(Num(number(number_text)?));
+        }
+        Some(list)
+    }
+    /// A word: letters alone, and not the ones that state no value.
+    fn word(v: &str) -> Option<String> {
+        let plain = !v.is_empty()
+            && v.bytes().all(|c| c.is_ascii_alphabetic())
+            && !matches!(v, "null" | "Null" | "NULL");
+        plain.then(|| v.to_owned())
+    }
+    fn zones(v: &str) -> Option<Zones> {
+        Some(match v {
+            "all" => Zones::All,
+            "no back" => Zones::NoBack,
+            "no sides" => Zones::NoSides,
+            "center back" => Zones::CenterBack,
+            "screen only" => Zones::ScreenOnly,
+            "surround only" => Zones::SurroundOnly,
+            _ => return None,
+        })
+    }
+
+    let mut events: Vec<Event> = Vec::with_capacity(part.len() / BYTES_PER_EVENT);
+    for line in part.split_terminator('\n') {
+        let pair = match line.strip_prefix("  - ") {
+            Some(pair) => {
+                events.push(Event::default());
+                pair
+            }
+            None => line.strip_prefix("    ")?,
+        };
+        let event = events.last_mut()?;
+        let (key, v) = pair.split_once(": ")?;
+        match key {
+            "ID" => set(&mut event.id, natural(v, 9)? as u32)?,
+            "samplePos" => set(&mut event.sample_pos, natural(v, 18)?)?,
+            "active" => set(&mut event.active, flag(v)?)?,
+            "pos" => set(&mut event.pos, numbers(v)?)?,
+            "snap" => set(&mut event.snap, flag(v)?)?,
+            "elevation" => set(&mut event.elevation, flag(v)?)?,
+            "zones" => set(&mut event.zones, zones(v)?)?,
+            "size" => set(&mut event.size, Real(number(v)?))?,
+            "size3D" => set(&mut event.size_3d, numbers(v)?)?,
+            "decorr" => set(&mut event.decorr, natural(v, 9)? as u32)?,
+            "importance" => set(&mut event.importance, Real(number(v)?))?,
+            "gain" => set(&mut event.gain, Num(number(v)?))?,
+            "rampLength" => set(&mut event.ramp_length, natural(v, 9)? as u32)?,
+            "trimBypass" => set(&mut event.trim_bypass, flag(v)?)?,
+            "dialog" => set(&mut event.dialog, integer(v, 9)? as i32)?,
+            "music" => set(&mut event.music, integer(v, 9)? as i32)?,
+            "distance" => set(&mut event.distance, Real(number(v)?))?,
+            "screenFactor" => set(&mut event.screen_factor, Real(number(v)?))?,
+            "depthFactor" => set(&mut event.depth_factor, Real(number(v)?))?,
+            "headTrackMode" => set(&mut event.head_track_mode, word(v)?)?,
+            "binauralRenderMode" => set(&mut event.binaural_render_mode, word(v)?)?,
+            _ => return None,
+        }
+    }
+    Some(events)
+}
+
+/// The entries of a run of whole entries, if every line of it is in the
+/// writer's shape, as the parser reads them.
+fn in_shape(part: &str) -> Option<Vec<Event>> {
     for line in part.split_terminator('\n') {
         let pair = line
             .strip_prefix("  - ")
@@ -589,6 +727,300 @@ mod tests {
                     assert_eq!(EventStream::parse(&text), whole(&text));
                 }
             }
+        }
+    }
+
+    /// What two readings must share to be the same: every value, and the
+    /// spelling it is written back with, which tells a nought from a minus
+    /// nought where `==` does not.
+    fn same(a: &Option<Vec<Event>>, b: &std::result::Result<EventStream, String>) -> bool {
+        let Some(a) = a else { return true };
+        let a = EventStream {
+            sample_rate: None,
+            events: a.clone(),
+        };
+        b.as_ref()
+            .is_ok_and(|b| a == *b && a.to_yaml() == b.to_yaml())
+    }
+
+    /// An entry stating every field, as the writer writes it.
+    fn full() -> Event {
+        Event {
+            id: Some(4_000_000),
+            sample_pos: Some(123_456_789_012_345_678),
+            active: Some(false),
+            pos: Some(vec![Num(-0.4516129032258065), Num(1.0), Num(0.0)]),
+            snap: Some(true),
+            elevation: Some(false),
+            zones: Some(Zones::SurroundOnly),
+            size: Some(Real(0.0)),
+            size_3d: Some(vec![Num(0.25), Num(0.5), Num(1.0)]),
+            decorr: Some(2),
+            importance: Some(Real(1.0)),
+            gain: Some(Num(f64::NEG_INFINITY)),
+            ramp_length: Some(1536),
+            trim_bypass: Some(true),
+            dialog: Some(-1),
+            music: Some(7),
+            distance: Some(Real(2.5)),
+            screen_factor: Some(Real(0.125)),
+            depth_factor: Some(Real(0.25)),
+            head_track_mode: Some("undefined".into()),
+            binaural_render_mode: Some("off".into()),
+        }
+    }
+
+    /// What the writer writes is read without the parser, every field of
+    /// it, to what the parser reads.
+    #[test]
+    fn what_the_writer_writes_is_read_as_written() {
+        let body = |text: &str| text[text.find("events:\n").unwrap() + 8..].to_owned();
+        for text in [SAMPLE.to_owned(), long()] {
+            let read = as_written(&body(&text)).expect("the writer's spelling");
+            assert_eq!(read, whole(&text).unwrap().events);
+        }
+        let stream = EventStream {
+            sample_rate: None,
+            events: vec![full(), Event::with_id(0), full()],
+        };
+        let text = stream.to_yaml();
+        assert_eq!(text.lines().count(), 1 + 21 + 1 + 21);
+        assert_eq!(as_written(&body(&text)), Some(stream.events.clone()));
+        assert_eq!(whole(&text).unwrap(), stream);
+        // Each field alone, so that none is read into another's place.
+        let empty = Event::default();
+        for line in text.lines().skip(1).take(21) {
+            let entry = format!("  - {}\n", line.trim_start().trim_start_matches("- "));
+            let read = as_written(&entry).expect(line);
+            assert_eq!(read, whole(&format!("events:\n{entry}")).unwrap().events);
+            assert_ne!(read[0], empty, "{line}");
+        }
+        // Numbers as floats are written: the shortest that reads back.
+        let numbers = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.1,
+            -0.32258064516129037,
+            1e-7,
+            5e-324,
+            123456789012345.0,
+            1234567890123456.0,
+            9007199254740993.0,
+            0.1 + 0.2,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::NEG_INFINITY,
+        ];
+        for x in numbers {
+            let event = Event {
+                pos: Some(vec![Num(x), Num(-x), Num(x / 3.0)]),
+                gain: Some(Num(x)),
+                size: Some(Real(x)),
+                ..Event::default()
+            };
+            let stream = EventStream {
+                sample_rate: None,
+                events: vec![event],
+            };
+            let text = stream.to_yaml();
+            let read = as_written(&body(&text));
+            assert!(same(&read, &whole(&text)), "{x}: {read:?}");
+        }
+    }
+
+    /// The reading without the parser takes a value only where the parser
+    /// reads the same one: any other spelling, under any key, is either left
+    /// to the parser or read to its value, sign of nought included.
+    #[test]
+    fn a_value_is_read_as_written_only_where_the_parser_agrees() {
+        const KEYS: [&str; 21] = [
+            "ID",
+            "samplePos",
+            "active",
+            "pos",
+            "snap",
+            "elevation",
+            "zones",
+            "size",
+            "size3D",
+            "decorr",
+            "importance",
+            "gain",
+            "rampLength",
+            "trimBypass",
+            "dialog",
+            "music",
+            "distance",
+            "screenFactor",
+            "depthFactor",
+            "headTrackMode",
+            "binauralRenderMode",
+        ];
+        let values = [
+            "0",
+            "-0",
+            "+0",
+            "00",
+            "007",
+            "-007",
+            "1",
+            "-1",
+            "+1",
+            "0.0",
+            "-0.0",
+            "0.5",
+            "-0.5",
+            "00.5",
+            "1.",
+            ".5",
+            "-.5",
+            "1.5.2",
+            "1e3",
+            "1.0e3",
+            "1E3",
+            "0x1F",
+            "-0x1F",
+            "0o17",
+            "0b11",
+            "999999999",
+            "1000000000",
+            "4294967295",
+            "4294967296",
+            "-2147483648",
+            "2147483648",
+            "-999999999",
+            "999999999999999",
+            "1000000000000000",
+            "9007199254740993",
+            "-9007199254740993",
+            "999999999999999999",
+            "1000000000000000000",
+            "18446744073709551615",
+            "18446744073709551616",
+            "340282366920938463463374607431768211456",
+            "0.30000000000000004",
+            "0.1000000000000000055511151231257827021181583404541015625",
+            "123456789012345678901234567890123456789.5",
+            "99999999999999999999.5",
+            "-18446744073709551616.25",
+            "12345678901234567890123456789012345678.5",
+            "[1, 18446744073709551616.25, 0]",
+            "inf",
+            "-inf",
+            "+inf",
+            ".inf",
+            "-.inf",
+            "+.inf",
+            ".Inf",
+            "nan",
+            ".nan",
+            "NaN",
+            "-nan",
+            "infinity",
+            "-infinity",
+            "true",
+            "false",
+            "True",
+            "FALSE",
+            "yes",
+            "no",
+            "on",
+            "off",
+            "y",
+            "n",
+            "null",
+            "Null",
+            "NULL",
+            "~",
+            "undefined",
+            "all",
+            "no back",
+            "no sides",
+            "center back",
+            "screen only",
+            "surround only",
+            "No back",
+            "no  back",
+            "allx",
+            "a",
+            "A1",
+            "a b",
+            "a-b",
+            "a.b",
+            "-",
+            "--",
+            ".",
+            "+",
+            "1 2",
+            "1, 2",
+            "1 ,2",
+            "- 1",
+            "-a",
+            "1_000",
+            "１",
+            "é",
+            "[1, 2, 3]",
+            "[1,2,3]",
+            "[1, 2,3]",
+            "[ 1, 2, 3]",
+            "[1, 2, 3 ]",
+            "[1]",
+            "[]",
+            "[-0]",
+            "[-0.0, 0, 1e3]",
+            "[1, -inf, 0.5]",
+            "[1, null, 2]",
+            "[~]",
+            "[a]",
+            "[true, 1, 2]",
+            "[1, 2, 3, 4, 5]",
+            "[[1], 2]",
+            "[1, 2",
+            "1, 2]",
+            "[1; 2]",
+            "[007, 1, 2]",
+        ];
+        let mut taken = 0;
+        for key in KEYS {
+            for value in values {
+                let entry = format!("  - {key}: {value}\n");
+                let read = as_written(&entry);
+                let parsed = whole(&format!("events:\n{entry}"));
+                assert!(same(&read, &parsed), "{entry:?}: {read:?} and {parsed:?}");
+                taken += usize::from(read.is_some());
+                // After another key of the entry, and stated twice.
+                let other = if key == "ID" { "snap: true" } else { "ID: 4" };
+                let entry = format!("  - {other}\n    {key}: {value}\n");
+                let read = as_written(&entry);
+                let parsed = whole(&format!("events:\n{entry}"));
+                assert!(same(&read, &parsed), "{entry:?}: {read:?} and {parsed:?}");
+                let twice = format!("  - {key}: {value}\n    {key}: {value}\n");
+                assert_eq!(as_written(&twice), None, "{twice:?}");
+            }
+        }
+        // Not a check that passes by taking nothing.
+        assert!(taken > 150, "{taken}");
+        // Lines that are no key of an entry.
+        for part in [
+            "    ID: 4\n",
+            "  - ID: 4\n\n",
+            "  - ID: 4\n  snap: true\n",
+            "  - ID: 4\n     snap: true\n",
+            "  - ID: 4\n    newField: 1\n",
+            "  - ID: 4\n    id: 1\n",
+            "  - ID: 4\r\n",
+            "  - ID:  4\n",
+            "  - ID: 4 \n",
+            "  - ID:4\n",
+            "  - ID:\n",
+            "  - ID\n",
+            "  -  ID: 4\n",
+            "  - \n",
+            "- ID: 4\n",
+        ] {
+            assert_eq!(as_written(part), None, "{part:?}");
         }
     }
 
