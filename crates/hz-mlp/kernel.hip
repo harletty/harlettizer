@@ -131,18 +131,10 @@ __device__ inline bool pending_fit(int ch, int k, int &start, int length,
   }
   return k < length;
 }
-template <bool restart = false>
-__global__ void lags(const int *data, const double *win, Fit *dest, int units,
-                     int start, int length, int pair_width) {
-  // Restart fits have very different IIR loops. Separate waves avoid
-  // serialising the three recurrences under different lane masks.
-  int item = blockIdx.x * blockDim.x + threadIdx.x;
-  int k = restart ? 0 : item, ch = restart ? item : blockIdx.y;
-  if (restart && ch >= length)
-    return;
-  const bool full = start != 0 || gridDim.z > 1;
-  if (!pending_fit(ch, k, start, length, pair_width))
-    return;
+template <bool restart>
+__device__ inline void fit_lags(const int *data, const double *win, Fit *dest,
+                                int units, int start, int k, int ch,
+                                int channels, bool full) {
   const int *base = data + ch * (513 + units * 40);
   int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   double a = mode ? win[552 + 2 * (mode - 1)] : 0,
@@ -161,7 +153,7 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   // records silence (-1) or the number of completed recursions.
   auto &entry =
       dest[restart ? ch
-                   : fit_index(ch, start + k, gridDim.y, units, mode, full)];
+                   : fit_index(ch, start + k, channels, units, mode, full)];
   double *out = entry.r;
 
   double error = r[0], cur[8] = {};
@@ -188,6 +180,31 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
     error *= 1.0 - reflection * reflection;
   }
   out[0] = valid;
+}
+__global__ void lags(const int *data, const double *win, Fit *dest, int units,
+                     int start, int length, int pair_width, int channels,
+                     Fit *seed) {
+  // The chosen mode is available at the start of the final pass.
+  // Compute its restart fit alongside the remaining regular windows.
+  // A separate block keeps the shorter recurrence out of other waves.
+  if (gridDim.z == 1 && blockIdx.x + 1 == gridDim.x) {
+    if (!threadIdx.x)
+      fit_lags<true>(data, win, seed, units, 0, 0, blockIdx.y, channels, false);
+    return;
+  }
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int ch = blockIdx.y;
+  const bool full = start != 0 || gridDim.z > 1;
+  // Each training mode has 44 windows per channel. Distribute them
+  // consecutively so a wave can finish one channel and start the next.
+  if (gridDim.z > 1) {
+    ch = k / train;
+    k %= train;
+    if (ch >= channels)
+      return;
+  }
+  if (pending_fit(ch, k, start, length, pair_width))
+    fit_lags<false>(data, win, dest, units, start, k, ch, channels, full);
 }
 // The same price and tie order as filter::best_entropy_within. No codebook
 // can cost more than the valid 24-bit raw encoding. Width 25 is rejected.
@@ -635,12 +652,15 @@ __global__ void choose(int *data, const unsigned *costs, int units,
 static bool prepare(Lpc *c, int units, int start, int length, int modes,
                     int paired = 0) {
   int span = length + (paired ? start : 0);
+  int groups = (span + 31) / 32 + (modes == 1);
+  dim3 grid(groups, c->channels, modes);
+  if (modes > 1)
+    grid = dim3((c->channels * train + 31) / 32, 1, modes);
+  lags<<<grid, 32, 0, c->io.stream>>>(c->data, c->win, c->dest, units, start,
+                                      length, paired, c->channels, c->seed);
+  CHECK(hipGetLastError());
   if (!length)
     return true;
-  lags<false>
-      <<<dim3((span + 31) / 32, c->channels, modes), 32, 0, c->io.stream>>>(
-          c->data, c->win, c->dest, units, start, length, paired);
-  CHECK(hipGetLastError());
   score<<<dim3((span + 7) / 8, c->channels, modes), 64, 0, c->io.stream>>>(
       c->plans, c->data, c->win, c->dest, units, start, length, paired);
   CHECK(hipGetLastError());
@@ -912,8 +932,6 @@ static bool kernels(Lpc *c, int units, int modes) {
       return false;
   } else if (!prepare(c, units, 0, units, 1))
     return false;
-  lags<true><<<n, 1, 0, stream>>>(c->data, c->win, c->seed, units, 0, n, 0);
-  CHECK(hipGetLastError());
   if (modes > 1)
     histories<false, true>
         <<<n, 16, 0, stream>>>(c->data, c->win, c->dest, c->plans, units,
