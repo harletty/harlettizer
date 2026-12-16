@@ -264,30 +264,31 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
 // with zero history. A price trial sees the actual samples before x.
 struct Samples {
   int last[8]{};
+  template <int order = 8>
   __device__ inline long long push(int sample, const int *q) {
     long long sum = 0;
 #pragma unroll
-    for (int j = 0; j < 8; ++j)
+    for (int j = 0; j < order; ++j)
       sum += (long long)last[j] * q[j];
 #pragma unroll
-    for (int j = 7; j > 0; --j)
+    for (int j = order - 1; j > 0; --j)
       last[j] = last[j - 1];
     last[0] = sample;
     return sum;
   }
 };
-template <int N = 40, int stride = 64>
+template <int N = 40, int stride = 64, int order = 8>
 __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
                                int b, int &prev, int &older, int *row) {
   Samples samples;
 #pragma unroll
-  for (int j = 0; j < 8; ++j)
+  for (int j = 0; j < order; ++j)
     samples.last[j] = x[-1 - j];
   int lo = 8388607, hi = -8388608;
   bool bad = false;
 #pragma unroll 4
   for (int i = 0; i < N; i++) {
-    long long sum = samples.push(x[i], q);
+    long long sum = samples.push<order>(x[i], q);
     long long y = (long long)x[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     bad |= y < -8388608LL || y > 8388607LL;
@@ -300,6 +301,7 @@ __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
   unsigned bits = bad ? rejected : price<N, stride>(row, lo, hi);
   return bits;
 }
+template <int order = 8>
 __device__ inline void warm_history(const int *warm, const int *q, int shift,
                                     int a, int b, int &prev, int &older) {
   Samples samples;
@@ -308,7 +310,7 @@ __device__ inline void warm_history(const int *warm, const int *q, int shift,
 // history_after. Real PCM preceding the warm-up is not filter state.
 #pragma unroll 4
   for (int i = -64; i < 0; i++) {
-    long long sum = samples.push(warm[i], q);
+    long long sum = samples.push<order>(warm[i], q);
     long long y = (long long)warm[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     older = prev;
@@ -372,13 +374,18 @@ __device__ inline unsigned design(const Fit &fit, int mode, int taps, int id,
   int a = mode ? int(round(win[552 + 2 * (mode - 1)] * scale)) : 0;
   int b = taps == 2 ? int(round(win[553 + 2 * (mode - 1)] * scale)) : 0;
   int prev = 0, older = 0;
-  if (mode)
-    warm_history(x - (40 - N), q, shift, a, b, prev, older);
+  // Two feedback taps leave room for at most six FIR coefficients.
+  if (taps == 2)
+    warm_history<6>(x - (40 - N), q, shift, a, b, prev, older);
+  else if (mode)
+    warm_history<8>(x - (40 - N), q, shift, a, b, prev, older);
   unsigned width = 1 + nbits(fold(prev) | (taps == 2 ? fold(older) : 0u));
   unsigned state_bits = min(15u, width), skip = width - state_bits;
   prev = int(unsigned(prev >> skip) << skip);
   older = int(unsigned(older >> skip) << skip);
-  unsigned bits = run<N, stride>(x, q, shift, a, b, prev, older, row);
+  unsigned bits = taps == 2
+                      ? run<N, stride, 6>(x, q, shift, a, b, prev, older, row)
+                      : run<N, stride>(x, q, shift, a, b, prev, older, row);
   if (plan) {
     int mask = 0;
 #pragma unroll
@@ -576,9 +583,13 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
             taps ? description(unsigned(abs(a) | abs(b)), taps) : 0;
 
         if (id == 8 || taps) {
-          unsigned bits = restart
-                              ? run<32, 16>(x, plan.q, shift, a, b, p, o, row)
-                              : run<40, 16>(x, plan.q, shift, a, b, p, o, row);
+          unsigned bits;
+          if (restart)
+            bits = run<32, 16>(x, plan.q, shift, a, b, p, o, row);
+          else if (taps == 2)
+            bits = run<40, 16, 6>(x, plan.q, shift, a, b, p, o, row);
+          else
+            bits = run<40, 16>(x, plan.q, shift, a, b, p, o, row);
           if (bits != rejected) {
             unsigned desc = id == 8 ? 0 : fir + (shift == cap ? 0 : iir / 4);
             choice = key((bits & 1023) + desc, id == 8 ? 1 : 2 + id * 2);

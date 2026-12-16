@@ -4862,6 +4862,44 @@ mod tests {
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_restart_fits_span_multiple_waves() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 6,
+            bits: SampleBits::TwentyFour,
+        };
+        for effort in [Effort::Full, Effort::Fast] {
+            let mut cpu = Encoder::new(config()).unwrap();
+            let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+            cpu.set_effort(effort);
+            gpu.set_effort(effort);
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            // The first interval has no history. The next twelve make 72
+            // restart fits, crossing two 32-lane boundaries. Finish exactly
+            // at the training length, with no regular fits in the tail.
+            let mut unit = [0i32; 240];
+            let mut noise = 17u32;
+            let mut previous = [0i32; 6];
+            for _ in 0..(13 * RESTART_INTERVAL + 43) {
+                for frame in unit.chunks_exact_mut(6) {
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = (noise as i32 >> 12) + (previous[ch] * ch as i32) / 6;
+                        previous[ch] = *sample;
+                    }
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+            reference.extend(cpu.finish(&unit[..6 * 19]));
+            actual.extend(gpu.finish(&unit[..6 * 19]));
+            assert!(reference == actual);
+        }
+    }
+
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
     fn gpu_entropy_boundaries_match_cpu() {
         let config = || Config {
             sample_rate: 48_000,
