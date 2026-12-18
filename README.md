@@ -134,6 +134,11 @@ macOS archive (Apple silicon), run the **Release** workflow with **Build only
 the optional macOS archive** selected. For a tagged version, use
 `gh workflow run release.yml --ref <tag> -f macos_only=true`. Download the
 archive from that run's artifacts. Manual builds leave releases unchanged.
+
+Between releases, the **Integration Build** workflow publishes what `main`
+builds as a rolling pre-release under the `integration` tag: Linux and Windows
+archives named `harlettizer-integration-<platform>.zip`, rebuilt daily when
+`main` has moved and replaced each time. It is for testing, not a release.
 Each archive includes the licences and a binary with native Opus encoding.
 
 ## Usage

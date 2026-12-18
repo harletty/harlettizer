@@ -1,0 +1,154 @@
+# Rolling pre-release test build for testers, built from `main`.
+# Manual on demand and once a day; the daily run is skipped when `main` has not
+# moved since the last publish (see the `check` job), so the release date
+# stays meaningful and identical archives are not published again.
+#
+# Published under a single rolling `integration` tag and marked as a
+# pre-release, so GitHub never shows it as the "Latest" release. Testers always
+# take the same URL; the archives are replaced each run, not accumulated.
+#
+# The archives are named `harlettizer-integration-<platform>.zip`, not after a
+# version, so that they cannot be mistaken for a release. They are built as
+# the release's are (see release.yml): Linux and Windows, with the Rust Opus
+# encoder, the binary beside the licences it is shipped under. macOS stays out
+# for the reason it is out of the release matrix: a hosted runner can time out
+# in the queue before the job starts.
+name: Integration Build
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *' # daily 04:00 UTC
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  # A scheduled run is skipped when `main` has not moved since the last
+  # published integration build: the rolling `integration` tag is created
+  # again at the built commit on every publish, so a tag at HEAD means there
+  # is nothing new. A manual run always builds.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.cmp.outputs.should_build }}
+    steps:
+      - name: Compare the integration tag with HEAD
+        id: cmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Manual run: building unconditionally."
+            exit 0
+          fi
+          # action-gh-release creates a lightweight tag, so object.sha is the
+          # commit itself.
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/integration" \
+            --jq .object.sha 2>/dev/null || true)
+          if [ "$tag_sha" = "$GITHUB_SHA" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "The integration tag is already at $GITHUB_SHA: nothing to build."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "main moved (tag: ${tag_sha:-none}, HEAD: $GITHUB_SHA): building."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    strategy:
+      # One platform failing says nothing about the other; see them both.
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            binary: harlettizer
+          - os: windows-latest
+            platform: windows-x86_64
+            binary: harlettizer.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (release)
+        run: cargo build --release --locked -p hz-cli --features opus
+        env:
+          RUSTFLAGS: -D warnings
+
+      # As in release.yml: not a test of the codec, but of the binary that is
+      # published, that the Opus it was built with is there and encodes.
+      - name: Encode Opus with the built binary
+        shell: bash
+        run: |
+          mkdir -p smoke
+          cargo run --release --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
+          "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/smoke.iamf --codec opus
+          test -s smoke/smoke.iamf
+
+      - name: Package (zip)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir staging
+          cp "target/release/${{ matrix.binary }}" LICENSE staging/
+          cp -R LICENSES staging/
+          cd staging && zip -r "../harlettizer-integration-${{ matrix.platform }}.zip" .
+
+      - name: Package (zip, Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory staging | Out-Null
+          Copy-Item "target/release/${{ matrix.binary }}", LICENSE staging/
+          Copy-Item -Recurse LICENSES staging/
+          Compress-Archive -Path staging/* -DestinationPath "harlettizer-integration-${{ matrix.platform }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: harlettizer-integration-${{ matrix.platform }}
+          path: harlettizer-integration-${{ matrix.platform }}.zip
+
+  publish-integration:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: harlettizer-integration-*
+          merge-multiple: true
+          path: dist
+
+      # Reset the rolling release and its tag, so that the archives are
+      # replaced and the tag names the built commit.
+      - name: Delete the previous integration release and tag (if any)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release delete integration --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+
+      - name: Publish the rolling integration pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: integration
+          target_commitish: ${{ github.sha }}
+          name: 'harlettizer (integration build)'
+          prerelease: true
+          make_latest: false
+          body: |
+            Rolling integration build of harlettizer from `main`, for testers:
+            NOT a stable release. Rebuilt daily when `main` has moved, and on
+            demand; the archives here are replaced each run. Their names carry
+            `integration` rather than a version, so that they cannot be
+            confused with a release.
+          files: dist/*
