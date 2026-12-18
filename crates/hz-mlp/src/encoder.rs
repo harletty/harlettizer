@@ -634,6 +634,9 @@ pub enum FoldRefusal {
     /// elements placed under one: see [`crate::hierarchy::build`] and
     /// [`crate::arrange::place_elements`].
     Hierarchy,
+    /// Filling the hierarchy's slots with elements changed its shape, and it
+    /// did not settle in the few tries it is given.
+    Shape,
     /// No cascade brings every row into a channel its presentation reads —
     /// see [`crate::arrange::arrange`].
     Cascade,
@@ -646,10 +649,13 @@ pub enum FoldRefusal {
 }
 
 impl FoldRefusal {
-    /// Whether it is a set of rows no cascade could write, as against the
-    /// codec's domain.
-    pub fn is_unwritable(self) -> bool {
-        self != FoldRefusal::OverTheDomain
+    /// Whether writing the dependent outputs last can change it: the two
+    /// things [`Dependents::WrittenLast`] changes are the presentation rows
+    /// and how often the hierarchy may be reshaped. A cascade, a hierarchy
+    /// that cannot be built and the codec's domain are refused the same way
+    /// again, after the search that found them, so they are not tried twice.
+    fn dependents_may_write(self) -> bool {
+        matches!(self, FoldRefusal::Shape | FoldRefusal::Presentation(_))
     }
 }
 
@@ -658,6 +664,9 @@ impl std::fmt::Display for FoldRefusal {
         match self {
             FoldRefusal::Hierarchy => {
                 f.write_str("the rows could not be stored as a hierarchy of presentations")
+            }
+            FoldRefusal::Shape => {
+                f.write_str("filling the hierarchy's slots with elements kept changing its shape")
             }
             FoldRefusal::Cascade => f.write_str("no cascade could host the rows"),
             FoldRefusal::Presentation(channels) => write!(
@@ -3380,7 +3389,9 @@ impl Planning {
         // written last, where neither could be written without — see
         // [`Dependents`]. A second attempt rather than the only one, so that
         // every interval the first attempt writes is written byte for byte as
-        // it was: the second is only ever run where the first refused.
+        // it was: the second is only ever run where the first refused, and
+        // only for a refusal it can change — a presentation, or the
+        // hierarchy's shape.
         let mut stored = std::mem::take(&mut self.taken_in.stored);
         let least = shifts
             .iter()
@@ -3389,35 +3400,52 @@ impl Planning {
             .min()
             .unwrap_or(0);
         let common = vec![least; shifts.len()];
-        let attempt = |dependents: Dependents, stored: &mut Vec<i32>| {
-            let mut unwritable = false;
-            let result = self
-                .try_to_build(units, &shifts, &levels, stored, dependents)
-                .map(|built| (built, None))
-                .or_else(|refusal| {
-                    unwritable |= refusal.is_unwritable();
-                    self.try_to_build(units, &common, &levels, stored, dependents)
-                        .map(|built| (built, Some(common.clone())))
-                })
-                .inspect_err(|refusal| unwritable |= refusal.is_unwritable());
-            (result, unwritable)
-        };
-        let (mut result, unwritable) = attempt(Dependents::Refused, &mut stored);
-        if result.is_err() && unwritable {
-            let (again, _) = attempt(Dependents::WrittenLast, &mut stored);
-            if again.is_ok() {
-                self.stats.folds_with_dependents += 1;
-                result = again;
-            } else if !matches!(result, Err(Refusal::OverTheDomain)) {
-                result = again;
+        let sets = [&shifts, &common];
+        let mut refused = [None; 2];
+        let mut built = None;
+        for (which, set) in sets.iter().enumerate() {
+            match self.try_to_build(units, set, &levels, &mut stored, Dependents::Refused) {
+                Ok(this) => {
+                    built = Some((this, which));
+                    break;
+                }
+                Err(why) => refused[which] = Some(why),
             }
         }
-        let result = result.map(|(built, shift)| {
-            if let Some(common) = shift {
-                self.interval_shift = Some(common);
+        // Each set again only where its refusal could change.
+        let mut again = None;
+        if built.is_none() {
+            for (which, set) in sets.iter().enumerate() {
+                if !refused[which].is_some_and(FoldRefusal::dependents_may_write) {
+                    continue;
+                }
+                match self.try_to_build(units, set, &levels, &mut stored, Dependents::WrittenLast) {
+                    Ok(this) => {
+                        self.stats.folds_with_dependents += 1;
+                        built = Some((this, which));
+                        break;
+                    }
+                    Err(why) => again = Some(why),
+                }
             }
-            built
-        });
+        }
+        let result = match built {
+            Some((built, which)) => {
+                if which == 1 {
+                    self.interval_shift = Some(common.clone());
+                }
+                Ok(built)
+            }
+            // What the second attempt was refused for, or the common shift
+            // if it was not run or the first left the codec's domain.
+            None => {
+                let first = refused[1].unwrap_or(Refusal::Hierarchy);
+                Err(match again {
+                    Some(why) if first != Refusal::OverTheDomain => why,
+                    _ => first,
+                })
+            }
+        };
         // The fit uses source order and depth. The actual intake may
         // additionally reorder 7.1 or promote narrow PCM to 24 bits.
         if result.is_err()
@@ -3583,7 +3611,7 @@ impl Planning {
                         sketch.filled, built.filled
                     );
                 }
-                return Err(Refusal::Hierarchy);
+                return Err(Refusal::Shape);
             }
             reshaped += 1;
             sketch = built;
@@ -4807,17 +4835,13 @@ fn presentation_error(
 ) -> f64 {
     let n = presentation.channels.min(held.len());
     let decoded = crate::hierarchy::as_decoded(held, rows, order, n);
-    // 🔴 Under [`Dependents::WrittenLast`], against no less than the
-    // negligible share of the presentation's loudest output. An output a few
-    // parts in a hundred thousand of its neighbours is said by coefficients
-    // the field rounds to its own size, and measured against itself it misses
-    // by more than all of it — which refused every scene whose objects sat at
-    // one place, decoded within −100 dBFS of its folds. Measured against what
-    // the presentation carries it is as precise as any other output.
+    // 🔴 Under [`Dependents::WrittenLast`], against no less than
+    // [`READ_OFF_FLOOR`] of the presentation's loudest output: what an output
+    // read off a written channel can be said to.
     let floor = match dependents {
         Dependents::Refused => 0.0,
         Dependents::WrittenLast => {
-            crate::hierarchy::NEGLIGIBLE
+            READ_OFF_FLOOR
                 * presentation
                     .rows
                     .iter()
@@ -4857,6 +4881,23 @@ fn presentation_error(
 /// −115; three in a hundred thousand is tighter than the rows one shift for
 /// every channel writes, and no interval keeps its folds.
 const PRESENTATION_PRECISION: f64 = 3e-4;
+
+/// The least an output is measured against when the dependent outputs are
+/// written last, as a share of the presentation's loudest row.
+///
+/// An output the others already make is read off written channels through a
+/// coefficient of [`PRESENTATION_BITS`](crate::hierarchy::PRESENTATION_BITS)
+/// fraction bits, which says it to within half a step of the channel it is
+/// read from — and when it is less than that step, rounds it to nothing. Held
+/// to [`PRESENTATION_PRECISION`] of its own size, an output a fraction of a
+/// step of its neighbours misses by all of it, and every scene whose objects
+/// sat at one place with one of them only just reaching a speaker was refused.
+/// So no output is held finer than half a step of the loudest one is over
+/// [`PRESENTATION_PRECISION`]: about a tenth of it, measured against which
+/// the rounding is as precise as an output of that size written the usual
+/// way.
+const READ_OFF_FLOOR: f64 =
+    1.0 / ((1u64 << (crate::hierarchy::PRESENTATION_BITS + 1)) as f64 * PRESENTATION_PRECISION);
 
 /// Full scale in the samples a decoder hands back.
 const FULL_SCALE: f64 = 8_388_608.0;

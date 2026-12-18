@@ -1969,17 +1969,34 @@ needs the channels to stay a basis. What that takes, and is done:
 - **Held to the fold's precision.** The rows this writes are only kept within
   `PRESENTATION_PRECISION` of the fold, with no fallback to rows that miss
   it — they missed by tens of decibels on a scene of three places — measured
-  against no less than a thousandth of the presentation's loudest output, so
-  that a next-to-nothing output is not judged against its own size.
+  against no less than a tenth of the presentation's loudest output
+  (`READ_OFF_FLOOR`). An output the others make is read off a written channel
+  through a fourteen-bit coefficient, which says it to half a step of that
+  channel, and rounds to nothing one smaller than the step: held to its own
+  size, an output a few parts in a hundred thousand of its neighbours missed by
+  all of it, and an object only just reaching the front left refused the
+  scene. Half a step of the loudest output, over `PRESENTATION_PRECISION`, is
+  about a tenth of it; against that, the rounding is as precise as an output of
+  that size written the usual way, and the near-nothing front left comes back
+  within −140 dBFS of its fold. The price is that, in this second attempt, an
+  independent output quieter than that tenth is held to the same absolute
+  error rather than to its own size — never looser than the loudest output's
+  own allowance, which the first attempt already accepts.
 - **The hierarchy's shape settled.** Which elements fill the slots can change
   the shape when rows are dependent — an element filling a 5.1 channel can be
   what a 7.1 row was going to add — so the matching is shown the new shape and
   made again, up to twice (`RESHAPES_AT_MOST`).
 
 🔴 All of it is a **second attempt**, run only where the first refused, so an
-interval the first attempt writes is written byte for byte as before. Checked
+interval the first attempt writes is written byte for byte as before — and
+only where it can change the refusal: a presentation that could not be written,
+or a shape that did not settle. A cascade the search found no way to, a
+hierarchy that cannot be built and the codec's domain would be refused again
+after the same search, and are not searched twice. Checked
 on 1 200 synthetic intervals against the encoder before it: the 281 that were
-carried came out with the same bytes, and 503 refused ones carried their folds.
+carried came out with the same bytes, and 586 refused ones carried their folds,
+the worst within −94 dB of its presentation's loudest channel — where the
+intervals the first attempt writes reach −75.
 
 On the master above every one of the 28 intervals carries its folds. Through
 the decoder in the tests, `harletty` and FFmpeg, the elements come back byte
@@ -1989,13 +2006,12 @@ row a channel of zeros. The test is
 
 What is still refused is listed in the summary, and `--strict-presentations`
 fails the encode on it — see [encode.md](encode.md#carrying-the-folds). On
-synthetic scenes of objects spread around the room at random levels, 85
+synthetic scenes of objects spread around the room at random levels, 61
 intervals in 300 still are, as they were before, for reasons this does not
 change: rows that ask for coefficients past what the field says, or a channel
-holding too little of an independent output. Of 300 scenes with every object
-at one place, 42 still are: a dependent output that has to be read off a
-written channel holding a much quieter one — seventeen times quieter in one —
-which a shift of the whole presentation cannot reach. `HZ_FOLD=1` says which.
+holding too little of an independent output; another 24 would leave the
+codec's domain. Of 300 scenes with every object at one place, one still is.
+`HZ_FOLD=1` says which.
 
 ## The search that ran for minutes, and the reservation that ends it
 
