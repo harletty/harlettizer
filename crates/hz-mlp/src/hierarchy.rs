@@ -55,7 +55,7 @@
 //!   whatever is left over is completed with elements — which is exactly "what
 //!   restores the elements", stated as a basis rather than as an intention.
 
-use crate::arrange::expand;
+use crate::arrange::{expand, expand_many};
 use crate::matrix::{FRACTION, Primitive};
 
 /// One presentation of the hierarchy.
@@ -366,7 +366,7 @@ pub fn rows_over(
     shifts: &[u8],
     frac_bits: u32,
 ) -> Option<(Vec<Primitive>, Vec<u8>)> {
-    rows_over_with(held, presentation, Some(shifts), frac_bits)
+    rows_over_with(&coordinates(held, presentation)?, Some(shifts), frac_bits)
         .map(|(rows, order, _)| (rows, order))
 }
 
@@ -397,31 +397,17 @@ pub fn rows_over_choosing_shifts(
     presentation: &Presentation,
     frac_bits: u32,
 ) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
-    rows_over_with(held, presentation, None, frac_bits)
+    rows_over_with(&coordinates(held, presentation)?, None, frac_bits)
 }
 
-/// [`rows_over`] and [`rows_over_choosing_shifts`]: the shifts given, or
-/// `None` to choose them.
-fn rows_over_with(
-    held: &[Vec<f64>],
-    presentation: &Presentation,
-    given: Option<&[u8]>,
-    frac_bits: u32,
-) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
-    let mut shifts: Vec<u8> = given.map_or_else(Vec::new, <[u8]>::to_vec);
+/// The coordinates do not depend on the output shifts. Solve once for
+/// all outputs before comparing the different ways of writing them.
+pub(crate) fn coordinates(held: &[Vec<f64>], presentation: &Presentation) -> Option<Vec<Vec<f64>>> {
     let n = presentation.channels.min(held.len());
-    if given.is_none() {
-        shifts = vec![0; n];
-    }
-    if presentation.rows.len() < n {
-        return None;
-    }
-
-    // What the presentation wants, over the channels it reads.
-    let mut want = vec![vec![0.0f64; n]; n];
-    for (channel, row) in presentation.rows.iter().enumerate().take(n) {
+    let mut want = presentation.rows.get(..n)?.to_vec();
+    expand_many(held, &mut want)?;
+    for (channel, (g, row)) in want.iter_mut().zip(&presentation.rows).enumerate() {
         let size = row.iter().fold(1e-12f64, |m, value| m.max(value.abs()));
-        let g = expand(held, row)?;
         // Nothing past the prefix: a decoder stopping here never filled those.
         if g.iter()
             .skip(n)
@@ -438,8 +424,19 @@ fn rows_over_with(
             }
             return None;
         }
-        want[channel].copy_from_slice(&g[..n]);
+        g.truncate(n);
     }
+    Some(want)
+}
+
+/// Write the shared coordinates with fixed shifts or choose them per channel.
+pub(crate) fn rows_over_with(
+    want: &[Vec<f64>],
+    given: Option<&[u8]>,
+    frac_bits: u32,
+) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
+    let n = want.len();
+    let mut shifts = given.map_or_else(|| vec![0; n], <[u8]>::to_vec);
 
     // 🔴 One matrix per channel, in an order that makes it possible.
     //
@@ -471,6 +468,7 @@ fn rows_over_with(
     let mut taken = vec![false; n];
     let mut left: Vec<usize> = (0..n).collect();
 
+    let mut remaining = want.to_vec();
     while !left.is_empty() {
         // 🔴 The channel of the same number first. The cost of a row says
         // nothing about what it leaves for the rows after it, and a greedy
@@ -482,8 +480,11 @@ fn rows_over_with(
         // diagonal is there to be taken.
         let mut best: Option<(f64, usize, usize, Vec<f64>)> = None;
         let mut straight: Option<(f64, usize, usize, Vec<f64>)> = None;
-        for output in left.iter().copied() {
-            let g = expand(&state, &want[output])?;
+        for (rhs, &output) in remaining.iter_mut().zip(&left) {
+            rhs.copy_from_slice(&want[output]);
+        }
+        expand_many(&state, &mut remaining[..left.len()])?;
+        for (&output, g) in left.iter().zip(&remaining) {
             let widest_of = g.iter().fold(0.0f64, |m, c| m.max(c.abs()));
             for channel in 0..n {
                 // 🔴 Relative, and not a machine epsilon either. The cascade's

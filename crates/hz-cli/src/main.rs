@@ -1,6 +1,7 @@
 //! The `harlettizer` command line.
 
 mod ac3;
+mod batch;
 mod convert;
 mod dts;
 mod encode;
@@ -88,6 +89,16 @@ impl Acceleration {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run sequential encode jobs on stdin (HZB1).
+    ///
+    /// Each line is a JSON array starting with "encode", followed by its
+    /// arguments. Each output stream ends a job with NUL, HZB1, a space,
+    /// and OK or ERROR on a line. EOF closes the session.
+    EncodeBatch {
+        /// Release device allocations between jobs, keeping the process alive.
+        #[arg(long)]
+        no_reuse: bool,
+    },
     /// Convert between a master file set and an ADM BW64 file.
     ///
     /// The direction is taken from the input: a `.atmos` config in, a BW64
@@ -837,8 +848,12 @@ impl OverlayArgs {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    execute(Cli::parse(), &mut encode::Session::default())
+}
+
+fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
     let result = match cli.command {
+        Command::EncodeBatch { no_reuse } => return batch::serve(cli.config, no_reuse),
         Command::Convert {
             input,
             output,
@@ -891,7 +906,7 @@ fn main() -> ExitCode {
             };
             let settings = hz_io::settings::Settings::load(cli.config.as_deref());
             drc.and_then(|drc| {
-                encode::run(encode::Config {
+                session.run(encode::Config {
                     gpu: acceleration.request(),
                     input,
                     out,

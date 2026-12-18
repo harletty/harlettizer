@@ -254,6 +254,7 @@ dependencies = [
  "hz-programme",
  "hz-render",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

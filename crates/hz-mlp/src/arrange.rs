@@ -817,6 +817,14 @@ fn write_row(
 
 /// Solve `target = Σ g·rows` for `g`, by Gaussian elimination on the transpose.
 pub(crate) fn expand(rows: &[Vec<f64>], target: &[f64]) -> Option<Vec<f64>> {
+    let mut rhs = target.to_vec();
+    expand_many(rows, std::slice::from_mut(&mut rhs))?;
+    Some(rhs)
+}
+
+/// Apply the same pivot swaps and elimination steps to every right-hand
+/// side. Each target sees the operations in the single-solve order.
+pub(crate) fn expand_many(rows: &[Vec<f64>], targets: &mut [Vec<f64>]) -> Option<()> {
     let n = rows.len();
     let mut matrix = vec![0.0f64; n * n];
     for (row, held) in rows.iter().enumerate() {
@@ -825,7 +833,6 @@ pub(crate) fn expand(rows: &[Vec<f64>], target: &[f64]) -> Option<Vec<f64>> {
             matrix[column * n + row] = *value;
         }
     }
-    let mut rhs = target.to_vec();
 
     for step in 0..n {
         let pivot = (step..n)
@@ -843,7 +850,9 @@ pub(crate) fn expand(rows: &[Vec<f64>], target: &[f64]) -> Option<Vec<f64>> {
             for column in 0..n {
                 matrix.swap(step * n + column, pivot * n + column);
             }
-            rhs.swap(step, pivot);
+            for rhs in targets.iter_mut() {
+                rhs.swap(step, pivot);
+            }
         }
         for row in step + 1..n {
             let factor = matrix[row * n + step] / matrix[step * n + step];
@@ -853,17 +862,21 @@ pub(crate) fn expand(rows: &[Vec<f64>], target: &[f64]) -> Option<Vec<f64>> {
             for column in step..n {
                 matrix[row * n + column] -= factor * matrix[step * n + column];
             }
-            rhs[row] -= factor * rhs[step];
+            for rhs in targets.iter_mut() {
+                rhs[row] -= factor * rhs[step];
+            }
         }
     }
-    for step in (0..n).rev() {
-        let mut value = rhs[step];
-        for column in step + 1..n {
-            value -= matrix[step * n + column] * rhs[column];
+    for rhs in targets {
+        for step in (0..n).rev() {
+            let mut value = rhs[step];
+            for column in step + 1..n {
+                value -= matrix[step * n + column] * rhs[column];
+            }
+            rhs[step] = value / matrix[step * n + step];
         }
-        rhs[step] = value / matrix[step * n + step];
     }
-    Some(rhs)
+    Some(())
 }
 
 /// One lifting step: the destination at one, the rest as given, at whatever
@@ -954,6 +967,27 @@ fn step_over<P: AsRef<[i32]> + AsMut<[i32]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_elimination_preserves_pivots_and_rounding() {
+        let rows = vec![
+            vec![0.0, -2.0, 2.0],
+            vec![1.2, 0.1, 0.5],
+            vec![0.3, 0.7, -0.6],
+        ];
+        let mut targets = vec![
+            vec![0.25, -0.5, 0.0],
+            vec![1.0, 2.0, 3.0],
+            vec![-0.0, 0.0, -0.0],
+        ];
+        let separate: Vec<_> = targets.iter().map(|t| expand(&rows, t).unwrap()).collect();
+        expand_many(&rows, &mut targets).unwrap();
+        for (x, y) in targets.iter().flatten().zip(separate.iter().flatten()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        let singular = vec![rows[0].clone(), rows[1].clone(), rows[0].clone()];
+        assert!(expand_many(&singular, &mut targets).is_none());
+    }
 
     /// A cascade and its inverse return the samples exactly, whatever the
     /// coefficients and whatever the shift threw away.

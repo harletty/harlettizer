@@ -75,6 +75,7 @@ struct Lpc {
   Forecast *plans{};
   unsigned *codes{}, *books{}, *mapped{};
   Layout layout{};
+  size_t packet_bytes{};
   hipEvent_t done{};
   Fit *seed{};
   unsigned *costs{};
@@ -130,18 +131,10 @@ __device__ inline bool pending_fit(int ch, int k, int &start, int length,
   }
   return k < length;
 }
-template <bool restart = false>
-__global__ void lags(const int *data, const double *win, Fit *dest, int units,
-                     int start, int length, int pair_width) {
-  // Restart fits have very different IIR loops. Separate waves avoid
-  // serialising the three recurrences under different lane masks.
-  int item = blockIdx.x * blockDim.x + threadIdx.x;
-  int k = restart ? 0 : item, ch = restart ? item : blockIdx.y;
-  if (restart && ch >= length)
-    return;
-  const bool full = start != 0 || gridDim.z > 1;
-  if (!pending_fit(ch, k, start, length, pair_width))
-    return;
+template <bool restart>
+__device__ inline void fit_lags(const int *data, const double *win, Fit *dest,
+                                int units, int start, int k, int ch,
+                                int channels, bool full) {
   const int *base = data + ch * (513 + units * 40);
   int mode = gridDim.z == 1 ? (*base & 7) : design_mode(blockIdx.z, gridDim.z);
   double a = mode ? win[552 + 2 * (mode - 1)] : 0,
@@ -160,7 +153,7 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   // records silence (-1) or the number of completed recursions.
   auto &entry =
       dest[restart ? ch
-                   : fit_index(ch, start + k, gridDim.y, units, mode, full)];
+                   : fit_index(ch, start + k, channels, units, mode, full)];
   double *out = entry.r;
 
   double error = r[0], cur[8] = {};
@@ -188,6 +181,31 @@ __global__ void lags(const int *data, const double *win, Fit *dest, int units,
   }
   out[0] = valid;
 }
+__global__ void lags(const int *data, const double *win, Fit *dest, int units,
+                     int start, int length, int pair_width, int channels,
+                     Fit *seed) {
+  // The chosen mode is available at the start of the final pass.
+  // Compute its restart fit alongside the remaining regular windows.
+  // A separate block keeps the shorter recurrence out of other waves.
+  if (gridDim.z == 1 && blockIdx.x + 1 == gridDim.x) {
+    if (!threadIdx.x)
+      fit_lags<true>(data, win, seed, units, 0, 0, blockIdx.y, channels, false);
+    return;
+  }
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int ch = blockIdx.y;
+  const bool full = start != 0 || gridDim.z > 1;
+  // Each training mode has 44 windows per channel. Distribute them
+  // consecutively so a wave can finish one channel and start the next.
+  if (gridDim.z > 1) {
+    ch = k / train;
+    k %= train;
+    if (ch >= channels)
+      return;
+  }
+  if (pending_fit(ch, k, start, length, pair_width))
+    fit_lags<false>(data, win, dest, units, start, k, ch, channels, full);
+}
 // The same price and tie order as filter::best_entropy_within. No codebook
 // can cost more than the valid 24-bit raw encoding. Width 25 is rejected.
 // Encoding: [9:0] bits, [14:10] low bits, [16:15] book, [20:17] FIR shift,
@@ -204,6 +222,32 @@ __device__ inline void consider(unsigned &best, unsigned cost, unsigned w,
   if (cost < (best & 1023))
     best = cost | (w << 10) | (book << 15);
 }
+// The first two books start at widths a and b, the third at c.
+// Relative to b = nbits(span / 8), a is b or b-1 and c is b or b+1.
+// Index the four width combinations by the four high residual bits.
+// At b=0 the lowest bit is the sign, needed for abs(x) at c=0.
+struct PriceTable {
+  unsigned long long sums[64]{};
+  constexpr PriceTable() {
+    for (unsigned i = 0; i < 64; ++i) {
+      unsigned top = i & 15, z = top >> 1;
+      unsigned u = (i & 32) ? top : z;
+      unsigned twice = (i & 16) ? z : top;
+      unsigned h = twice >> 1;
+      unsigned m = (twice + 1) >> 1, n = (h + 1) >> 1, p = (h + 2) >> 2;
+      // Subtract the fixed three bits for book 1. For valid inputs
+      // u <= 8 and z, m <= 7. The seven fields sum to at most
+      // 240, 80, 280, 120, 320, 200 and 120 over 40 samples.
+      unsigned a0 = u > 2 ? u - 2 : 0;
+      unsigned a1 = (u >> 1) > 2 ? (u >> 1) - 2 : 0;
+      unsigned low = a0 | (a1 << 8) | (z << 15) | ((z >> 1) << 24);
+      unsigned high =
+          (m + (m != 0)) | ((n + (n != 0)) << 9) | ((p + (p != 0)) << 17);
+      sums[i] = low | (static_cast<unsigned long long>(high) << 32);
+    }
+  }
+};
+__device__ const PriceTable prices{};
 template <int N = 40, int stride = 64>
 __device__ inline unsigned price(const int *row, int lo, int hi) {
   unsigned span = max(-lo, hi + 1) - 1;
@@ -215,24 +259,20 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
   // value to nearest by adding half a unit before the shift.
   unsigned a = nbits(span / 9), b = nbits(span >> 3);
   unsigned c = lo >= -7 && hi <= 7 ? 0 : nbits((2 * span + 1) / 15);
-  unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, c0 = 0, c1 = 0, c2 = 0;
+  static_assert(N <= 40);
+  unsigned offset = ((b - a) << 5) | ((c - b) << 4);
+  unsigned long long total = 0;
 #pragma unroll 4
   for (int k = 0; k < N; k++) {
     int x = row[k * stride];
     unsigned v = fold(x);
-    unsigned u = v >> a;
-    a0 += max(3u, 1 + u);
-    a1 += max(3u, 1 + (u >> 1));
-    unsigned z = v >> b;
-    b0 += z;
-    b1 += z >> 1;
-    unsigned h = v >> c;
-    unsigned m = c ? (v + ((1u << c) >> 1)) >> c : unsigned(abs(x));
-    unsigned n = (h + 1) >> 1, p = (h + 2) >> 2;
-    c0 += m + (m != 0);
-    c1 += n + (n != 0);
-    c2 += p + (p != 0);
+    unsigned top = (2 * v + unsigned(x < 0)) >> b;
+    total += prices.sums[offset + top];
   }
+  unsigned a0 = (total & 255) + 3 * N, a1 = ((total >> 8) & 127) + 3 * N;
+  unsigned b0 = (total >> 15) & 511, b1 = (total >> 24) & 127;
+  unsigned c0 = (total >> 32) & 511, c1 = (total >> 41) & 255;
+  unsigned c2 = (total >> 49) & 127;
   consider(best, a0 + a * N, a, 1);
   consider(best, a1 + (a + 1) * N, a + 1, 1);
   consider(best, b0 + (b + 2) * N, b, 2);
@@ -242,17 +282,35 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
   consider(best, c2 + (c + 3) * N, c + 2, 3);
   return best;
 }
-template <int N = 40, int stride = 64>
+// A lane keeps the last eight inputs in registers. Warm-up starts
+// with zero history. A price trial sees the actual samples before x.
+struct Samples {
+  int last[8]{};
+  template <int order = 8>
+  __device__ inline long long push(int sample, const int *q) {
+    long long sum = 0;
+#pragma unroll
+    for (int j = 0; j < order; ++j)
+      sum += (long long)last[j] * q[j];
+#pragma unroll
+    for (int j = order - 1; j > 0; --j)
+      last[j] = last[j - 1];
+    last[0] = sample;
+    return sum;
+  }
+};
+template <int N = 40, int stride = 64, int order = 8>
 __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
                                int b, int &prev, int &older, int *row) {
+  Samples samples;
+#pragma unroll
+  for (int j = 0; j < order; ++j)
+    samples.last[j] = x[-1 - j];
   int lo = 8388607, hi = -8388608;
   bool bad = false;
 #pragma unroll 4
   for (int i = 0; i < N; i++) {
-    long long sum = 0;
-#pragma unroll
-    for (int j = 0; j < 8; j++)
-      sum += (long long)x[i - j - 1] * q[j];
+    long long sum = samples.push<order>(x[i], q);
     long long y = (long long)x[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     bad |= y < -8388608LL || y > 8388607LL;
@@ -265,18 +323,16 @@ __device__ inline unsigned run(const int *x, const int *q, int shift, int a,
   unsigned bits = bad ? rejected : price<N, stride>(row, lo, hi);
   return bits;
 }
+template <int order = 8>
 __device__ inline void warm_history(const int *warm, const int *q, int shift,
                                     int a, int b, int &prev, int &older) {
+  Samples samples;
   prev = older = 0;
 // Reset at the start of the 64-sample warm-up, then saturate as in
 // history_after. Real PCM preceding the warm-up is not filter state.
 #pragma unroll 4
   for (int i = -64; i < 0; i++) {
-    long long sum = 0;
-#pragma unroll
-    for (int j = 0; j < 8; j++)
-      if (i - j - 1 >= -64)
-        sum += (long long)warm[i - j - 1] * q[j];
+    long long sum = samples.push<order>(warm[i], q);
     long long y = (long long)warm[i] -
                   ((sum + (long long)b * older + (long long)a * prev) >> shift);
     older = prev;
@@ -340,13 +396,18 @@ __device__ inline unsigned design(const Fit &fit, int mode, int taps, int id,
   int a = mode ? int(round(win[552 + 2 * (mode - 1)] * scale)) : 0;
   int b = taps == 2 ? int(round(win[553 + 2 * (mode - 1)] * scale)) : 0;
   int prev = 0, older = 0;
-  if (mode)
-    warm_history(x - (40 - N), q, shift, a, b, prev, older);
+  // Two feedback taps leave room for at most six FIR coefficients.
+  if (taps == 2)
+    warm_history<6>(x - (40 - N), q, shift, a, b, prev, older);
+  else if (mode)
+    warm_history<8>(x - (40 - N), q, shift, a, b, prev, older);
   unsigned width = 1 + nbits(fold(prev) | (taps == 2 ? fold(older) : 0u));
   unsigned state_bits = min(15u, width), skip = width - state_bits;
   prev = int(unsigned(prev >> skip) << skip);
   older = int(unsigned(older >> skip) << skip);
-  unsigned bits = run<N, stride>(x, q, shift, a, b, prev, older, row);
+  unsigned bits = taps == 2
+                      ? run<N, stride, 6>(x, q, shift, a, b, prev, older, row)
+                      : run<N, stride>(x, q, shift, a, b, prev, older, row);
   if (plan) {
     int mask = 0;
 #pragma unroll
@@ -544,9 +605,13 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
             taps ? description(unsigned(abs(a) | abs(b)), taps) : 0;
 
         if (id == 8 || taps) {
-          unsigned bits = restart
-                              ? run<32, 16>(x, plan.q, shift, a, b, p, o, row)
-                              : run<40, 16>(x, plan.q, shift, a, b, p, o, row);
+          unsigned bits;
+          if (restart)
+            bits = run<32, 16>(x, plan.q, shift, a, b, p, o, row);
+          else if (taps == 2)
+            bits = run<40, 16, 6>(x, plan.q, shift, a, b, p, o, row);
+          else
+            bits = run<40, 16>(x, plan.q, shift, a, b, p, o, row);
           if (bits != rejected) {
             unsigned desc = id == 8 ? 0 : fir + (shift == cap ? 0 : iir / 4);
             choice = key((bits & 1023) + desc, id == 8 ? 1 : 2 + id * 2);
@@ -620,12 +685,15 @@ __global__ void choose(int *data, const unsigned *costs, int units,
 static bool prepare(Lpc *c, int units, int start, int length, int modes,
                     int paired = 0) {
   int span = length + (paired ? start : 0);
+  int groups = (span + 31) / 32 + (modes == 1);
+  dim3 grid(groups, c->channels, modes);
+  if (modes > 1)
+    grid = dim3((c->channels * train + 31) / 32, 1, modes);
+  lags<<<grid, 32, 0, c->io.stream>>>(c->data, c->win, c->dest, units, start,
+                                      length, paired, c->channels, c->seed);
+  CHECK(hipGetLastError());
   if (!length)
     return true;
-  lags<false>
-      <<<dim3((span + 31) / 32, c->channels, modes), 32, 0, c->io.stream>>>(
-          c->data, c->win, c->dest, units, start, length, paired);
-  CHECK(hipGetLastError());
   score<<<dim3((span + 7) / 8, c->channels, modes), 64, 0, c->io.stream>>>(
       c->plans, c->data, c->win, c->dest, units, start, length, paired);
   CHECK(hipGetLastError());
@@ -746,7 +814,8 @@ __global__ void pack_stream(const Pick *picks, const unsigned *codes,
   int base = ch * units + k;
   // Channel ranges partition [0,channels). Each packet occupies n slots.
   unsigned *dst = out + capacity_words * (ch * units + n * k);
-  __shared__ unsigned buf[capacity_words * 64], scan[2], bad, meta;
+  extern __shared__ unsigned buf[];
+  __shared__ unsigned scan[2], bad, meta;
   if (i == 0)
     bad = 0;
   for (int j = i; j < capacity_words * n; j += 64)
@@ -896,8 +965,6 @@ static bool kernels(Lpc *c, int units, int modes) {
       return false;
   } else if (!prepare(c, units, 0, units, 1))
     return false;
-  lags<true><<<n, 1, 0, stream>>>(c->data, c->win, c->seed, units, 0, n, 0);
-  CHECK(hipGetLastError());
   if (modes > 1)
     histories<false, true>
         <<<n, 16, 0, stream>>>(c->data, c->win, c->dest, c->plans, units,
@@ -911,9 +978,9 @@ static bool kernels(Lpc *c, int units, int modes) {
   encode_winners<<<(count + 63) / 64, 64, 0, stream>>>(
       c->data, c->win, c->picks, c->codes, c->books, units, count, c->costs);
   CHECK(hipGetLastError());
-  pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64, 0,
-                stream>>>(c->picks, c->codes, c->mapped, units, count,
-                          c->layout, modes, c->costs);
+  pack_stream<<<dim3(units, c->layout.streams, n / c->layout.channels), 64,
+                c->packet_bytes, stream>>>(c->picks, c->codes, c->mapped, units,
+                                           count, c->layout, modes, c->costs);
   CHECK(hipGetLastError());
   return true;
 }
@@ -954,8 +1021,20 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
   CHECK(hipEventCreateWithFlags(&c->done, completion_flags));
   c->layout.channels = layout[0];
   c->layout.streams = layout[1];
-  for (int i = 0; i < 4; i++)
-    c->layout.ends[i] = layout[2 + i];
+  // A block packs one substream. Size its shared buffer once from
+  // the widest range in the channel partition.
+  int first = 0, widest = 0;
+  for (int i = 0; i < c->layout.streams; ++i) {
+    int end = layout[2 + i];
+    if (end <= first || end > c->layout.channels)
+      return false;
+    c->layout.ends[i] = end;
+    widest = std::max(widest, end - first);
+    first = end;
+  }
+  if (first != c->layout.channels)
+    return false;
+  c->packet_bytes = capacity_words * widest * sizeof(unsigned);
   CHECK(hipHostGetDevicePointer((void **)&c->mapped, c->io.host_out, 0));
   CHECK(hipMalloc(&c->codes, channels * 128 * 43 * sizeof(unsigned)));
   CHECK(hipMalloc(&c->books, 54 * sizeof(unsigned)));
