@@ -487,13 +487,31 @@ pub(crate) fn rows_over_with(
     frac_bits: u32,
     dependents: Dependents,
 ) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
+    let attempt =
+        |pivots, waiting| rows_in_order(want, given, frac_bits, dependents, pivots, waiting);
     match dependents {
-        Dependents::Refused => rows_in_order(want, given, frac_bits, dependents, Pivots::Cheapest),
-        Dependents::WrittenLast => {
-            rows_in_order(want, given, frac_bits, dependents, Pivots::Cheapest)
-                .or_else(|| rows_in_order(want, given, frac_bits, dependents, Pivots::Loudest))
-        }
+        Dependents::Refused => attempt(Pivots::Cheapest, Waiting::ToTheEnd),
+        // 🔴 Every order that keeps next-to-nothing outputs waiting before
+        // any that does not: a pivot on one is what waiting is there to
+        // avoid, so it is the last thing tried, not a way out of the first.
+        Dependents::WrittenLast => attempt(Pivots::Cheapest, Waiting::ToTheEnd)
+            .or_else(|| attempt(Pivots::Loudest, Waiting::ToTheEnd))
+            .or_else(|| attempt(Pivots::Cheapest, Waiting::WhileOthersCan))
+            .or_else(|| attempt(Pivots::Loudest, Waiting::WhileOthersCan)),
     }
+}
+
+/// How long a next-to-nothing output waits under
+/// [`Dependents::WrittenLast`] — see [`rows_in_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waiting {
+    /// Until the dependent outputs are written last: it is never a pivot.
+    ToTheEnd,
+    /// While some other output can be written. An object only just reaching
+    /// a speaker no other feeds is next to nothing and no dependent; waiting
+    /// behind a loud output the others already make, which is never a pivot
+    /// either, it would wait for ever and the presentation be refused.
+    WhileOthersCan,
 }
 
 /// Which output [`rows_in_order`] writes next, of those a channel holds a
@@ -520,6 +538,7 @@ fn rows_in_order(
     frac_bits: u32,
     dependents: Dependents,
     pivots: Pivots,
+    waiting: Waiting,
 ) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
     let n = want.len();
     let mut shifts = given.map_or_else(|| vec![0; n], <[u8]>::to_vec);
@@ -555,6 +574,8 @@ fn rows_in_order(
     let mut left: Vec<usize> = (0..n).collect();
 
     let mut remaining = want.to_vec();
+    // Whether next-to-nothing outputs wait this round — see below.
+    let mut patient = true;
     while !left.is_empty() {
         // 🔴 The channel of the same number first. The cost of a row says
         // nothing about what it leaves for the rows after it, and a greedy
@@ -583,7 +604,9 @@ fn rows_in_order(
             .map(|output| size_of(&want[*output]))
             .fold(0.0f64, f64::max);
         let waits = |output: usize| {
-            dependents == Dependents::WrittenLast && size_of(&want[output]) <= NEGLIGIBLE * loudest
+            patient
+                && dependents == Dependents::WrittenLast
+                && size_of(&want[output]) <= NEGLIGIBLE * loudest
         };
         for (&output, g) in left.iter().zip(&remaining) {
             if waits(output) {
@@ -651,6 +674,14 @@ fn rows_in_order(
                 }
                 break;
             }
+            // 🔴 And a next-to-nothing output that waited may be no dependent
+            // at all but the only one left that is not — see
+            // [`Waiting::WhileOthersCan`]. With nothing else to write it is
+            // offered as a pivot once, and waits again after it.
+            if waiting == Waiting::WhileOthersCan && left.iter().any(|output| waits(*output)) {
+                patient = false;
+                continue;
+            }
             if std::env::var_os("HZ_FOLD").is_some() {
                 eprintln!(
                     "fold: no channel holds a real part of an output the {n}-channel presentation still needs: {left:?}"
@@ -676,6 +707,7 @@ fn rows_in_order(
         assignment[channel] = output as u8;
         taken[channel] = true;
         left.retain(|which| *which != output);
+        patient = true;
     }
 
     if rows.len() > AT_MOST_ROWS {
@@ -1051,7 +1083,8 @@ mod tests {
                 Some(&shifts),
                 PRESENTATION_BITS,
                 Dependents::WrittenLast,
-                Pivots::Cheapest
+                Pivots::Cheapest,
+                Waiting::ToTheEnd,
             )
             .is_none(),
             "the cheapest pivot asks for nine"
@@ -1065,6 +1098,45 @@ mod tests {
         .expect("made from the loudest");
         let miss = worst_miss(&held, &presentation, &written);
         assert!(miss < 1e-3, "missed by {miss}");
+    }
+
+    /// A 5.1 of objects at two places — its left and centre one element at
+    /// two gains, its surrounds one row twice — and an object only just
+    /// reaching its right, which no other feeds. The right is independent but
+    /// next to nothing, so it waits behind the loud surround the others
+    /// already make; with nothing else to write it has to be offered as a
+    /// pivot rather than wait for ever.
+    #[test]
+    fn a_quiet_independent_output_does_not_wait_for_ever() {
+        let held: Vec<Vec<f64>> = (0..6)
+            .map(|channel| {
+                let mut row = vec![0.0; 6];
+                row[channel] = 1.0;
+                row
+            })
+            .collect();
+        for quiet in [1e-5, 1e-4, 4e-4] {
+            let presentation = Presentation {
+                channels: 6,
+                rows: vec![
+                    vec![0.0, 0.5, 0.0, 0.0, 0.0, 0.0],
+                    vec![0.0, 0.0, quiet, 0.0, 0.0, 0.0],
+                    vec![0.0, 0.25, 0.0, 0.0, 0.0, 0.0],
+                    vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    vec![0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+                    vec![0.0, 0.0, 0.5, 0.5, 0.0, 0.0],
+                ],
+            };
+            let want = coordinates(&held, &presentation).expect("in the span");
+            assert!(
+                rows_over_with(&want, None, PRESENTATION_BITS, Dependents::Refused).is_none(),
+                "{quiet}: the plain order refuses it"
+            );
+            let written = rows_over_with(&want, None, PRESENTATION_BITS, Dependents::WrittenLast)
+                .unwrap_or_else(|| panic!("{quiet}: the right is offered as a pivot"));
+            let miss = worst_miss(&held, &presentation, &written);
+            assert!(miss < 1e-3, "{quiet}: missed by {miss}");
+        }
     }
 
     /// A stereo, a 5.1 and the elements, over six elements.

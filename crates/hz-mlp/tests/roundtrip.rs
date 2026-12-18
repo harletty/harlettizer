@@ -990,7 +990,7 @@ fn a_fold_the_domain_cannot_hold_is_counted_and_not_written() {
 /// each narrow presentation its fold, a zero output a channel of zeros.
 #[test]
 fn a_programme_whose_objects_share_one_place_carries_its_folds() {
-    objects_at_one_place_carry_their_folds(0.0);
+    objects_at_one_place_carry_their_folds(0.0, FrontLeft::EveryObject);
 }
 
 /// Next to the zero rows, a front left the objects only just reach: an
@@ -999,15 +999,33 @@ fn a_programme_whose_objects_share_one_place_carries_its_folds() {
 #[test]
 fn a_front_left_the_objects_only_just_reach_carries_its_folds() {
     for front_left in [1e-6, 1e-5, 5e-5, 2e-4, 6e-4] {
-        objects_at_one_place_carry_their_folds(front_left);
+        objects_at_one_place_carry_their_folds(front_left, FrontLeft::EveryObject);
     }
+}
+
+/// And a front left only one faint object reaches: an output no other makes,
+/// next to nothing, behind the loud outputs the others already make.
+#[test]
+fn a_front_left_only_one_faint_object_reaches_carries_its_folds() {
+    for front_left in [1e-5, 5e-5, 2e-4, 6e-4] {
+        objects_at_one_place_carry_their_folds(front_left, FrontLeft::OneObject);
+    }
+}
+
+/// Which objects reach the front left.
+#[derive(Clone, Copy, Debug)]
+enum FrontLeft {
+    /// All of them, at one gain: a row the others already make.
+    EveryObject,
+    /// The last object alone: a row no other makes.
+    OneObject,
 }
 
 /// Eleven objects at one place and a low frequency element, folded to 2.0,
 /// 5.1 and 7.1 with each object's gain the same: the 5.1 and 7.1 rows are one
 /// row at several gains, the 7.1's backs zero and both front lefts at
 /// `front_left`.
-fn objects_at_one_place_carry_their_folds(front_left: f64) {
+fn objects_at_one_place_carry_their_folds(front_left: f64, reach: FrontLeft) {
     use hz_mlp::hierarchy::Presentation;
     const ELEMENTS: usize = 12;
     // One restart interval and a little of the next.
@@ -1033,8 +1051,16 @@ fn objects_at_one_place_carry_their_folds(front_left: f64) {
         row[0] = 1.0;
         row
     };
+    let left = match reach {
+        FrontLeft::EveryObject => of_objects(front_left),
+        FrontLeft::OneObject => {
+            let mut row = vec![0.0; ELEMENTS];
+            row[ELEMENTS - 1] = front_left;
+            row
+        }
+    };
     let five = vec![
-        of_objects(front_left),
+        left.clone(),
         of_objects(0.062),
         of_objects(0.834),
         low.clone(),
@@ -1042,7 +1068,7 @@ fn objects_at_one_place_carry_their_folds(front_left: f64) {
         of_objects(0.07),
     ];
     let seven = vec![
-        of_objects(front_left),
+        left,
         of_objects(0.062),
         of_objects(0.834),
         low,
@@ -1072,12 +1098,12 @@ fn objects_at_one_place_carry_their_folds(front_left: f64) {
     assert_eq!(stats.folds_asked, 2, "two restart intervals, both asked");
     assert_eq!(
         stats.folds_carried, stats.folds_asked,
-        "front left {front_left}: every interval carries its folds: {:?}",
+        "front left {front_left} ({reach:?}): every interval carries its folds: {:?}",
         stats.folds_refused
     );
     assert_eq!(
         stats.folds_with_dependents, stats.folds_asked,
-        "front left {front_left}: and only because the dependent outputs were written last"
+        "front left {front_left} ({reach:?}): and only because the dependent outputs were written last"
     );
     assert!(stats.folds_refused.is_empty());
 

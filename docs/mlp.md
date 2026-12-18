@@ -1959,7 +1959,14 @@ needs the channels to stay a basis. What that takes, and is done:
 - **Next to nothing waits.** An output a thousandth or less of the loudest
   still to be written (`NEGLIGIBLE`) is not a pivot while a louder one is
   left: stored in a channel, it makes the next rows ask for a hundred thousand
-  times what they want.
+  times what they want. It waits only while something else can be written:
+  an object only just reaching a speaker no other feeds is next to nothing
+  and no dependent, and waiting behind a loud output the others already make,
+  it would wait for ever. So where every order that keeps it waiting fails,
+  the two orders are tried once more with it offered as a pivot when nothing
+  else can be written, the rest waiting again after it (`Waiting` in
+  [`hz_mlp::hierarchy`](../crates/hz-mlp/src/hierarchy.rs)) — last, since a
+  pivot on next to nothing is what waiting is there to avoid.
 - **The loudest first, if the cheapest fails.** Outputs that are one signal at
   several gains are made from whichever of them goes first, and from the
   quietest the rest ask for its gain over theirs — thirteen, on a 5.1 of
