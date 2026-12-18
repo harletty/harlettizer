@@ -366,8 +366,13 @@ pub fn rows_over(
     shifts: &[u8],
     frac_bits: u32,
 ) -> Option<(Vec<Primitive>, Vec<u8>)> {
-    rows_over_with(&coordinates(held, presentation)?, Some(shifts), frac_bits)
-        .map(|(rows, order, _)| (rows, order))
+    rows_over_with(
+        &coordinates(held, presentation)?,
+        Some(shifts),
+        frac_bits,
+        Dependents::Refused,
+    )
+    .map(|(rows, order, _)| (rows, order))
 }
 
 /// As [`rows_over`], with each channel's output shift chosen as its row is
@@ -397,7 +402,53 @@ pub fn rows_over_choosing_shifts(
     presentation: &Presentation,
     frac_bits: u32,
 ) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
-    rows_over_with(&coordinates(held, presentation)?, None, frac_bits)
+    rows_over_with(
+        &coordinates(held, presentation)?,
+        None,
+        frac_bits,
+        Dependents::Refused,
+    )
+}
+
+/// What [`rows_over_with`] does with an output the channels it has already
+/// written can make on their own.
+///
+/// # Why there are such outputs
+///
+/// A presentation's rows need not be independent. An element the master has
+/// switched off folds to nothing, so a 5.1 whose objects are all off but one
+/// has a zero row for every channel that object does not reach; and two
+/// channels fed by the same single element are the same row at two gains.
+/// The hierarchy stores what such a presentation *spans*, and fills its
+/// other channels with elements — so its prefix carries one channel per
+/// independent row and an element in each of the rest.
+///
+/// # Why the plain order cannot write them
+///
+/// A row assigns its destination, and the writer keeps every channel it
+/// has not yet written spanning what the outputs still to come are made of,
+/// which is what lets it solve each output over what the channels hold.
+/// That is only possible for an output that holds a real part of a channel
+/// not yet written. A dependent output holds none: by the time it comes up
+/// it is all in the channels already written, and the filled channels it
+/// could go into hold elements nothing asks for any more. So the plain
+/// writer finds no pair and refuses the presentation, and the interval is
+/// written with the leading elements.
+///
+/// # And why they can be written anyway
+///
+/// The channels already written are outputs and are never written again.
+/// Once every output left is made of them alone, each can be written into
+/// any channel not yet written — losing an element no output needs — by a
+/// row that reads only the written ones. Nothing then needs the state to
+/// stay a basis, which is the one thing that was in the way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dependents {
+    /// Refuse the presentation, as the writer always has. Kept as the first
+    /// attempt so that an interval it writes is written as it always was.
+    Refused,
+    /// Write them last, from the channels already written.
+    WrittenLast,
 }
 
 /// The coordinates do not depend on the output shifts. Solve once for
@@ -434,6 +485,41 @@ pub(crate) fn rows_over_with(
     want: &[Vec<f64>],
     given: Option<&[u8]>,
     frac_bits: u32,
+    dependents: Dependents,
+) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
+    match dependents {
+        Dependents::Refused => rows_in_order(want, given, frac_bits, dependents, Pivots::Cheapest),
+        Dependents::WrittenLast => {
+            rows_in_order(want, given, frac_bits, dependents, Pivots::Cheapest)
+                .or_else(|| rows_in_order(want, given, frac_bits, dependents, Pivots::Loudest))
+        }
+    }
+}
+
+/// Which output [`rows_in_order`] writes next, of those a channel holds a
+/// real part of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pivots {
+    /// The channel of the same number first, then the row cheapest to say:
+    /// the order every presentation has always been written in.
+    Cheapest,
+    /// The loudest output first. Only where the outputs are not independent,
+    /// and only after the cheapest order has failed: outputs that are one
+    /// signal at several gains are all made from whichever of them is written
+    /// first, and made from the quietest the others ask for its gain over
+    /// theirs — measured at thirteen, for a 5.1 whose objects all sat at one
+    /// place, which one shift for every channel cannot say. Made from the
+    /// loudest, no row asks for more than one.
+    Loudest,
+}
+
+/// [`rows_over_with`], in one order of pivots.
+fn rows_in_order(
+    want: &[Vec<f64>],
+    given: Option<&[u8]>,
+    frac_bits: u32,
+    dependents: Dependents,
+    pivots: Pivots,
 ) -> Option<(Vec<Primitive>, Vec<u8>, Vec<u8>)> {
     let n = want.len();
     let mut shifts = given.map_or_else(|| vec![0; n], <[u8]>::to_vec);
@@ -480,11 +566,29 @@ pub(crate) fn rows_over_with(
         // diagonal is there to be taken.
         let mut best: Option<(f64, usize, usize, Vec<f64>)> = None;
         let mut straight: Option<(f64, usize, usize, Vec<f64>)> = None;
+        let mut best_widest = f64::INFINITY;
         for (rhs, &output) in remaining.iter_mut().zip(&left) {
             rhs.copy_from_slice(&want[output]);
         }
         expand_many(&state, &mut remaining[..left.len()])?;
+        // 🔴 And under [`Dependents::WrittenLast`], not an output that is next
+        // to nothing while one that is not is still to come. A fold row can
+        // be a few parts in a hundred thousand of its loudest neighbour — an
+        // object just inside a speaker's reach — and a pivot on it stores that
+        // in a channel that then has to make the loud ones, at coefficients
+        // a hundred thousand times too wide for the field. Left to the end,
+        // it is made from what the others left, like any dependent output.
+        let loudest = left
+            .iter()
+            .map(|output| size_of(&want[*output]))
+            .fold(0.0f64, f64::max);
+        let waits = |output: usize| {
+            dependents == Dependents::WrittenLast && size_of(&want[output]) <= NEGLIGIBLE * loudest
+        };
         for (&output, g) in left.iter().zip(&remaining) {
+            if waits(output) {
+                continue;
+            }
             let widest_of = g.iter().fold(0.0f64, |m, c| m.max(c.abs()));
             for channel in 0..n {
                 // 🔴 Relative, and not a machine epsilon either. The cascade's
@@ -498,6 +602,18 @@ pub(crate) fn rows_over_with(
                 }
                 let back = f64::from(shifts.get(channel).copied().unwrap_or(0));
                 let widest = widest_of / back.exp2();
+                if pivots == Pivots::Loudest {
+                    // Louder first, and the cheapest of the loudest.
+                    let cost = (-size_of(&want[output]), widest);
+                    if best.as_ref().is_none_or(|(_, out, _, _)| {
+                        let held = (-size_of(&want[*out]), best_widest);
+                        cost < held
+                    }) {
+                        best_widest = widest;
+                        best = Some((widest, output, channel, g.clone()));
+                    }
+                    continue;
+                }
                 if channel == output {
                     straight = Some((widest, output, channel, g.clone()));
                 }
@@ -507,6 +623,34 @@ pub(crate) fn rows_over_with(
             }
         }
         let Some((_, output, channel, g)) = straight.or(best) else {
+            if dependents == Dependents::WrittenLast
+                && let Some(dependent) =
+                    in_the_written(&remaining[..left.len()], &left, &taken, want)
+            {
+                // Every output left is made of the channels already written,
+                // so the rest go into the channels not yet written, the same
+                // number first, each read off the written ones alone.
+                for (output, g) in dependent {
+                    let channel = if taken[output] {
+                        (0..n).find(|channel| !taken[*channel])?
+                    } else {
+                        output
+                    };
+                    write(
+                        &mut rows,
+                        &mut shifts,
+                        given,
+                        channel,
+                        output,
+                        &g,
+                        n,
+                        frac_bits,
+                    )?;
+                    assignment[channel] = output as u8;
+                    taken[channel] = true;
+                }
+                break;
+            }
             if std::env::var_os("HZ_FOLD").is_some() {
                 eprintln!(
                     "fold: no channel holds a real part of an output the {n}-channel presentation still needs: {left:?}"
@@ -515,30 +659,16 @@ pub(crate) fn rows_over_with(
             return None;
         };
 
-        // Where the shifts are chosen, this channel's is the smallest that
-        // says its row in one matrix.
-        if given.is_none() {
-            let widest = g.iter().fold(0.0f64, |m, c| m.max(c.abs()));
-            shifts[channel] = (0..=crate::frame::MAX_OUTPUT_SHIFT)
-                .find(|shift| widest / f64::from(*shift).exp2() <= REACH)
-                .unwrap_or(crate::frame::MAX_OUTPUT_SHIFT);
-        }
-        // What the channel has to end up holding: the row, made smaller by the
-        // dead bits a decoder will shift it back up by.
-        let back = f64::from(shifts.get(channel).copied().unwrap_or(0));
-        let smaller = (-back).exp2();
-        let row: Vec<f64> = g.iter().map(|coefficient| coefficient * smaller).collect();
-        if say(&mut rows, channel, &row, frac_bits).is_none() {
-            if std::env::var_os("HZ_FOLD").is_some() {
-                eprintln!(
-                    "fold: output {output} of the {n}-channel presentation asks channel {channel} for {:?}",
-                    row.iter()
-                        .map(|c| (c * 1e3).round() / 1e3)
-                        .collect::<Vec<_>>()
-                );
-            }
-            return None;
-        }
+        let smaller = write(
+            &mut rows,
+            &mut shifts,
+            given,
+            channel,
+            output,
+            &g,
+            n,
+            frac_bits,
+        )?;
         state[channel] = want[output]
             .iter()
             .map(|coordinate| coordinate * smaller)
@@ -552,6 +682,108 @@ pub(crate) fn rows_over_with(
         return None;
     }
     Some((rows, assignment, shifts))
+}
+
+/// The largest coefficient of a row.
+fn size_of(row: &[f64]) -> f64 {
+    row.iter().fold(0.0f64, |m, value| m.max(value.abs()))
+}
+
+/// How small an output is, against the loudest one a presentation still has
+/// to write, before it waits for the others — see [`rows_over_with`].
+///
+/// A thousandth, sixty decibels. Below it a pivot asks the next rows for a
+/// thousand times what they want, past the field's `1.9³` and the seven
+/// bits of output shift together; above it the fold has a real channel there
+/// and the plain order writes it as it always has.
+pub(crate) const NEGLIGIBLE: f64 = 1e-3;
+
+/// Write output `output` into `channel` from its coordinates `g` over what
+/// the channels hold, and say how much smaller than the output the channel
+/// ends up — `2^-shift`, the shift being chosen here where it is not given.
+#[allow(clippy::too_many_arguments)]
+fn write(
+    rows: &mut Vec<Primitive>,
+    shifts: &mut [u8],
+    given: Option<&[u8]>,
+    channel: usize,
+    output: usize,
+    g: &[f64],
+    n: usize,
+    frac_bits: u32,
+) -> Option<f64> {
+    // Where the shifts are chosen, this channel's is the smallest that
+    // says its row in one matrix.
+    if given.is_none() {
+        let widest = g.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+        shifts[channel] = (0..=crate::frame::MAX_OUTPUT_SHIFT)
+            .find(|shift| widest / f64::from(*shift).exp2() <= REACH)
+            .unwrap_or(crate::frame::MAX_OUTPUT_SHIFT);
+    }
+    // What the channel has to end up holding: the row, made smaller by the
+    // dead bits a decoder will shift it back up by.
+    let back = f64::from(shifts.get(channel).copied().unwrap_or(0));
+    let smaller = (-back).exp2();
+    let row: Vec<f64> = g.iter().map(|coefficient| coefficient * smaller).collect();
+    if say(rows, channel, &row, frac_bits).is_none() {
+        if std::env::var_os("HZ_FOLD").is_some() {
+            eprintln!(
+                "fold: output {output} of the {n}-channel presentation asks channel {channel} for {:?}",
+                row.iter()
+                    .map(|c| (c * 1e3).round() / 1e3)
+                    .collect::<Vec<_>>()
+            );
+        }
+        return None;
+    }
+    Some(smaller)
+}
+
+/// The outputs left, each over the channels already written alone, in
+/// output order — or `None` if any of them still needs a channel that is
+/// not written yet. See [`Dependents`].
+///
+/// `g[i]` is output `left[i]` over what the channels hold. Its parts on
+/// the channels not yet written are what the cascade's own rounding left
+/// there, a few parts in ten thousand, and are dropped; past [`SETTLED`]
+/// of the output's own size they are a real part, and the output is not a
+/// dependent one.
+///
+/// 🔴 Of its own size, or of the [`NEGLIGIBLE`] share of the presentation's
+/// loudest output where that is more — `want` is every output over what
+/// the channels first held, which is what says how loud each is. The
+/// rounding the cascade leaves is the size of the loud outputs, not of the
+/// one being judged, and measured against an output a hundred-thousandth of
+/// its neighbours it is a real part of it when it is nothing at all.
+fn in_the_written(
+    g: &[Vec<f64>],
+    left: &[usize],
+    taken: &[bool],
+    want: &[Vec<f64>],
+) -> Option<Vec<(usize, Vec<f64>)>> {
+    let loudest = want.iter().map(|row| size_of(row)).fold(0.0f64, f64::max);
+    let mut out = Vec::with_capacity(left.len());
+    for (&output, g) in left.iter().zip(g) {
+        let size = size_of(g);
+        let own = size_of(&want[output]);
+        let floor = if own > 0.0 {
+            (NEGLIGIBLE * loudest / own).max(1.0)
+        } else {
+            1.0
+        };
+        let mut only = g.clone();
+        for (coordinate, written) in only.iter_mut().zip(taken) {
+            if !written {
+                if coordinate.abs() > SETTLED * size * floor {
+                    return None;
+                }
+                *coordinate = 0.0;
+            }
+        }
+        out.push((output, only));
+    }
+    out.sort_by_key(|(output, _)| *output);
+    Some(out)
 }
 
 /// One row of a triangle, said in as many matrices as the field needs.
@@ -722,6 +954,117 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What `rows` decode to, scaled back up by their shifts, against each
+    /// output of `presentation`: the worst miss over the outputs.
+    fn worst_miss(
+        held: &[Vec<f64>],
+        presentation: &Presentation,
+        (rows, assignment, shifts): &(Vec<Primitive>, Vec<u8>, Vec<u8>),
+    ) -> f64 {
+        let decoded = as_decoded(held, rows, assignment, presentation.channels);
+        let mut worst = 0.0f64;
+        for (output, wanted) in presentation.rows.iter().enumerate() {
+            let channel = assignment
+                .iter()
+                .position(|o| usize::from(*o) == output)
+                .expect("every output has a channel");
+            let up = f64::from(shifts[channel]).exp2();
+            for (got, want) in decoded[output].iter().zip(wanted) {
+                worst = worst.max((got * up - want).abs());
+            }
+        }
+        worst
+    }
+
+    /// Four channels holding four elements, and a presentation of them whose
+    /// rows are not independent: a zero output, which is what a channel no
+    /// object reaches folds to, and one that is three times another, which is
+    /// what two channels fed by one element are. The plain order writes the
+    /// independent outputs and then finds no channel holding a real part of
+    /// the other two, and refuses; written last, from the channels already
+    /// written, both come out.
+    #[test]
+    fn outputs_the_others_already_make_are_written_last() {
+        let held: Vec<Vec<f64>> = (0..4)
+            .map(|channel| {
+                let mut row = vec![0.0; 4];
+                row[channel] = 1.0;
+                row
+            })
+            .collect();
+        let presentation = Presentation {
+            channels: 4,
+            rows: vec![
+                vec![0.2, 0.1, 0.0, 0.0],
+                vec![0.0; 4],
+                vec![0.6, 0.3, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let want = coordinates(&held, &presentation).expect("in the span");
+        assert!(
+            rows_over_with(&want, None, PRESENTATION_BITS, Dependents::Refused).is_none(),
+            "the plain order refuses a dependent output"
+        );
+        let written = rows_over_with(&want, None, PRESENTATION_BITS, Dependents::WrittenLast)
+            .expect("written last, they are written");
+        assert!(written.0.len() <= AT_MOST_ROWS);
+        let miss = worst_miss(&held, &presentation, &written);
+        assert!(miss < 1e-3, "missed by {miss}");
+    }
+
+    /// Outputs that are one signal at three gains, the quietest a hundred
+    /// thousandth of the loudest — an object just inside a speaker's reach —
+    /// and the others nine to one, at one shift for every channel. Pivoting on
+    /// the quietest asks the rest for a hundred thousand times it, and on the
+    /// cheaper of the other two asks the louder for nine, past the field's
+    /// 1.9 cubed; made from the loudest, nothing asks for more than one.
+    #[test]
+    fn dependent_outputs_are_made_from_the_loudest() {
+        let held: Vec<Vec<f64>> = (0..4)
+            .map(|channel| {
+                let mut row = vec![0.0; 4];
+                row[channel] = 1.0;
+                row
+            })
+            .collect();
+        let presentation = Presentation {
+            channels: 4,
+            rows: vec![
+                vec![1e-5, 1e-5, 0.0, 0.0],
+                vec![0.1, 0.1, 0.0, 0.0],
+                vec![0.9, 0.9, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let want = coordinates(&held, &presentation).expect("in the span");
+        let shifts = [0u8; 4];
+        assert!(
+            rows_over_with(&want, Some(&shifts), PRESENTATION_BITS, Dependents::Refused).is_none(),
+            "the plain order refuses them"
+        );
+        assert!(
+            rows_in_order(
+                &want,
+                Some(&shifts),
+                PRESENTATION_BITS,
+                Dependents::WrittenLast,
+                Pivots::Cheapest
+            )
+            .is_none(),
+            "the cheapest pivot asks for nine"
+        );
+        let written = rows_over_with(
+            &want,
+            Some(&shifts),
+            PRESENTATION_BITS,
+            Dependents::WrittenLast,
+        )
+        .expect("made from the loudest");
+        let miss = worst_miss(&held, &presentation, &written);
+        assert!(miss < 1e-3, "missed by {miss}");
     }
 
     /// A stereo, a 5.1 and the elements, over six elements.

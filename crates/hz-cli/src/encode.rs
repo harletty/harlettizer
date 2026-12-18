@@ -160,6 +160,10 @@ pub struct Config {
     /// Make the stream carry real folds rather than the leading elements: the
     /// channels become a hierarchy of presentations. See the command's help.
     pub presentations: bool,
+    /// Refuse the stream, once written, if any restart interval was written
+    /// with the leading elements in place of the folds `presentations` asks
+    /// for.
+    pub strict_presentations: bool,
     /// Report progress on standard error — see [`Progress`].
     pub progress: bool,
     /// Passes of the search that places each element on the fold's own cost —
@@ -1744,9 +1748,13 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         ),
         None => println!("  drc          none stated"),
     }
-    if config.presentations {
-        presentations_summary(&encoder.stats());
-    }
+    let refused_folds = if config.presentations {
+        let stats = encoder.stats();
+        presentations_summary(&stats, source.sample_rate());
+        stats.folds_refused
+    } else {
+        Vec::new()
+    };
     println!("  wrote        {}", config.out.display());
     // And what the guards make of it. Last, because it is a verdict on
     // everything above it, and because a caller reading the tail of a log
@@ -1765,6 +1773,20 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
         );
         overlay::verdict(&remarks, &config.out)?;
+    }
+    if config.strict_presentations && !refused_folds.is_empty() {
+        return Err(Error::refused(
+            &config.out,
+            format!(
+                "`--strict-presentations`: {} of the restart intervals carry the leading \
+                 elements in place of the folds, the first {} — see the summary",
+                refused_folds.len(),
+                refused_folds
+                    .first()
+                    .map(|first| describe_refused(first, source.sample_rate()))
+                    .unwrap_or_default()
+            ),
+        ));
     }
     #[cfg(hz_gpu)]
     if config.gpu == Some(false) {
@@ -2558,8 +2580,18 @@ fn ramp_of_states(states: &[(usize, Keyframe)], parts: &[Part], elements: usize)
 /// in its presentations instead, which is a stream that plays and is lossless
 /// and is not what was asked for — so it is said here rather than only under
 /// `HZ_FOLD`.
-fn presentations_summary(stats: &hz_mlp::encoder::Stats) {
+fn presentations_summary(stats: &hz_mlp::encoder::Stats, sample_rate: u32) {
     let refused = stats.folds_asked - stats.folds_carried;
+    // Carried only because the outputs other rows already make were written
+    // last — see `hz_mlp::hierarchy::Dependents` — which used to be refused.
+    let dependents = if stats.folds_with_dependents > 0 {
+        format!(
+            ", {} of them with outputs the other rows already make written last",
+            stats.folds_with_dependents
+        )
+    } else {
+        String::new()
+    };
     if stats.folds_asked == 0 {
         println!(
             "  presentations none: the programme is no wider than the widest fold, so the \
@@ -2567,7 +2599,7 @@ fn presentations_summary(stats: &hz_mlp::encoder::Stats) {
         );
     } else if refused == 0 {
         println!(
-            "  presentations the folds themselves, in every one of {} restart intervals",
+            "  presentations the folds themselves, in every one of {} restart intervals{dependents}",
             stats.folds_asked
         );
     } else {
@@ -2583,13 +2615,83 @@ fn presentations_summary(stats: &hz_mlp::encoder::Stats) {
             why.push(format!("{unwritable} had rows no cascade could write"));
         }
         println!(
-            "  presentations the folds in {} of {} restart intervals; the other {refused} carry \
-             the leading elements — {} — see HZ_FOLD=1",
+            "  presentations the folds in {} of {} restart intervals{dependents}; the other \
+             {refused} carry the leading elements — {} — see HZ_FOLD=1",
             stats.folds_carried,
             stats.folds_asked,
             why.join(" and ")
         );
+        for line in refused_runs(&stats.folds_refused, sample_rate, REFUSED_RUNS_LISTED) {
+            println!("                {line}");
+        }
     }
+}
+
+/// How many runs of refused intervals the summary lists before it counts the
+/// rest: enough for a programme that refuses in a few places, and a line
+/// count that stays readable for one that refuses all through.
+const REFUSED_RUNS_LISTED: usize = 12;
+
+/// The refused intervals as lines, consecutive ones refused for the same
+/// reason as one: `intervals 260–262, 27.733–28.053 s: the reason`. Past
+/// `most` runs, one line counts what is not listed.
+fn refused_runs(
+    refused: &[hz_mlp::encoder::RefusedFolds],
+    sample_rate: u32,
+    most: usize,
+) -> Vec<String> {
+    let mut runs: Vec<(hz_mlp::encoder::RefusedFolds, hz_mlp::encoder::RefusedFolds)> = Vec::new();
+    for interval in refused {
+        match runs.last_mut() {
+            Some((_, last))
+                if last.interval + 1 == interval.interval && last.why == interval.why =>
+            {
+                *last = *interval;
+            }
+            _ => runs.push((*interval, *interval)),
+        }
+    }
+    let seconds = |frame: u64| frame as f64 / f64::from(sample_rate.max(1));
+    let mut lines: Vec<String> = runs
+        .iter()
+        .take(most)
+        .map(|(first, last)| {
+            let which = if first.interval == last.interval {
+                format!("interval {}", first.interval)
+            } else {
+                format!("intervals {}–{}", first.interval, last.interval)
+            };
+            format!(
+                "{which}, {:.3}–{:.3} s: {}",
+                seconds(first.first_frame),
+                seconds(last.first_frame + last.frames),
+                first.why
+            )
+        })
+        .collect();
+    if runs.len() > most {
+        let rest: usize = runs[most..]
+            .iter()
+            .map(|(first, last)| (last.interval - first.interval + 1) as usize)
+            .sum();
+        lines.push(format!(
+            "and {rest} more intervals in {} more runs",
+            runs.len() - most
+        ));
+    }
+    lines
+}
+
+/// One refused interval, for a message that names only the first.
+fn describe_refused(refused: &hz_mlp::encoder::RefusedFolds, sample_rate: u32) -> String {
+    let seconds = |frame: u64| frame as f64 / f64::from(sample_rate.max(1));
+    format!(
+        "interval {} at {:.3}–{:.3} s, where {}",
+        refused.interval,
+        seconds(refused.first_frame),
+        seconds(refused.first_frame + refused.frames),
+        refused.why
+    )
 }
 
 /// What the stream's presentations are, over the elements it carries.
@@ -5068,6 +5170,7 @@ mod thread_tests {
             smooth_behind: SMOOTHING.behind,
             fold_hold: hz_cluster::place::HOLDING,
             presentations: case.presentations,
+            strict_presentations: false,
             progress: false,
             fold_search: hz_cluster::place::PASSES,
             settings: hz_io::settings::Settings::default(),
@@ -5662,5 +5765,53 @@ mod arrangement_tests {
             hz_mlp::arrange::apply(step, &mut stored);
         }
         assert_eq!(stored, source, "the round trip lost a sample");
+    }
+}
+
+#[cfg(test)]
+mod refused_folds_tests {
+    use super::refused_runs;
+    use hz_mlp::encoder::{FoldRefusal, RefusedFolds};
+
+    fn at(interval: u64, why: FoldRefusal) -> RefusedFolds {
+        RefusedFolds {
+            interval,
+            first_frame: interval * 5120,
+            frames: 5120,
+            why,
+        }
+    }
+
+    /// Consecutive intervals refused for one reason are one line, with the
+    /// time they span; a change of reason or a gap starts another.
+    #[test]
+    fn refused_intervals_are_listed_as_runs() {
+        let refused = [
+            at(260, FoldRefusal::Presentation(6)),
+            at(261, FoldRefusal::Presentation(6)),
+            at(262, FoldRefusal::Presentation(6)),
+            at(263, FoldRefusal::OverTheDomain),
+            at(265, FoldRefusal::Cascade),
+        ];
+        assert_eq!(
+            refused_runs(&refused, 48_000, 12),
+            [
+                "intervals 260–262, 27.733–28.053 s: the 6-channel presentation could not be \
+                 written over what the channels hold",
+                "interval 263, 28.053–28.160 s: the cascade would have left the codec's \
+                 twenty-four bits",
+                "interval 265, 28.267–28.373 s: no cascade could host the rows",
+            ]
+        );
+    }
+
+    /// Past the runs it lists, one line counts the rest.
+    #[test]
+    fn the_runs_not_listed_are_counted() {
+        let refused: Vec<RefusedFolds> =
+            (0..10).map(|n| at(n * 2, FoldRefusal::Hierarchy)).collect();
+        let lines = refused_runs(&refused, 48_000, 3);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[3], "and 7 more intervals in 7 more runs");
     }
 }

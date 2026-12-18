@@ -1915,6 +1915,88 @@ On the five minutes: elements byte for byte, every narrow presentation within
 correlation 1.000000, level within 0.0002 dB; FFmpeg silent. The folded slice
 is 1.055 of the reference, and folds cost 8.5 % over the fold-free stream.
 
+### Presentations whose rows are not independent
+
+A presentation's rows are written one output at a time, each **assigning** a
+channel of the prefix from what the channels hold. Writing a channel replaces
+what it held, so the order keeps the channels not yet written spanning what
+the outputs still to come are made of — which is what lets each output be
+solved over the channels as they stand — and an output may therefore only go
+into a channel it holds a real part of, a hundredth of its largest coordinate
+(`WORTH_COMPUTING`).
+
+That is only possible for an output that is independent of the ones already
+written. A fold's rows often are not:
+
+- an element the master has switched off folds to nothing, so a 7.1 whose
+  objects are all in front has **zero rows** for its backs;
+- objects that sit at one place — as a programme's opening can, before
+  anything moves — fold to **one row at several gains**: every channel of the
+  5.1 is the objects' sum at its own gain, or the low frequency element;
+- and an output can be **next to nothing** without being zero, an object just
+  inside a speaker's reach giving it a hundred-thousandth of its neighbours.
+
+The hierarchy stores what such a presentation spans and fills its other
+channels with elements ([`hz_mlp::hierarchy`](../crates/hz-mlp/src/hierarchy.rs)). By the time a dependent output
+comes up it is made entirely of channels already written, and the channels
+left hold elements no output needs: the order finds no pair, refuses the
+presentation, and the interval is written with the leading elements — the
+summary's *rows no cascade could write*. Measured on a synthetic master of
+eleven objects and an LFE with every object at one place for its first three
+seconds: 28 of the 28 restart intervals there refused, the other 47 carried.
+
+The constraint is stronger than it needs to be. The channels already written
+hold outputs and are never written again, so once every output left is made of
+them alone, each can go into any channel not yet written — losing an element
+nobody asks for — by a row that reads only the written ones. Nothing then
+needs the channels to stay a basis. What that takes, and is done:
+
+- **Dependent outputs last.** Where no channel holds a real part of any
+  output left, and every one of them is within four thousandths of the channels
+  already written (`SETTLED`), they are written there, the channel of the
+  same number first (`Dependents` in
+  [`hz_mlp::hierarchy`](../crates/hz-mlp/src/hierarchy.rs)).
+- **Next to nothing waits.** An output a thousandth or less of the loudest
+  still to be written (`NEGLIGIBLE`) is not a pivot while a louder one is
+  left: stored in a channel, it makes the next rows ask for a hundred thousand
+  times what they want.
+- **The loudest first, if the cheapest fails.** Outputs that are one signal at
+  several gains are made from whichever of them goes first, and from the
+  quietest the rest ask for its gain over theirs — thirteen, on a 5.1 of
+  objects at one place, which one shift for every channel cannot say. The
+  usual order is tried first; where it fails, the loudest output is the pivot
+  and the others ask for a fraction of it.
+- **Held to the fold's precision.** The rows this writes are only kept within
+  `PRESENTATION_PRECISION` of the fold, with no fallback to rows that miss
+  it — they missed by tens of decibels on a scene of three places — measured
+  against no less than a thousandth of the presentation's loudest output, so
+  that a next-to-nothing output is not judged against its own size.
+- **The hierarchy's shape settled.** Which elements fill the slots can change
+  the shape when rows are dependent — an element filling a 5.1 channel can be
+  what a 7.1 row was going to add — so the matching is shown the new shape and
+  made again, up to twice (`RESHAPES_AT_MOST`).
+
+🔴 All of it is a **second attempt**, run only where the first refused, so an
+interval the first attempt writes is written byte for byte as before. Checked
+on 1 200 synthetic intervals against the encoder before it: the 281 that were
+carried came out with the same bytes, and 503 refused ones carried their folds.
+
+On the master above every one of the 28 intervals carries its folds. Through
+the decoder in the tests, `harletty` and FFmpeg, the elements come back byte
+for byte and each narrow presentation is within −118 dBFS of its fold, a zero
+row a channel of zeros. The test is
+`a_programme_whose_objects_share_one_place_carries_its_folds`.
+
+What is still refused is listed in the summary, and `--strict-presentations`
+fails the encode on it — see [encode.md](encode.md#carrying-the-folds). On
+synthetic scenes of objects spread around the room at random levels, 85
+intervals in 300 still are, as they were before, for reasons this does not
+change: rows that ask for coefficients past what the field says, or a channel
+holding too little of an independent output. Of 300 scenes with every object
+at one place, 42 still are: a dependent output that has to be read off a
+written channel holding a much quieter one — seventeen times quieter in one —
+which a shift of the whole presentation cannot reach. `HZ_FOLD=1` says which.
+
 ## The search that ran for minutes, and the reservation that ends it
 
 Encoding a programme with `--presentations` from the application it is meant
