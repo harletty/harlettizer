@@ -1346,6 +1346,37 @@ mod tests {
         assert_eq!(recovered.config.presentations[0].objects.len(), 1);
     }
 
+    /// A bed labelled room-centric, as the master format's own tools write
+    /// one, or by URN, comes back as the same bed channels, under their
+    /// names and element ids, with nothing to report about them.
+    #[test]
+    fn a_bed_comes_back_whatever_spelling_its_labels_have() {
+        let (config, events) = master();
+        for (left, lfe) in [
+            ("RC_L", "RC_LFE"),
+            (
+                "urn:itu:bs:2051:0:speaker:M+030",
+                "urn:itu:bs:2051:0:speaker:LFE1",
+            ),
+        ] {
+            let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+            projected.adm.channel_formats[0].blocks[0].speaker_label = Some(left.into());
+            projected.adm.channel_formats[1].blocks[0].speaker_label = Some(lfe.into());
+
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3).unwrap();
+            let bed = &recovered.config.presentations[0].bed_instances[0].channels;
+            assert_eq!(bed[0].channel, "L", "{left}");
+            assert_eq!(bed[0].id, 0, "{left}");
+            assert_eq!(bed[1].channel, "LFE", "{lfe}");
+            assert_eq!(bed[1].id, 3, "{lfe}");
+            assert!(
+                !recovered.notes.iter().any(|n| n.contains("speaker label")),
+                "{:?}",
+                recovered.notes
+            );
+        }
+    }
+
     /// A track two elements share is legal ADM with no master-set equivalent.
     #[test]
     fn a_shared_track_is_refused_rather_than_half_converted() {

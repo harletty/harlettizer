@@ -65,6 +65,27 @@ channels now carry the nominal position their label stands for, taken from the
 common definitions rather than recalled — a label and a position that disagree
 is something a renderer may resolve either way.
 
+### A bed label has three spellings, and all of them are read
+
+What a reader sees in `speakerLabel` depends on who wrote the file:
+
+- the BS.2051 label, `M+030`, which is what this crate writes;
+- the same label in the URN form BS.2076 also allows,
+  `urn:itu:bs:2051:0:speaker:M+030`, any version number;
+- a room-centric label, `RC_L`: the master format's own ADM profile names its
+  bed channels this way, so every file its tools write spells every bed
+  channel so. The suffix is the master name of the channel (`RC_Lss`,
+  `RC_LFE`, `RC_Lts`).
+
+All three resolve in one place, `hz_core::speakers`, for both `convert` and
+the encoders. Before that, reading only the first refused a room-centric bed
+outright (*"the bed channel `RC_L`, which has no place in the room"*), and
+`convert` kept the label as a channel name a master does not have. A
+room-centric suffix this table does not name, such as `RC_Lc`, is not guessed
+at from a block's position: the encoders refuse it, listing the spellings they
+do read, and `convert` keeps the label unchanged with a note, as it does any
+label it cannot name.
+
 ### Identifiers below `0x1000` are already taken
 
 `AC_00010001` does not mean "our first bed channel". It means **front left** to

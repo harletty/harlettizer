@@ -112,6 +112,12 @@ fn cube_position(label: &str) -> Option<(f64, f64)> {
 /// `M+030` and the master format's `L` — and a master set's bed channels are
 /// named the second way, so answering only for the first meant every caller
 /// walking a master got `None` for a channel this does have a position for.
+///
+/// Those two only. A label as a file spells it — an alias such as `M+110`,
+/// its URN form, a room-centric `RC_L` — is `None` here: resolve it to the
+/// master's name with `speakers::master_name_for_label` first, as
+/// `hz_programme::parts_of` does. An alias is deliberately not resolved: its
+/// angle is not its channel's, and a cube position is a position.
 pub fn bed_position(name: &str) -> Option<[f64; 3]> {
     let label = speakers::by_master_name(name).map_or(name, |speaker| speaker.label);
     let upper = label.starts_with('U');
