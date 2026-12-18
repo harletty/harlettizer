@@ -96,21 +96,31 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
                     }
                     continue;
                 }
-                // Either spelling — an ADM label, an alias of one, or a
-                // master's channel name — to the master's name for it.
+                // Any spelling — an ADM label, its URN form, an alias, a
+                // room-centric `RC_` label, or a master's channel name — to
+                // the master's name for it.
                 let name = speakers::master_name_for_label(label)
                     .or_else(|| speakers::by_master_name(label).map(|s| s.master));
                 let place = name.and_then(|name| {
                     hz_render::fold::bed_position(name).map(|position| (name, position))
                 });
                 let Some((name, position)) = place else {
+                    // Which of the two: a label nothing reads, or a channel
+                    // this engine names but has no speaker in its room for.
+                    let why = match name {
+                        None => "a label this does not read (it reads BS.2051 labels such as \
+                             `M+030`, their `urn:itu:bs:2051:…:speaker:` form, master names \
+                             such as `Lss`, and room-centric ones such as `RC_Lss`)"
+                            .to_string(),
+                        Some(name) => {
+                            format!(
+                                "the channel `{name}`, which has no place in the room to put it at"
+                            )
+                        }
+                    };
                     return Err(Error::unsupported(
                         path,
-                        format!(
-                            "track {} is the bed channel `{label}`, which has no place in the \
-                             room to put it at",
-                            track.number
-                        ),
+                        format!("track {} is the bed channel `{label}`: {why}", track.number),
                     ));
                 };
                 rest.push(Part::Bed {
@@ -135,6 +145,160 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hz_io::adm::bw64;
+    use hz_io::container::pcm::PcmFormat;
+    use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavWriter};
+    use hz_io::master::{Config, EventStream};
+    use hz_io::project;
+    use std::path::PathBuf;
+
+    /// A 7.1.2 bed, as the master format's renderer lays one out, and one
+    /// object.
+    const BED: [(&str, u32); 10] = [
+        ("L", 0),
+        ("R", 1),
+        ("C", 2),
+        ("LFE", 3),
+        ("Lss", 4),
+        ("Rss", 5),
+        ("Lrs", 6),
+        ("Rrs", 7),
+        ("Lts", 10),
+        ("Rts", 11),
+    ];
+
+    /// An ADM BW64 file of [`BED`] and one object, under `target/`, whose
+    /// bed labels are what `relabel` makes of the common-definition label
+    /// each would otherwise carry.
+    fn bw64_relabelled(name: &str, relabel: impl Fn(&str) -> String) -> PathBuf {
+        let mut config = String::from(
+            "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
+             metadata: t.atmos.metadata\n    audio: t.atmos.audio\n    offset: 0.0\n    \
+             bedInstances:\n      - channels:\n",
+        );
+        for (channel, id) in BED {
+            config.push_str(&format!(
+                "          - channel: {channel}\n            ID: {id}\n"
+            ));
+        }
+        config.push_str("    objects:\n      - ID: 12\n");
+        let config = Config::parse(&config).unwrap();
+        let events = EventStream::parse(
+            "sampleRate: 48000\nevents:\n  - ID: 12\n    samplePos: 0\n    active: true\n    \
+             pos: [0.5, 0.5, 0]\n    gain: 0\n",
+        )
+        .unwrap();
+
+        let channels = BED.len() as u32 + 1;
+        let frames = 480;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-fixtures/hz-programme/part")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bed.wav");
+
+        let mut projected =
+            project::to_adm(&path, &config, 0, &events, channels, frames, 48_000).unwrap();
+        for format in &mut projected.adm.channel_formats {
+            if format.type_definition == TypeDefinition::DirectSpeakers {
+                for block in &mut format.blocks {
+                    let label = block.speaker_label.as_deref().expect("a bed label");
+                    block.speaker_label = Some(relabel(label));
+                }
+            }
+        }
+
+        let format = WavFormat::plain(PcmFormat::wav(48_000.0, channels, 24));
+        let chunks = bw64::chunks(&projected.chna, &projected.adm);
+        let layout = vec![
+            Slot::Ds64,
+            Slot::Fmt,
+            Slot::Other(chunks[0].clone()),
+            Slot::Data,
+            Slot::Other(chunks[1].clone()),
+        ];
+        let mut writer =
+            WavWriter::create_with_layout(&path, RiffKind::Bw64, format, &layout).unwrap();
+        writer
+            .write_frames(&vec![0i32; frames as usize * channels as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    fn parts(path: &Path) -> Result<Vec<Part>> {
+        parts_of(path, &Source::open(path, None).unwrap())
+    }
+
+    /// The master format's own tools write a bed's labels room-centric,
+    /// `RC_L` for `M+030`: such a file's parts are the parts of the same file
+    /// labelled the common way, LFE and object included. This bed was
+    /// refused, naming `RC_L`.
+    #[test]
+    fn a_room_centric_bed_is_the_bed_its_common_labels_describe() {
+        let common = parts(&bw64_relabelled("common", str::to_string)).unwrap();
+        let room_centric = parts(&bw64_relabelled("room-centric", |label| {
+            let speaker = speakers::by_label(label).expect("a common label");
+            format!("RC_{}", speaker.master)
+        }))
+        .unwrap();
+        assert_eq!(room_centric, common);
+        assert!(matches!(common[0], Part::Lfe { .. }));
+        let names: Vec<&str> = common
+            .iter()
+            .filter_map(|part| match part {
+                Part::Bed { name, .. } => Some(*name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["L", "R", "C", "Lss", "Rss", "Lrs", "Rrs", "Lts", "Rts"]
+        );
+        assert!(matches!(common.last(), Some(Part::Object { .. })));
+    }
+
+    /// The URN form of each label is the same bed.
+    #[test]
+    fn a_bed_labelled_by_urn_is_the_bed_its_common_labels_describe() {
+        let common = parts(&bw64_relabelled("urn-common", str::to_string)).unwrap();
+        let urn = parts(&bw64_relabelled("urn", |label| {
+            format!("urn:itu:bs:2051:0:speaker:{label}")
+        }))
+        .unwrap();
+        assert_eq!(urn, common);
+    }
+
+    /// A label nothing reads is refused, and the refusal names it and says
+    /// what is read; a channel this engine names but has no speaker for is
+    /// refused as that.
+    #[test]
+    fn a_bed_label_that_names_no_speaker_is_refused_and_said_which() {
+        let unread = parts(&bw64_relabelled("unread", |label| {
+            if label == "M+030" {
+                "RC_Lc".into()
+            } else {
+                label.into()
+            }
+        }))
+        .expect_err("an unread label was accepted");
+        let message = unread.to_string();
+        assert!(message.contains("`RC_Lc`"), "{message}");
+        assert!(message.contains("RC_Lss"), "{message}");
+
+        let unplaced = parts(&bw64_relabelled("unplaced", |label| {
+            if label == "M+030" {
+                "RC_Lw".into()
+            } else {
+                label.into()
+            }
+        }))
+        .expect_err("a channel with no place was accepted");
+        let message = unplaced.to_string();
+        assert!(message.contains("`RC_Lw`"), "{message}");
+        assert!(message.contains("no place in the room"), "{message}");
+    }
 
     /// A bed channel starts where its speaker is, in the bed class; an object
     /// at its first update; the LFE nowhere.

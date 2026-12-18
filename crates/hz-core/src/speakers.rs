@@ -93,8 +93,43 @@ pub fn by_label(label: &str) -> Option<&'static Speaker> {
     SPEAKERS.iter().find(|s| s.label == label)
 }
 
-/// Which master-format channel a label names, aliases included.
+/// The common-definition label inside the URN form BS.2076 also allows,
+/// `urn:itu:bs:2051:<version>:speaker:<label>`; anything else unchanged.
+///
+/// A file may write `M+030` either way, and the two are one channel: reading
+/// only the short one refused a bed for how its file spelt it.
+fn without_urn(label: &str) -> &str {
+    let Some((version, rest)) = label
+        .strip_prefix("urn:itu:bs:2051:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return label;
+    };
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return label;
+    }
+    rest.strip_prefix("speaker:").unwrap_or(label)
+}
+
+/// The speaker a room-centric label names: `RC_` and a master name, as in
+/// `RC_L` or `RC_Lss`.
+///
+/// This is how the master format's own ADM profile labels its bed channels,
+/// so an ADM file written by that format's tools spells every bed channel
+/// this way. Only the prefix is the profile's; what follows it is the name
+/// this table already knows the channel by, and a suffix it does not know
+/// stays unknown rather than guessed at.
+fn room_centric(label: &str) -> Option<&'static Speaker> {
+    label.strip_prefix("RC_").and_then(by_master_name)
+}
+
+/// Which master-format channel a label names: a common-definition label, its
+/// URN form, an alias of either, or a room-centric `RC_` label.
 pub fn master_name_for_label(label: &str) -> Option<&'static str> {
+    if let Some(speaker) = room_centric(label) {
+        return Some(speaker.master);
+    }
+    let label = without_urn(label);
     if let Some(speaker) = by_label(label) {
         return Some(speaker.master);
     }
@@ -104,12 +139,17 @@ pub fn master_name_for_label(label: &str) -> Option<&'static str> {
         .map(|(_, master, _, _)| *master)
 }
 
-/// Where a label points, in degrees.
+/// Where a label points, in degrees. The spellings
+/// [`master_name_for_label`] reads, read the same way.
 ///
 /// An alias answers at the angle it names, not the angle of the channel it
 /// aliases to: a panner told the surround is at 90° when the room has it at
 /// 110° puts everything between them in the wrong place.
 pub fn direction_of(label: &str) -> Option<(f64, f64)> {
+    if let Some(speaker) = room_centric(label) {
+        return Some((speaker.azimuth, speaker.elevation));
+    }
+    let label = without_urn(label);
     if let Some(speaker) = by_label(label) {
         return Some((speaker.azimuth, speaker.elevation));
     }
@@ -166,6 +206,80 @@ mod tests {
         assert_eq!(master_name_for_label("nonsense"), None);
         assert_eq!(master_name_for_label("U+110"), Some("Lrh"));
         assert_eq!(master_name_for_label("U-110"), Some("Rrh"));
+    }
+
+    /// Every channel a room-centric bed can carry names the channel its
+    /// common-definition label names, the LFE included: the bed of an ADM file
+    /// written by the master format's own tools.
+    #[test]
+    fn a_room_centric_label_names_the_channel_its_common_label_names() {
+        for speaker in &SPEAKERS {
+            let room_centric = format!("RC_{}", speaker.master);
+            assert_eq!(
+                master_name_for_label(&room_centric),
+                master_name_for_label(speaker.label),
+                "{room_centric}"
+            );
+            assert_eq!(
+                direction_of(&room_centric),
+                direction_of(speaker.label),
+                "{room_centric}"
+            );
+            assert_eq!(is_lfe_label(&room_centric), speaker.is_lfe());
+        }
+        assert!(is_lfe_label("RC_LFE"));
+        assert!(!is_lfe_label("RC_L"));
+    }
+
+    /// Only the prefix is read as the profile's: what follows has to be a
+    /// name this table knows, so a suffix it does not know, or a common
+    /// label behind the prefix, is still unknown.
+    #[test]
+    fn a_room_centric_label_names_only_the_channels_this_table_names() {
+        for unknown in ["RC_", "RC_Lc", "RC_Lws", "RC_M+030", "RC_l", "rc_L", "RCL"] {
+            assert_eq!(master_name_for_label(unknown), None, "{unknown}");
+            assert_eq!(direction_of(unknown), None, "{unknown}");
+            assert!(!is_lfe_label(unknown), "{unknown}");
+        }
+    }
+
+    /// The URN form of a common-definition label is that label, aliases and
+    /// the LFE included, whatever the version number.
+    #[test]
+    fn the_urn_form_of_a_label_is_that_label() {
+        for speaker in &SPEAKERS {
+            for version in ["0", "1", "12"] {
+                let urn = format!("urn:itu:bs:2051:{version}:speaker:{}", speaker.label);
+                assert_eq!(master_name_for_label(&urn), Some(speaker.master), "{urn}");
+                assert_eq!(direction_of(&urn), direction_of(speaker.label), "{urn}");
+                assert_eq!(is_lfe_label(&urn), speaker.is_lfe(), "{urn}");
+            }
+        }
+        assert_eq!(
+            master_name_for_label("urn:itu:bs:2051:0:speaker:M+110"),
+            Some("Lss")
+        );
+        assert_eq!(
+            direction_of("urn:itu:bs:2051:0:speaker:M+110"),
+            Some((110.0, 0.0))
+        );
+    }
+
+    /// Anything that is not quite the URN form is not read as one.
+    #[test]
+    fn a_malformed_urn_names_nothing() {
+        for malformed in [
+            "urn:itu:bs:2051::speaker:M+030",
+            "urn:itu:bs:2051:x:speaker:M+030",
+            "urn:itu:bs:2051:0:M+030",
+            "urn:itu:bs:2051:0:speaker:",
+            "urn:itu:bs:2051:0:speaker:Nope",
+            "urn:itu:bs:2094:0:speaker:M+030",
+            "urn:itu:bs:2051:0",
+        ] {
+            assert_eq!(master_name_for_label(malformed), None, "{malformed}");
+            assert_eq!(direction_of(malformed), None, "{malformed}");
+        }
     }
 
     /// An alias points where it says, not where the channel it aliases to
