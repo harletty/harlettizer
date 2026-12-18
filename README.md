@@ -136,6 +136,11 @@ the optional macOS archive** selected. For a tagged version, use
 archive from that run's artifacts. Manual builds leave releases unchanged.
 Each archive includes the licences and a binary with native Opus encoding.
 
+Between releases, the **Integration Build** workflow publishes what `main`
+builds as a rolling pre-release under the `integration` tag: Linux and Windows
+archives named `harlettizer-integration-<platform>.zip`, rebuilt daily when
+`main` has moved and replaced each time. It is for testing, not a release.
+
 ## Usage
 
 ### `convert`
