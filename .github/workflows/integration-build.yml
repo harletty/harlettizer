@@ -20,6 +20,12 @@ on:
   schedule:
     - cron: '0 4 * * *' # daily 04:00 UTC
 
+# One run at a time, none cancelled: two runs whose delete and publish steps
+# interleave could leave the tag on one commit and the archives of another.
+concurrency:
+  group: integration-build
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -29,7 +35,11 @@ jobs:
   # published integration build: the rolling `integration` tag is created
   # again at the built commit on every publish, so a tag at HEAD means there
   # is nothing new. A manual run always builds.
+  #
+  # Only `main` is built and published: the release says it is `main`'s, and a
+  # manual run can be started on any branch or tag. Such a run stops here.
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.cmp.outputs.should_build }}
@@ -93,6 +103,9 @@ jobs:
           cargo run --release --locked -q -p xtask -- make-master smoke/smoke.atmos --objects 3 --seconds 2
           "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/smoke.iamf --codec opus
           test -s smoke/smoke.iamf
+          # 10 ms at 32 kbit/s per channel exercises SILK for the LFE.
+          "target/release/${{ matrix.binary }}" iamf smoke/smoke.atmos --out smoke/short.iamf --codec opus --bitrate 32 --frame-size 480
+          test -s smoke/short.iamf
 
       - name: Package (zip)
         if: runner.os != 'Windows'
@@ -131,11 +144,42 @@ jobs:
           path: dist
 
       # Reset the rolling release and its tag, so that the archives are
-      # replaced and the tag names the built commit.
+      # replaced and the tag names the built commit. The two are deleted
+      # apart: a release deleted by hand leaves its tag behind, and a tag that
+      # exists keeps its commit when the release is created again. Only
+      # "there is none" is let through; any other failure stops the run.
       - name: Delete the previous integration release and tag (if any)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release delete integration --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+        run: |
+          # The HTTP status of a call, whatever it is.
+          status() {
+            gh api -i "$@" 2>/dev/null | head -n1 | awk '{print $2}' || true
+          }
+          # $1: what, $2: path to look it up, $3: path to delete it (may hold
+          # the id the lookup returned, as {id}).
+          remove() {
+            local found path
+            found=$(status "$2")
+            case "$found" in
+              404) echo "$1: none."; return 0 ;;
+              200) ;;
+              *) echo "::error::$1: lookup answered '${found:-nothing}'"; return 1 ;;
+            esac
+            path=$3
+            if [[ "$path" == *"{id}"* ]]; then
+              path=${path/\{id\}/$(gh api "$2" --jq .id)}
+            fi
+            found=$(status -X DELETE "$path")
+            if [ "$found" != 204 ]; then
+              echo "::error::$1: delete answered '${found:-nothing}'"
+              return 1
+            fi
+            echo "$1: deleted."
+          }
+          repo="repos/$GITHUB_REPOSITORY"
+          remove "release" "$repo/releases/tags/integration" "$repo/releases/{id}"
+          remove "tag" "$repo/git/ref/tags/integration" "$repo/git/refs/tags/integration"
 
       - name: Publish the rolling integration pre-release
         uses: softprops/action-gh-release@v2
