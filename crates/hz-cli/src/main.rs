@@ -306,6 +306,17 @@ enum Command {
         #[arg(long)]
         presentations: bool,
 
+        /// Refuse the stream if any restart interval carries the leading
+        /// elements in place of the folds `--presentations` asks for.
+        ///
+        /// Without it such an interval is written anyway, still lossless, and
+        /// the summary lists it with the reason. With it the encode still runs
+        /// to the end and lists them, and then fails, leaving what it wrote
+        /// in place: for a caller whose partial decoders must hear the 2.0,
+        /// 5.1 and 7.1 everywhere. See `docs/encode.md`.
+        #[arg(long, requires = "presentations")]
+        strict_presentations: bool,
+
         /// Report how far along the encode is, on standard error.
         ///
         /// One `progress <percent>%` line each time the whole percent
@@ -876,6 +887,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             fold_hold,
             drc,
             presentations,
+            strict_presentations,
             progress,
         } => {
             let mixing = mixing.mixing(&input);
@@ -923,6 +935,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
                     fold_hold,
                     drc,
                     presentations,
+                    strict_presentations,
                     progress,
                     settings: settings?,
                 })

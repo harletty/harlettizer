@@ -5,6 +5,7 @@ use crate::filter::{self, Coding, MAX_IIR_ORDER};
 use crate::format::MAX_SUBSTREAMS;
 use crate::format::{Coded, Config, DynamicRange, Unsupported};
 use crate::frame::{self, Block, Unit};
+use crate::hierarchy::Dependents;
 use crate::matrix::{self, Primitive};
 
 /// The end-of-stream marker, which is also how a final short unit says how
@@ -620,15 +621,80 @@ fn presentation_check<P: AsRef<[i32]>>(
     check
 }
 
-/// Why an interval's folds could not be built.
+/// How many times [`Planning::try_to_build`] may show the matching a shape
+/// that filling the slots changed, before it says the interval cannot be
+/// written: a bound, so that a shape that never settles cannot loop.
+const RESHAPES_AT_MOST: usize = 2;
+
+/// Why an interval's folds could not be built, and the interval was written
+/// with the leading elements in its presentations instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    /// No cascade hosts the rows, or a presentation cannot be written over
-    /// what the channels would hold.
-    Unwritable,
-    /// The cascade would store more than the codec's domain holds.
+pub enum FoldRefusal {
+    /// The presentations' rows could not be stored as a hierarchy, or the
+    /// elements placed under one: see [`crate::hierarchy::build`] and
+    /// [`crate::arrange::place_elements`].
+    Hierarchy,
+    /// Filling the hierarchy's slots with elements changed its shape, and it
+    /// did not settle in the few tries it is given.
+    Shape,
+    /// No cascade brings every row into a channel its presentation reads —
+    /// see [`crate::arrange::arrange`].
+    Cascade,
+    /// The presentation of this many channels cannot be written over what
+    /// the cascade leaves in them, in as many rows as a substream may
+    /// declare and to the precision a fold has to have.
+    Presentation(usize),
+    /// The cascade would store more than the codec's twenty-four bits hold.
     OverTheDomain,
 }
+
+impl FoldRefusal {
+    /// Whether writing the dependent outputs last can change it: the two
+    /// things [`Dependents::WrittenLast`] changes are the presentation rows
+    /// and how often the hierarchy may be reshaped. A cascade, a hierarchy
+    /// that cannot be built and the codec's domain are refused the same way
+    /// again, after the search that found them, so they are not tried twice.
+    fn dependents_may_write(self) -> bool {
+        matches!(self, FoldRefusal::Shape | FoldRefusal::Presentation(_))
+    }
+}
+
+impl std::fmt::Display for FoldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FoldRefusal::Hierarchy => {
+                f.write_str("the rows could not be stored as a hierarchy of presentations")
+            }
+            FoldRefusal::Shape => {
+                f.write_str("filling the hierarchy's slots with elements kept changing its shape")
+            }
+            FoldRefusal::Cascade => f.write_str("no cascade could host the rows"),
+            FoldRefusal::Presentation(channels) => write!(
+                f,
+                "the {channels}-channel presentation could not be written over what the \
+                 channels hold"
+            ),
+            FoldRefusal::OverTheDomain => {
+                f.write_str("the cascade would have left the codec's twenty-four bits")
+            }
+        }
+    }
+}
+
+/// A restart interval whose folds were refused — see [`Stats::folds_refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedFolds {
+    /// Which restart interval, counted from nought.
+    pub interval: u64,
+    /// The first sample of it, counted from the first sample pushed.
+    pub first_frame: u64,
+    /// The samples it spans; the last interval of a stream may be shorter.
+    pub frames: u64,
+    pub why: FoldRefusal,
+}
+
+/// The crate-internal name the building code was written with.
+type Refusal = FoldRefusal;
 
 #[derive(Debug)]
 /// What a build produced, all of which takes effect together.
@@ -798,6 +864,9 @@ pub struct Encoder {
     decorrelation: bool,
     /// Access units written since the last restart.
     since_restart: u64,
+    /// Restart intervals whose plan has been taken, which is the index of the
+    /// next: every interval is [`RESTART_INTERVAL`] units, the last aside.
+    intervals_taken: u64,
     stats: Stats,
     /// Wall time spent in each phase of an interval, kept only when
     /// `HZ_TIME` is set and printed when the stream is finished.
@@ -849,6 +918,14 @@ pub struct Stats {
     /// cascade stores. Every other refusal is a set of rows no cascade could
     /// host or write.
     pub folds_over_the_domain: u64,
+    /// Of the carried, those that could only be written with the outputs
+    /// their presentations' other rows already make written last — see
+    /// `hierarchy::Dependents`. Every one of them was refused before this was
+    /// done.
+    pub folds_with_dependents: u64,
+    /// Every interval whose folds were refused, and why, in the order they
+    /// were met: what a caller says rather than only how many.
+    pub folds_refused: Vec<RefusedFolds>,
     pub units: u64,
     /// Total residual bits, and how many residuals, so the mean is
     /// recoverable.
@@ -1058,6 +1135,7 @@ impl Encoder {
             dynamic_range: [None; MAX_SUBSTREAMS],
             decorrelation: true,
             since_restart: 0,
+            intervals_taken: 0,
             stats: Stats {
                 // It starts full, so anything lower is something spent.
                 lowest_advance: (coded.frame_size * INPUT_RESERVE) as i64,
@@ -1697,6 +1775,8 @@ impl Encoder {
             permutation: Vec::new(),
             taken_in: std::mem::take(&mut self.unit_scratch),
             stats: Stats::default(),
+            refused: None,
+            frames: 0,
             took: std::time::Duration::ZERO,
         }
     }
@@ -1712,7 +1792,19 @@ impl Encoder {
         self.permutation = planning.permutation;
         self.stats.folds_asked += planning.stats.folds_asked;
         self.stats.folds_carried += planning.stats.folds_carried;
+        self.stats.folds_with_dependents += planning.stats.folds_with_dependents;
         self.stats.folds_over_the_domain += planning.stats.folds_over_the_domain;
+        let interval = self.intervals_taken;
+        self.intervals_taken += 1;
+        if let Some(why) = planning.refused {
+            let span = RESTART_INTERVAL * self.coded.frame_size as u64;
+            self.stats.folds_refused.push(RefusedFolds {
+                interval,
+                first_frame: interval * span,
+                frames: (planning.frames as u64).min(span),
+                why,
+            });
+        }
         if self.timed {
             self.phase_times[0] += planning.took;
         }
@@ -2472,7 +2564,8 @@ impl Encoder {
         fold_log: bool,
         strict: bool,
         peaks: &[Vec<f64>],
-    ) -> Option<PresentationRows> {
+        dependents: Dependents,
+    ) -> Result<PresentationRows, usize> {
         let mut rows = Vec::with_capacity(internal.len() - 1);
         let mut assignment = Vec::with_capacity(internal.len() - 1);
         let mut stated: Vec<Vec<u8>> = Vec::with_capacity(internal.len() - 1);
@@ -2535,19 +2628,21 @@ impl Encoder {
             let tries: Vec<Option<u8>> = std::iter::once(None)
                 .chain((0..=crate::frame::MAX_OUTPUT_SHIFT).map(Some))
                 .collect();
-            let want = crate::hierarchy::coordinates(held, presentation)?;
+            let want =
+                crate::hierarchy::coordinates(held, presentation).ok_or(presentation.channels)?;
             let written = threads.map(&tries, |shift| {
                 let fixed = [shift.unwrap_or(0); crate::format::MAX_CHANNELS];
                 let (rows, order, mut shifts) = crate::hierarchy::rows_over_with(
                     &want,
                     shift.map(|_| &fixed[..elements]),
                     crate::hierarchy::PRESENTATION_BITS,
+                    dependents,
                 )?;
                 shifts.resize(presentation.channels, shift.unwrap_or(0));
                 let candidate = (rows, order, shifts);
                 let (rows, order, shifts) = &candidate;
                 let precise = fits(order, shifts)
-                    && presentation_error(held, presentation, rows, order, shifts)
+                    && presentation_error(held, presentation, rows, order, shifts, dependents)
                         <= PRESENTATION_PRECISION;
                 Some((candidate, precise))
             });
@@ -2585,12 +2680,12 @@ impl Encoder {
                         presentation.channels
                     );
                 }
-                return None;
+                return Err(presentation.channels);
             };
             rows.push(row);
             assignment.push(order);
         }
-        Some((rows, assignment, stated))
+        Ok((rows, assignment, stated))
     }
 
     /// Choose the matrices for the interval this unit opens.
@@ -3115,6 +3210,10 @@ struct Planning {
     /// the buffers an interval before it was prepared in, and filled.
     taken_in: TakenIn,
     stats: Stats,
+    /// Why the folds were refused, where they were.
+    refused: Option<FoldRefusal>,
+    /// The samples in the interval planned.
+    frames: usize,
     /// How long deciding took, for `HZ_TIME`.
     took: std::time::Duration,
 }
@@ -3212,6 +3311,7 @@ impl Planning {
     /// Decide an interval.
     fn plan(mut self, held: &[Held]) -> Self {
         let start = std::time::Instant::now();
+        self.frames = held.iter().map(|unit| unit.frames).sum();
         self.build_the_presentations(held);
         // Only where there are no folds to build. Building them is about as
         // long as the preparing and the trials beside it — on thirty seconds
@@ -3284,21 +3384,68 @@ impl Planning {
         // channel — which costs the dead bits the others had, and is what a
         // programme with one unrounded channel among rounded ones ends up
         // paying until the shifts are stated per substream.
+        //
+        // 🔴 And with the outputs a presentation's other rows already make
+        // written last, where neither could be written without — see
+        // [`Dependents`]. A second attempt rather than the only one, so that
+        // every interval the first attempt writes is written byte for byte as
+        // it was: the second is only ever run where the first refused, and
+        // only for a refusal it can change — a presentation, or the
+        // hierarchy's shape.
         let mut stored = std::mem::take(&mut self.taken_in.stored);
-        let result = self
-            .try_to_build(units, &shifts, &levels, &mut stored)
-            .or_else(|_| {
-                let least = shifts
-                    .iter()
-                    .take(self.channels)
-                    .copied()
-                    .min()
-                    .unwrap_or(0);
-                let common = vec![least; shifts.len()];
-                let built = self.try_to_build(units, &common, &levels, &mut stored)?;
-                self.interval_shift = Some(common);
+        let least = shifts
+            .iter()
+            .take(self.channels)
+            .copied()
+            .min()
+            .unwrap_or(0);
+        let common = vec![least; shifts.len()];
+        let sets = [&shifts, &common];
+        let mut refused = [None; 2];
+        let mut built = None;
+        for (which, set) in sets.iter().enumerate() {
+            match self.try_to_build(units, set, &levels, &mut stored, Dependents::Refused) {
+                Ok(this) => {
+                    built = Some((this, which));
+                    break;
+                }
+                Err(why) => refused[which] = Some(why),
+            }
+        }
+        // Each set again only where its refusal could change.
+        let mut again = None;
+        if built.is_none() {
+            for (which, set) in sets.iter().enumerate() {
+                if !refused[which].is_some_and(FoldRefusal::dependents_may_write) {
+                    continue;
+                }
+                match self.try_to_build(units, set, &levels, &mut stored, Dependents::WrittenLast) {
+                    Ok(this) => {
+                        self.stats.folds_with_dependents += 1;
+                        built = Some((this, which));
+                        break;
+                    }
+                    Err(why) => again = Some(why),
+                }
+            }
+        }
+        let result = match built {
+            Some((built, which)) => {
+                if which == 1 {
+                    self.interval_shift = Some(common.clone());
+                }
                 Ok(built)
-            });
+            }
+            // What the second attempt was refused for, or the common shift
+            // if it was not run or the first left the codec's domain.
+            None => {
+                let first = refused[1].unwrap_or(Refusal::Hierarchy);
+                Err(match again {
+                    Some(why) if first != Refusal::OverTheDomain => why,
+                    _ => first,
+                })
+            }
+        };
         // The fit uses source order and depth. The actual intake may
         // additionally reorder 7.1 or promote narrow PCM to 24 bits.
         if result.is_err()
@@ -3313,8 +3460,12 @@ impl Planning {
         self.taken_in.stored = stored;
         match result {
             Ok(built) => self.take_what_was_built(built),
-            Err(Refusal::OverTheDomain) => self.stats.folds_over_the_domain += 1,
-            Err(Refusal::Unwritable) => {}
+            Err(why) => {
+                if why == Refusal::OverTheDomain {
+                    self.stats.folds_over_the_domain += 1;
+                }
+                self.refused = Some(why);
+            }
         }
     }
 
@@ -3373,6 +3524,7 @@ impl Planning {
         shifts: &[u8],
         levels: &ElementLevels,
         stored: &mut Vec<i32>,
+        dependents: Dependents,
     ) -> Result<Built, Refusal> {
         let elements = self.channels;
         let scaled: Vec<crate::hierarchy::Presentation> = self
@@ -3401,6 +3553,7 @@ impl Planning {
             .map(|i| levels.loudness(i, shifts[i]))
             .collect();
 
+        let fold_log = std::env::var_os("HZ_FOLD").is_some();
         // Which element goes in which internal channel — see
         // [`crate::arrange::place_elements`] for what it optimises. The
         // hierarchy is built once to learn its shape, which channels are
@@ -3408,34 +3561,61 @@ impl Planning {
         // channel's element at once, hosts and slots together; and the
         // hierarchy is built again with the slots' elements first, so that
         // is what fills them. Everything below is over internal channels.
-        let sketch = crate::hierarchy::build(&scaled, elements).ok_or(Refusal::Unwritable)?;
-        let channel_of = crate::arrange::place_elements(
-            &sketch.rows,
-            &sketch.within,
-            elements,
-            &loudness,
-            &sketch.filled,
-        );
-        let mut element_of = vec![usize::MAX; elements];
-        for (element, channel) in channel_of.iter().enumerate() {
-            if *channel >= elements || element_of[*channel] != usize::MAX {
-                return Err(Refusal::Unwritable);
+        //
+        // 🔴 Where the presentations' rows are not independent, which
+        // elements fill the slots changes the shape itself: an element
+        // filling a 5.1 channel can be the one a 7.1 row was going to add,
+        // which then adds nothing, and the 7.1's channel is a slot too. The
+        // matching was made for the shape it was shown, so it is shown the
+        // new one and made again, until the two agree — under
+        // [`Dependents::WrittenLast`] only, so that an interval the first
+        // attempt writes is written as it always was.
+        let mut sketch = crate::hierarchy::build(&scaled, elements).ok_or(Refusal::Hierarchy)?;
+        let reshapes = match dependents {
+            Dependents::Refused => 0,
+            Dependents::WrittenLast => RESHAPES_AT_MOST,
+        };
+        let mut reshaped = 0;
+        let (channel_of, element_of, built) = loop {
+            let channel_of = crate::arrange::place_elements(
+                &sketch.rows,
+                &sketch.within,
+                elements,
+                &loudness,
+                &sketch.filled,
+            );
+            let mut element_of = vec![usize::MAX; elements];
+            for (element, channel) in channel_of.iter().enumerate() {
+                if *channel >= elements || element_of[*channel] != usize::MAX {
+                    return Err(Refusal::Hierarchy);
+                }
+                element_of[*channel] = element;
             }
-            element_of[*channel] = element;
-        }
-        let mut prefer: Vec<usize> = (0..elements)
-            .filter(|channel| sketch.filled.get(*channel).copied().unwrap_or(false))
-            .map(|channel| element_of[channel])
-            .collect();
-        let rest: Vec<usize> = (0..elements)
-            .filter(|element| !prefer.contains(element))
-            .collect();
-        prefer.extend(rest);
-        let built = crate::hierarchy::build_preferring(&scaled, elements, &prefer)
-            .ok_or(Refusal::Unwritable)?;
-        if built.within != sketch.within || built.filled != sketch.filled {
-            return Err(Refusal::Unwritable);
-        }
+            let mut prefer: Vec<usize> = (0..elements)
+                .filter(|channel| sketch.filled.get(*channel).copied().unwrap_or(false))
+                .map(|channel| element_of[channel])
+                .collect();
+            let rest: Vec<usize> = (0..elements)
+                .filter(|element| !prefer.contains(element))
+                .collect();
+            prefer.extend(rest);
+            let built = crate::hierarchy::build_preferring(&scaled, elements, &prefer)
+                .ok_or(Refusal::Hierarchy)?;
+            if built.within == sketch.within && built.filled == sketch.filled {
+                break (channel_of, element_of, built);
+            }
+            if reshaped >= reshapes {
+                if fold_log {
+                    eprintln!(
+                        "fold: filling the slots changed the hierarchy's shape, {:?} to {:?}",
+                        sketch.filled, built.filled
+                    );
+                }
+                return Err(Refusal::Shape);
+            }
+            reshaped += 1;
+            sketch = built;
+        };
         let rows: Vec<Vec<f64>> = built
             .rows
             .iter()
@@ -3453,12 +3633,11 @@ impl Planning {
             })
             .collect();
 
-        let fold_log = std::env::var_os("HZ_FOLD").is_some();
         let Some(cascade) = crate::arrange::arrange(&rows, &built.within, elements) else {
             if fold_log {
                 eprintln!("fold: no cascade hosts the rows, shifts {shifts:?}");
             }
-            return Err(Refusal::Unwritable);
+            return Err(Refusal::Cascade);
         };
         if fold_log {
             eprintln!(
@@ -3509,16 +3688,24 @@ impl Planning {
             .iter()
             .map(|presentation| loudest.by_ref().take(presentation.rows.len()).collect())
             .collect();
-        let Some(written) = Encoder::presentation_rows(
+        let written = match Encoder::presentation_rows(
             &self.threads,
             &cascade.held,
             &internal,
             elements,
             fold_log,
-            false,
+            // 🔴 What only the second attempt writes is held to the precision
+            // a fold has to have, with no fallback to rows that miss it: the
+            // rows that make a dependent output are read off channels written
+            // for other outputs, and where they miss they miss by tens of
+            // decibels — measured at −35 dBFS on a scene of three places —
+            // which the leading elements are better than.
+            dependents == Dependents::WrittenLast,
             &peaks,
-        ) else {
-            return Err(Refusal::Unwritable);
+            dependents,
+        ) {
+            Ok(written) => written,
+            Err(channels) => return Err(Refusal::Presentation(channels)),
         };
         let (steps, (rows, assignment, stated)) = self.decorrelate(
             units,
@@ -3529,6 +3716,7 @@ impl Planning {
             written,
             &peaks,
             fold_log,
+            dependents,
         );
         Ok(Built {
             steps,
@@ -3664,6 +3852,7 @@ impl Planning {
         written: PresentationRows,
         peaks: &[Vec<f64>],
         fold_log: bool,
+        dependents: Dependents,
     ) -> (Vec<Primitive>, PresentationRows) {
         let upto = internal
             .len()
@@ -3753,12 +3942,13 @@ impl Planning {
                 false,
                 true,
                 peaks,
+                dependents,
             ) {
-                Some(rows) => {
+                Ok(rows) => {
                     decorrelating.push(step);
                     best = Some(rows);
                 }
-                None => holds[k] = kept,
+                Err(_) => holds[k] = kept,
             }
         }
         let Some(rows) = best else {
@@ -4641,9 +4831,25 @@ fn presentation_error(
     rows: &[Primitive],
     order: &[u8],
     shifts: &[u8],
+    dependents: Dependents,
 ) -> f64 {
     let n = presentation.channels.min(held.len());
     let decoded = crate::hierarchy::as_decoded(held, rows, order, n);
+    // 🔴 Under [`Dependents::WrittenLast`], against no less than
+    // [`READ_OFF_FLOOR`] of the presentation's loudest output: what an output
+    // read off a written channel can be said to.
+    let floor = match dependents {
+        Dependents::Refused => 0.0,
+        Dependents::WrittenLast => {
+            READ_OFF_FLOOR
+                * presentation
+                    .rows
+                    .iter()
+                    .take(n)
+                    .map(|row| row.iter().map(|w| w * w).sum::<f64>().sqrt())
+                    .fold(0.0f64, f64::max)
+        }
+    };
     let mut worst = 0.0f64;
     for (output, wanted) in presentation.rows.iter().enumerate().take(n) {
         let Some(channel) = order.iter().position(|o| usize::from(*o) == output) else {
@@ -4660,7 +4866,7 @@ fn presentation_error(
             .map(|(got, want)| (got * up - want).powi(2))
             .sum::<f64>()
             .sqrt();
-        worst = worst.max(error / size);
+        worst = worst.max(error / size.max(floor));
     }
     worst
 }
@@ -4675,6 +4881,23 @@ fn presentation_error(
 /// −115; three in a hundred thousand is tighter than the rows one shift for
 /// every channel writes, and no interval keeps its folds.
 const PRESENTATION_PRECISION: f64 = 3e-4;
+
+/// The least an output is measured against when the dependent outputs are
+/// written last, as a share of the presentation's loudest row.
+///
+/// An output the others already make is read off written channels through a
+/// coefficient of [`PRESENTATION_BITS`](crate::hierarchy::PRESENTATION_BITS)
+/// fraction bits, which says it to within half a step of the channel it is
+/// read from — and when it is less than that step, rounds it to nothing. Held
+/// to [`PRESENTATION_PRECISION`] of its own size, an output a fraction of a
+/// step of its neighbours misses by all of it, and every scene whose objects
+/// sat at one place with one of them only just reaching a speaker was refused.
+/// So no output is held finer than half a step of the loudest one is over
+/// [`PRESENTATION_PRECISION`]: about a tenth of it, measured against which
+/// the rounding is as precise as an output of that size written the usual
+/// way.
+const READ_OFF_FLOOR: f64 =
+    1.0 / ((1u64 << (crate::hierarchy::PRESENTATION_BITS + 1)) as f64 * PRESENTATION_PRECISION);
 
 /// Full scale in the samples a decoder hands back.
 const FULL_SCALE: f64 = 8_388_608.0;
@@ -4785,19 +5008,45 @@ mod tests {
         let threads = Threads::new(2);
 
         let quiet = [vec![0.0, 0.5 * FULL_SCALE]];
-        let (_, _, stated) =
-            Encoder::presentation_rows(&threads, &held, &internal, 2, false, true, &quiet)
-                .expect("rows");
+        let (_, _, stated) = Encoder::presentation_rows(
+            &threads,
+            &held,
+            &internal,
+            2,
+            false,
+            true,
+            &quiet,
+            Dependents::Refused,
+        )
+        .expect("rows");
         assert_eq!(stated[0], [0, 6]);
 
         let loud = [vec![0.0, 0.9999 * FULL_SCALE]];
         assert!(
-            Encoder::presentation_rows(&threads, &held, &internal, 2, false, true, &loud).is_none(),
+            Encoder::presentation_rows(
+                &threads,
+                &held,
+                &internal,
+                2,
+                false,
+                true,
+                &loud,
+                Dependents::Refused
+            )
+            .is_err(),
             "a step is refused rather than written to wrap"
         );
-        let (_, _, stated) =
-            Encoder::presentation_rows(&threads, &held, &internal, 2, false, false, &loud)
-                .expect("rows");
+        let (_, _, stated) = Encoder::presentation_rows(
+            &threads,
+            &held,
+            &internal,
+            2,
+            false,
+            false,
+            &loud,
+            Dependents::Refused,
+        )
+        .expect("rows");
         assert!(
             stated[0].windows(2).all(|pair| pair[0] == pair[1]),
             "without the step, one shift for every channel as before: {:?}",

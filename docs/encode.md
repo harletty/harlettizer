@@ -85,6 +85,35 @@ then written with the leading elements, still lossless. The summary says which:
   presentations the folds themselves, in every one of 283 restart intervals
 ```
 
+and, where some were refused, lists them — consecutive intervals refused for
+the same reason on one line, counted from nought, with the time they span:
+
+```
+  presentations the folds in 70 of 75 restart intervals, 28 of them with outputs the other rows already make written last; the other 5 carry the leading elements — 5 would have left the codec's twenty-four bits — see HZ_FOLD=1
+                interval 38, 4.053–4.160 s: the cascade would have left the codec's twenty-four bits
+                interval 40, 4.267–4.373 s: the cascade would have left the codec's twenty-four bits
+```
+
+A presentation's rows need not be independent, and on some programmes they
+often are not: an element the master has switched off folds to nothing, so a
+7.1 whose objects are all in front has zero rows for its backs, and objects
+that sit at one place — as a programme's opening can, before anything moves —
+fold to one row at several gains. Each such output is written last, from the
+channels the presentation's other outputs were already written into — see
+[mlp.md](mlp.md#presentations-whose-rows-are-not-independent). Those intervals
+are the ones the summary counts as *with outputs the other rows already make
+written last*; every other interval is written byte for byte as it was before
+that was done, and one that still cannot be written is refused as it was.
+
+```bash
+harlettizer encode programme.atmos --out programme.thd --presentations --strict-presentations
+```
+
+`--strict-presentations` is for a caller whose partial decoders must hear the
+2.0, 5.1 and 7.1 everywhere: the encode still runs to the end and lists what
+was refused, then fails with the first refused interval, and leaves the stream
+it wrote where it is — as every refusal of a finished stream does.
+
 On the slice above, the elements come back byte for byte through `harletty`,
 FFmpeg decodes the stream without a word, and the 2.0, 5.1 and 7.1 are those
 the same master gives through `--cluster 12` — a correlation of 1.00000 and

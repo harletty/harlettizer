@@ -12,6 +12,7 @@
 
 mod decoder;
 
+use hz_mlp::encoder::FoldRefusal;
 use hz_mlp::format::{DynamicRange, RestartSync};
 use hz_mlp::{Config, Effort, Encoder, SampleBits, reader};
 
@@ -945,12 +946,202 @@ fn a_fold_the_domain_cannot_hold_is_counted_and_not_written() {
         stats.folds_over_the_domain, stats.folds_asked,
         "and each was refused for the domain"
     );
+    // And which intervals, where, and why, for a caller to say.
+    let refused: Vec<(u64, u64, u64, FoldRefusal)> = stats
+        .folds_refused
+        .iter()
+        .map(|refused| {
+            (
+                refused.interval,
+                refused.first_frame,
+                refused.frames,
+                refused.why,
+            )
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (0, 0, 128 * 40, FoldRefusal::OverTheDomain),
+            (1, 128 * 40, 2 * 40, FoldRefusal::OverTheDomain),
+        ]
+    );
     let full = decoder::decode(&stream, 3).expect("the elements decode");
     for (frame, got) in full.samples.chunks_exact(ELEMENTS).enumerate() {
         for (element, sample) in got.iter().enumerate() {
             assert_eq!(
                 *sample, planes[element][frame],
                 "frame {frame}, element {element}"
+            );
+        }
+    }
+}
+
+/// A programme whose objects all sit at one place, which is what a
+/// programme's opening can look like before anything moves: every fold row
+/// is a multiple of the objects' sum or the low frequency element, so the
+/// presentations' rows are not independent — the 2.0's right is a multiple
+/// of its left, the 5.1's left is a zero row and its other channels are
+/// multiples of one another.
+///
+/// 🔴 Before the outputs the other rows already make were written last, both
+/// intervals were refused, as rows no cascade could write, and carried the
+/// leading elements. Now each carries its folds: the elements exactly, and
+/// each narrow presentation its fold, a zero output a channel of zeros.
+#[test]
+fn a_programme_whose_objects_share_one_place_carries_its_folds() {
+    objects_at_one_place_carry_their_folds(0.0, FrontLeft::EveryObject);
+}
+
+/// Next to the zero rows, a front left the objects only just reach: an
+/// output a fraction of a coefficient step of the loudest one it is read off,
+/// which the field cannot say to its own precision.
+#[test]
+fn a_front_left_the_objects_only_just_reach_carries_its_folds() {
+    for front_left in [1e-6, 1e-5, 5e-5, 2e-4, 6e-4] {
+        objects_at_one_place_carry_their_folds(front_left, FrontLeft::EveryObject);
+    }
+}
+
+/// And a front left only one faint object reaches: an output no other makes,
+/// next to nothing, behind the loud outputs the others already make.
+#[test]
+fn a_front_left_only_one_faint_object_reaches_carries_its_folds() {
+    for front_left in [1e-5, 5e-5, 2e-4, 6e-4] {
+        objects_at_one_place_carry_their_folds(front_left, FrontLeft::OneObject);
+    }
+}
+
+/// Which objects reach the front left.
+#[derive(Clone, Copy, Debug)]
+enum FrontLeft {
+    /// All of them, at one gain: a row the others already make.
+    EveryObject,
+    /// The last object alone: a row no other makes.
+    OneObject,
+}
+
+/// Eleven objects at one place and a low frequency element, folded to 2.0,
+/// 5.1 and 7.1 with each object's gain the same: the 5.1 and 7.1 rows are one
+/// row at several gains, the 7.1's backs zero and both front lefts at
+/// `front_left`.
+fn objects_at_one_place_carry_their_folds(front_left: f64, reach: FrontLeft) {
+    use hz_mlp::hierarchy::Presentation;
+    const ELEMENTS: usize = 12;
+    // One restart interval and a little of the next.
+    let frames = 40 * 130;
+    let mut planes: Vec<Vec<i32>> = (0..ELEMENTS)
+        .map(|element| noise(0x0b1e_c7ed + element as u64, frames, 17))
+        .collect();
+    // Twenty-bit elements in a twenty-four bit container.
+    for plane in &mut planes {
+        for sample in plane {
+            *sample &= !0xf;
+        }
+    }
+    // Element 0 is the low frequency element; the others are objects at one
+    // place, so a fold takes the same gain of each.
+    let of_objects = |gain: f64| {
+        let mut row = vec![gain; ELEMENTS];
+        row[0] = 0.0;
+        row
+    };
+    let low = {
+        let mut row = vec![0.0; ELEMENTS];
+        row[0] = 1.0;
+        row
+    };
+    let left = match reach {
+        FrontLeft::EveryObject => of_objects(front_left),
+        FrontLeft::OneObject => {
+            let mut row = vec![0.0; ELEMENTS];
+            row[ELEMENTS - 1] = front_left;
+            row
+        }
+    };
+    let five = vec![
+        left.clone(),
+        of_objects(0.062),
+        of_objects(0.834),
+        low.clone(),
+        of_objects(0.065),
+        of_objects(0.07),
+    ];
+    let seven = vec![
+        left,
+        of_objects(0.062),
+        of_objects(0.834),
+        low,
+        of_objects(0.065),
+        of_objects(0.07),
+        of_objects(0.0),
+        of_objects(0.0),
+    ];
+    let two = vec![of_objects(0.338), of_objects(0.372)];
+    let elements: Vec<Vec<f64>> = (0..ELEMENTS)
+        .map(|element| {
+            let mut row = vec![0.0; ELEMENTS];
+            row[element] = 1.0;
+            row
+        })
+        .collect();
+    let presentations: Vec<Presentation> = [(2usize, two), (6, five), (8, seven), (12, elements)]
+        .into_iter()
+        .map(|(channels, rows)| Presentation { channels, rows })
+        .collect();
+
+    let config = config(ELEMENTS, 48_000, SampleBits::TwentyFour);
+    let mut encoder = Encoder::new(config).expect("twelve elements");
+    encoder.set_presentations(&presentations);
+    let stream = encode(&mut encoder, &planes);
+    let stats = encoder.stats();
+    assert_eq!(stats.folds_asked, 2, "two restart intervals, both asked");
+    assert_eq!(
+        stats.folds_carried, stats.folds_asked,
+        "front left {front_left} ({reach:?}): every interval carries its folds: {:?}",
+        stats.folds_refused
+    );
+    assert_eq!(
+        stats.folds_with_dependents, stats.folds_asked,
+        "front left {front_left} ({reach:?}): and only because the dependent outputs were written last"
+    );
+    assert!(stats.folds_refused.is_empty());
+
+    // The elements, exactly.
+    let full = decoder::decode(&stream, 3).expect("the elements decode");
+    assert_eq!(full.channels, ELEMENTS);
+    for (frame, got) in full.samples.chunks_exact(ELEMENTS).enumerate() {
+        for (element, sample) in got.iter().enumerate() {
+            assert_eq!(
+                *sample, planes[element][frame],
+                "frame {frame}, element {element}"
+            );
+        }
+    }
+    // And each narrow presentation its fold, a zero row included: within
+    // a hundred decibels of full scale, where the presentations' own shifts
+    // round them.
+    for (which, presentation) in presentations[..3].iter().enumerate() {
+        let decoded =
+            decoder::decode(&stream, which).unwrap_or_else(|e| panic!("presentation {which}: {e}"));
+        assert_eq!(decoded.channels, presentation.channels);
+        for (channel, fold) in presentation.rows.iter().enumerate() {
+            let error: f64 = (0..frames)
+                .map(|frame| {
+                    let wanted: f64 = fold
+                        .iter()
+                        .enumerate()
+                        .map(|(element, gain)| gain * f64::from(planes[element][frame]))
+                        .sum();
+                    (f64::from(decoded.frame(frame)[channel]) - wanted).powi(2)
+                })
+                .sum();
+            let dbfs =
+                10.0 * (error / frames as f64).max(1e-30).log10() - 20.0 * 8_388_608f64.log10();
+            assert!(
+                dbfs < -100.0,
+                "front left {front_left}, presentation {which}, channel {channel}: \
+                 {dbfs:.1} dBFS off its fold"
             );
         }
     }
