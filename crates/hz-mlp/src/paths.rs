@@ -36,8 +36,7 @@
 //! start from its own residuals, are coded path by path.
 
 use crate::filter::{
-    self, Coding, FIT_CONTEXT, Filter, FitWindows, MAX_HUFF_LSBS, MAX_IIR_ORDER, SECOND_FILTERS,
-    State,
+    self, Coding, FIT_CONTEXT, Filter, FitWindows, MAX_IIR_ORDER, SECOND_FILTERS, State,
 };
 use crate::format::MAX_BLOCK;
 use crate::lpc::{self, MAX_ORDER};
@@ -239,15 +238,20 @@ impl Block<'_> {
     fn extend(&self, paths: &[Path], next: &mut Vec<Path>) {
         let mut buffer = [0i32; MAX_BLOCK];
         let residuals = &mut buffer[..self.samples.len()];
-        let plain = self.shared(Filter::default(), State::default(), residuals);
+        // Always there, as it is block by block: what nothing can code, which
+        // would be a bug and not an input, goes on for the writer to catch.
+        let (coding, bits) = filter::plain(self.samples, residuals);
+        let plain = Shared {
+            coding,
+            bits: bits.min(residuals.len() * u64::BITS as usize),
+            residual: last(residuals),
+        };
 
         // Each path's own filter first: they are the ones most often kept,
         // and what they cost is what the rest have to come under.
         for (index, path) in paths.iter().enumerate() {
             let held = path.held();
-            if let Some(plain) = &plain {
-                offer(next, index, path, &held, plain);
-            }
+            offer(next, index, path, &held, &plain);
             let in_force = held.in_force();
             if !self.run(&in_force, path.residual, residuals) {
                 continue;
@@ -390,7 +394,10 @@ impl Block<'_> {
             signal: self.signal,
             residual,
         };
-        filter::residuals_from(filter, state, self.samples, out) <= MAX_HUFF_LSBS
+        filter::usable(
+            filter,
+            filter::residuals_from(filter, state, self.samples, out),
+        )
     }
 
     fn shared(&self, filter: Filter, state: State, residuals: &mut [i32]) -> Option<Shared> {
@@ -473,8 +480,8 @@ fn lasting(path: &Path, described: i64) -> (i64, u32) {
 /// stays sorted, no longer than [`WIDTH`], and holds each filter once.
 ///
 /// One path a filter, because paths that hold the same filter differ from here
-/// on by their residual history alone, which a few samples wash out: the
-/// cheaper of the two is the better one, and the other is a slot wasted.
+/// on by their residual history alone, which a few samples wash out: a second
+/// one is a slot wasted. Which of the two stays goes by rank like the rest.
 ///
 /// What is kept does not depend on when a filter is met: whatever drops out
 /// has [`WIDTH`] better paths of different filters ahead of it, and replacing
@@ -602,8 +609,8 @@ mod tests {
             let needed =
                 filter::residuals_from(&coding.filter, state, &signal[at..end], &mut residuals);
             assert!(
-                needed <= MAX_HUFF_LSBS,
-                "unit {unit} does not fit the format"
+                filter::usable(&coding.filter, needed),
+                "unit {unit} does not fit"
             );
             total += crate::huffman::cost(coding.codebook, coding.huff_lsbs, 0, &residuals)
                 .expect("the coding holds the residuals");
@@ -623,9 +630,12 @@ mod tests {
                         coding.filter.shift,
                     );
                 }
-                total += RESTATED;
+                // Spelt out, so that the price is not checked against itself:
+                // that a coding follows, a bit for each filter and one for the
+                // offset, then the codebook and the width.
+                total += 11;
             } else {
-                total += UNCHANGED;
+                total += 1;
             }
             total += counter.bits();
             held.state(coding);
@@ -708,7 +718,7 @@ mod tests {
     fn material_no_filter_suits_is_still_coded() {
         let full = (1 << 23) - 1;
         let mut noise = Noise(0x0bad_cafe);
-        let cases: [Vec<i32>; 5] = [
+        let cases: [Vec<i32>; 6] = [
             vec![0; 5120],
             (0..5120)
                 .map(|at| if at % 2 == 0 { full } else { !full })
@@ -724,6 +734,11 @@ mod tests {
                 })
                 .collect(),
             vec![!full; 40],
+            // Wider than a sample, which a matrix may leave a channel: no raw
+            // field holds these, and the codebooks do.
+            (0..5120)
+                .map(|_| noise.within(13_500_000.0) as i32)
+                .collect(),
         ];
         let mut search = Search::default();
         for (case, interval) in cases.iter().enumerate() {

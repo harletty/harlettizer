@@ -4233,7 +4233,7 @@ impl IntervalDecider {
                         &samples[split..],
                         &mut plane[split..],
                     );
-                    debug_assert!(needed <= filter::MAX_HUFF_LSBS);
+                    debug_assert!(filter::usable(&coding.filter, needed));
                     coding
                 } else {
                     let window = if restart {

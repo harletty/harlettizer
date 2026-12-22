@@ -368,8 +368,42 @@ fn a_thorough_search_round_trips_and_is_smaller() {
     }
 }
 
+/// A loud tone at a different level in every channel, turned over now and then
+/// by a full-scale impulse of its own: the matrices that take the tone off
+/// leave the impulses wider than a sample, which an object programme's last
+/// substream may store, and some of those blocks are best with no filter.
+#[test]
+fn a_thorough_search_codes_what_a_matrix_left_wide() {
+    let full = (1i64 << 23) - 1;
+    for channels in [9usize, 12, 16] {
+        for seed in 0..3u64 {
+            let mut source = Noise::new(seed * 7_919 + 13 + channels as u64);
+            let planes: Vec<Vec<i32>> = (0..channels)
+                .map(|_| {
+                    let level = (source.next() % 200) as i64 - 100;
+                    (0..1_300)
+                        .map(|at| {
+                            let tone = (f64::from(at) / (9.0 + seed as f64)).sin() * full as f64;
+                            match source.next() % 100 {
+                                0 => full as i32,
+                                1 => -full as i32,
+                                _ => (tone as i64 * level / 100) as i32,
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            round_trip(
+                config(channels, 48_000, SampleBits::TwentyFour),
+                &planes,
+                Effort::Thorough,
+            );
+        }
+    }
+}
+
 /// The effort may change while intervals asked for at another are still being
-/// decided: each is searched as it was asked to be, and all of them decode.
+/// decided, and all of them decode.
 #[test]
 fn an_effort_that_changes_mid_stream_round_trips() {
     let frames = 9 * 128 * 40 + 17;

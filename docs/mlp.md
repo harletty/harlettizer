@@ -2326,8 +2326,8 @@ sixteen ways of having coded the interval so far, one for each filter in force.
 **It needs no second decoder model**, which is what the section above had
 against it. A path holds one channel's `Held`, the same one the block-by-block
 walk asks; and once the codings are chosen the ordinary walk runs them, and
-decides what is restated as it always did. A test counts every plan again with
-the writer's own functions and asks for the same number of bits.
+decides what is restated as it always did. A test counts every plan again,
+the filters with the writer's own functions, and asks for the same bits.
 
 **Nor does it cost sixteen times as much.** The fit reads samples, which are the
 same on every path, so there is one a block; and the residuals of a candidate

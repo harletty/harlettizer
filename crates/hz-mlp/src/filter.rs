@@ -571,7 +571,7 @@ impl FitWindows {
 /// A residual is written in `huff_lsbs` bits and the field holds five, but a
 /// residual wider than the samples themselves means the filter made things
 /// worse, and order zero is always available.
-pub(crate) const MAX_HUFF_LSBS: u32 = 24;
+const MAX_HUFF_LSBS: u32 = 24;
 
 /// Choose a filter for one block and write out its residuals.
 ///
@@ -1363,6 +1363,13 @@ fn short_histories<const K: usize>(
         8 => run::<8, K>(input, filter, histories, feedback, out),
         _ => unreachable!(),
     }
+}
+
+/// Whether residuals needing `width` bits raw may be coded. Not where a filter
+/// made them wider than a sample; but with no filter they *are* the samples,
+/// which a matrix may have left wider, and which the codebooks still hold.
+pub(crate) fn usable(filter: &Filter, width: u32) -> bool {
+    width <= MAX_HUFF_LSBS || (filter.fir.order == 0 && filter.iir.order == 0)
 }
 
 /// What coding a block with `filter` leaves, from the state a decoder holds or
