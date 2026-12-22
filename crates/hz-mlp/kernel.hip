@@ -874,7 +874,7 @@ __global__ void search_paths(const int *data, const double *win,
         }
       }
       if (plan.shift < 0)
-        bad = 1;
+        atomicExch(&bad, 1);
     }
     const bool fitted = plan.shift > 0;
     unsigned mask = 0;
@@ -1442,10 +1442,10 @@ extern "C" int *lpc_input(Lpc *c) { return static_cast<int *>(c->io.host_in); }
 
 // Sixteen steps a block, which only the search over a whole interval needs.
 // Asked for before a slot is filled: without them the CPU takes the interval.
-extern "C" bool lpc_reserve(Lpc *c) {
+extern "C" bool lpc_reserve(Lpc *c, size_t blocks) {
   if (!c->steps)
     CHECK(hipMalloc(&c->steps,
-                    size_t(c->capacity) * 128 * path_width * sizeof(Pick)));
+                    size_t(c->capacity) * blocks * path_width * sizeof(Pick)));
   return true;
 }
 extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes,

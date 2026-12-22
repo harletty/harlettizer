@@ -13,7 +13,7 @@ unsafe extern "C" {
         books: *const u32,
     ) -> bool;
     fn lpc_input(p: *mut c_void) -> *mut i32;
-    fn lpc_reserve(p: *mut c_void) -> bool;
+    fn lpc_reserve(p: *mut c_void, blocks: usize) -> bool;
     fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32, whole: bool) -> bool;
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
@@ -379,7 +379,7 @@ impl Pool {
             }
         };
         // A full device is no reason to lose the stream.
-        if whole && !unsafe { lpc_reserve(slot.p) } {
+        if whole && !unsafe { lpc_reserve(slot.p, 128) } {
             drop(slot);
             if let Some(history) = self.fitted.take() {
                 history.restore(modes);
@@ -697,5 +697,60 @@ impl Slot {
         self.entropy += result.parts.iter().map(|p| p.bits).sum::<usize>();
         self.packed += self.channels * n;
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Effort, Encoder, SampleBits};
+
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn a_refused_reservation_leaves_no_error_behind() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        let mut cpu = Encoder::new(config()).unwrap();
+        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+        cpu.set_effort(Effort::Thorough);
+        gpu.set_effort(Effort::Thorough);
+
+        // A slot of its own, asked for more steps than any device holds.
+        let window = vec![0.0; 1104 + 14 * 552];
+        let (layout, books) = ([2, 1, 2], [0u32; 54]);
+        let mut slot = std::ptr::null_mut();
+        // SAFETY: the tables have the sizes lpc_new reads, and the slot is
+        // freed before they are dropped.
+        unsafe {
+            assert!(lpc_new(
+                &mut slot,
+                2,
+                window.as_ptr(),
+                layout.as_ptr(),
+                books.as_ptr()
+            ));
+            assert!(!lpc_reserve(slot, 1 << 40));
+        }
+
+        // The next submission on this thread must not read that failure.
+        let mut noise = 17u32;
+        let mut unit = [0i32; 80];
+        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+        for _ in 0..1800 {
+            for sample in &mut unit {
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (noise as i32) >> 10;
+            }
+            reference.extend(cpu.push(&unit));
+            actual.extend(gpu.push(&unit));
+        }
+        reference.extend(cpu.finish(&[]));
+        actual.extend(gpu.finish(&[]));
+        assert!(reference == actual);
+        // SAFETY: nothing was submitted to this slot.
+        unsafe { lpc_free(slot) };
     }
 }

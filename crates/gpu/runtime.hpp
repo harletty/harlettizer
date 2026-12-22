@@ -11,12 +11,15 @@
 #define HZ_BACKEND "HIP"
 #endif
 #include <new>
+// A failed call is consumed here: a runtime that keeps the last error would
+// otherwise hand it to the next hipGetLastError, after the caller fell back.
 #define CHECK(x)                                                               \
   do {                                                                         \
     hipError_t e = (x);                                                        \
     if (e != hipSuccess) {                                                     \
       fprintf(stderr, HZ_BACKEND " %s:%d: %s\n", __FILE__, __LINE__,           \
               hipGetErrorString(e));                                           \
+      (void)hipGetLastError();                                                 \
       return false;                                                            \
     }                                                                          \
   } while (0)
