@@ -577,17 +577,20 @@ By default a channel's filter is chosen a block at a time. `--thorough` chooses
 them over a whole restart interval, 128 access units, keeping sixteen ways of
 having coded it so far — see
 [mlp.md](mlp.md#the-search-over-an-interval-built-after-all). On fifteen
-seconds each of a set of real programmes:
+seconds each of twenty-three slices of real programmes:
 
-| | full | `--thorough` | | least and most | processor time |
-|---|---|---|---|---|---|
-| elements as they come | 72 814 846 B | 70 938 300 B | **−2.58 %** | −1.45, −5.65 % | × 2.55 |
-| `--presentations` | 80 877 522 B | 79 219 448 B | **−2.05 %** | −1.39, −3.70 % | × 2.42 |
-| `--cluster 12` | 74 415 644 B | 72 689 646 B | **−2.32 %** | −1.41, −5.64 % | × 2.46 |
+| | full | `--thorough` | least and most | processor time |
+|---|---|---|---|---|
+| elements as they come | 137 093 890 B | **−1.41 %** | −0.53, −3.29 % | × 2.54 |
+| `--presentations` | 149 987 298 B | **−1.20 %** | −0.35, −2.11 % | × 2.39 |
+| `--cluster 12` | 138 215 980 B | **−1.35 %** | −0.53, −2.27 % | × 2.42 |
 
-No programme came out larger. The time is one thread's; with five the wall
+No slice came out larger. The gain was 2.0 to 2.6 % on another set before the
+default search learnt to keep the coding in force, which is
+[a part of what this one did](mlp.md#pricing-the-coding-already-in-force-which-is-what-was-missing).
+The time is one thread's; with five the wall
 clock went up between two and two and a half times. Next to it, `--fast` on the
-first row is +0.27 % for × 0.59.
+first row is +0.26 % for × 0.58.
 
 It is off by default for the time, and because the search on a GPU chooses
 block by block: `--gpu` writes the stream the CPU writes at full effort, byte

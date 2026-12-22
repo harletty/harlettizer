@@ -52,6 +52,21 @@ pub(crate) fn filters(first: usize, second: usize) -> usize {
     first / FIRST_FILTER_SHARE + second / SECOND_FILTER_SHARE
 }
 
+/// What a block is charged for saying anything at all.
+///
+/// A channel whose filters, codebook and width are all what the decoder holds
+/// writes one bit; one with anything to say writes eleven, the codebook and
+/// the width among them whatever it was that changed. So ten bits is what a
+/// block saves by keeping everything — but what it states stays in force for
+/// the blocks after it, so like a description it is charged a part. Seven is
+/// the best of 4 to 8 and 10 on fourteen programme slices, at both efforts and
+/// with folds or none; four gives up 0.14 % of the stream, and ten 0.07 %.
+///
+/// It is charged against a *kept filter at the coding in force*, which has to
+/// be priced for it to mean anything: charged on its own it made the
+/// programmes larger. See `docs/mlp.md`.
+pub(crate) const SPEAKING: usize = 7;
+
 /// What a matrix is charged, given what one description of it costs.
 ///
 /// `copies` is how many substreams have to describe it: a matrix is undone by

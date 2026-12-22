@@ -433,7 +433,12 @@ fn an_effort_that_changes_mid_stream_round_trips() {
 #[test]
 fn an_effort_asked_for_after_an_interval_leaves_it_as_it_was() {
     let units = 128;
-    let planes = vec![tone(units * 40, 4.7, 3_000_000.0)];
+    // A tone alone is coded the same at both.
+    let mut plane = tone(units * 40, 4.7, 3_000_000.0);
+    for (sample, hiss) in plane.iter_mut().zip(noise(3, units * 40, 14)) {
+        *sample += hiss;
+    }
+    let planes = vec![plane];
     let config = config(1, 48_000, SampleBits::TwentyFour);
     let written = |first: Effort, then: Effort| {
         let mut encoder = Encoder::new(config).expect("a shape the encoder writes");

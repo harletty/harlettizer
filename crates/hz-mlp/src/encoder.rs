@@ -4274,6 +4274,7 @@ impl IntervalDecider {
                         } else {
                             held.in_force()
                         },
+                        Some((held.codebook, held.huff_lsbs)),
                         window,
                     )
                     .0
@@ -5215,6 +5216,51 @@ mod tests {
         assert!(reference == actual);
     }
 
+    /// An accelerated stream leaves the device for its thorough intervals and
+    /// comes back to it, asked at interval edges and in the middle of one.
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_thorough_intervals_among_others_match_cpu() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        for verify in [false, true] {
+            let mut cpu = Encoder::new(config()).unwrap();
+            let mut gpu = Encoder::new_accelerated(config(), verify).unwrap();
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            let mut noise = 29u32;
+            let mut previous = [0i32; 2];
+            let mut unit = [0i32; 80];
+            for at in 0..40 * RESTART_INTERVAL + 51 {
+                let (interval, within) = (at / RESTART_INTERVAL, at % RESTART_INTERVAL);
+                if within == [0, 1, 64, RESTART_INTERVAL - 1][interval as usize % 4] {
+                    let effort = match interval * 7 % 10 {
+                        0..=2 => Effort::Thorough,
+                        3..=6 => Effort::Full,
+                        _ => Effort::Fast,
+                    };
+                    cpu.set_effort(effort);
+                    gpu.set_effort(effort);
+                }
+                for frame in unit.chunks_exact_mut(2) {
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = (noise as i32 >> 14) + previous[ch] / 8 * (7 - ch as i32);
+                        previous[ch] = *sample;
+                    }
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+            reference.extend(cpu.finish(&unit[..38]));
+            actual.extend(gpu.finish(&unit[..38]));
+            assert!(reference == actual, "verify {verify}");
+        }
+    }
+
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
@@ -5340,6 +5386,35 @@ mod tests {
             actual.extend(gpu.finish(&unit[..38]));
             assert!(reference == actual);
         }
+    }
+
+    /// The interval's walk tells the search what the decoder holds. Steady
+    /// noise is best coded a little differently from block to block, and the
+    /// round trip cannot see whether it was: only how often a channel speaks.
+    #[test]
+    fn a_steady_channel_mostly_says_nothing() {
+        let mut encoder = Encoder::new(Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        })
+        .unwrap();
+        let mut noise = 7u32;
+        let mut draw = || {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            (noise as i32) >> 18
+        };
+        let mut unit = vec![0i32; encoder.frame_size() * 2];
+        for _ in 0..2 * RESTART_INTERVAL {
+            for sample in &mut unit {
+                *sample = draw() + draw() + draw() + draw();
+            }
+            encoder.push(&unit);
+        }
+        encoder.finish(&[]);
+        let blocks = 2 * 2 * RESTART_INTERVAL as u64;
+        let spoke = encoder.stats().params_restated;
+        assert!(spoke * 100 < blocks * 20, "{spoke} of {blocks}");
     }
 
     /// A stream that ends on a unit boundary must not gain an empty one:

@@ -17,6 +17,10 @@ unsafe extern "C" {
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
 }
+/// The most bits one channel's block takes: raw at the widest field, or a
+/// coding kept for less than saying so is charged.
+const MOST: usize = 960 + crate::rate::SPEAKING;
+
 #[derive(Debug)]
 pub(super) struct Slot {
     p: *mut c_void,
@@ -614,7 +618,7 @@ impl Slot {
                 let packet = unsafe { std::slice::from_raw_parts(ptr, len) };
                 let head = if k == 0 { packet[1] as usize } else { 0 };
                 let tail = (packet[0] >> 16) as usize;
-                assert!((k == 0 || head == 0) && head + tail <= width * 960);
+                assert!((k == 0 || head == 0) && head + tail <= width * MOST);
                 let tokens = if k == 0 { 2 } else { 1 };
                 let mut pos = tokens + width.div_ceil(2);
                 for ch in r.first..=r.last {

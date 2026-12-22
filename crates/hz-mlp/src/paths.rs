@@ -45,6 +45,9 @@ use crate::model::Held;
 /// How many paths are kept. Over a set of programmes, against choosing block by
 /// block: four paths take 2.1 % off the stream, eight 2.4 %, sixteen 2.5 % and
 /// sixty-four 2.6 %, for 1.4, 1.8, 2.5 and 7.6 times the processor time.
+///
+/// Those are against that search before it priced the coding in force too; the
+/// whole gain is nearer 1.4 % since.
 const WIDTH: usize = 16;
 
 /// How many blocks a description stays discounted for. Ten is a tenth of a per
