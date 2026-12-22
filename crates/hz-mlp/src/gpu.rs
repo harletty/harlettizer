@@ -13,6 +13,7 @@ unsafe extern "C" {
         books: *const u32,
     ) -> bool;
     fn lpc_input(p: *mut c_void) -> *mut i32;
+    fn lpc_reserve(p: *mut c_void) -> bool;
     fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32, whole: bool) -> bool;
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
@@ -377,6 +378,15 @@ impl Pool {
                 return None;
             }
         };
+        // A full device is no reason to lose the stream.
+        if whole && !unsafe { lpc_reserve(slot.p) } {
+            drop(slot);
+            if let Some(history) = self.fitted.take() {
+                history.restore(modes);
+            }
+            eprintln!("GPU MLP out of memory for this search, CPU fallback");
+            return None;
+        }
         slot.units = n;
         let history = self.fitted.take();
         slot.modes = trials;

@@ -1440,6 +1440,14 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
 }
 extern "C" int *lpc_input(Lpc *c) { return static_cast<int *>(c->io.host_in); }
 
+// Sixteen steps a block, which only the search over a whole interval needs.
+// Asked for before a slot is filled: without them the CPU takes the interval.
+extern "C" bool lpc_reserve(Lpc *c) {
+  if (!c->steps)
+    CHECK(hipMalloc(&c->steps,
+                    size_t(c->capacity) * 128 * path_width * sizeof(Pick)));
+  return true;
+}
 extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes,
                           bool whole) {
   if (channels < 1 || channels > c->capacity || channels % c->layout.channels ||
@@ -1455,10 +1463,8 @@ extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes,
                        (c->layout.channels * 513 + channels * units * 40) *
                            sizeof(int),
                        hipMemcpyHostToDevice, c->io.stream));
-  // Sixteen steps a block, which only this search needs.
   if (whole && !c->steps)
-    CHECK(hipMalloc(&c->steps,
-                    c->capacity * 128 * path_width * sizeof(Pick)));
+    return false;
   return launch(c, units, modes, whole);
 }
 extern "C" void lpc_free(Lpc *c) {

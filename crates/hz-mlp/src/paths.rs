@@ -70,6 +70,12 @@ const UNCHANGED: usize = 1;
 #[cfg(hz_gpu)]
 pub(crate) const SAID: usize = RESTATED - UNCHANGED;
 
+// `search_paths` in kernel.hip repeats these. Change both together, or the
+// device writes another stream than this search does.
+#[cfg(hz_gpu)]
+const _: () =
+    assert!(WIDTH == 16 && FRESH == 40 && DISCOUNT == 3 && RESTATED == 11 && UNCHANGED == 1);
+
 /// One way of having coded the interval so far.
 #[derive(Debug, Clone, Copy)]
 struct Path {
