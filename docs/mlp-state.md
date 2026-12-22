@@ -105,6 +105,15 @@ first block it judges, and those are the previous interval's tail, which is
 also the state every filter choice in the new interval starts from. The first
 filter is decided per block, fitted to what the second leaves.
 
+At `Effort::Thorough` it is decided over the interval instead, in
+[`crate::paths`]: the best `WIDTH` = 16 ways of having coded the blocks so far
+are kept, one for each filter in force, and the cheapest at the end is written.
+Bits are counted as the writer writes them, descriptions in full. For ranking
+only, three quarters (`DISCOUNT`) of a path's last description is forgiven when
+it is new, and less of it each block until none is after `FRESH` = 40. A block
+is fitted once for all the paths, and the residuals that do not depend on a
+path's history are coded once.
+
 ## Entropy coding
 
 Three codebooks and codebook zero, chosen per block together with the width
@@ -222,12 +231,10 @@ Five rate levers were built, measured over the fixture set at both efforts and
 put down: charging a candidate for having to say anything, the same charge
 narrowed to a kept filter, offering a plain first filter alongside a second,
 partitioning an access unit into more than one block, and replacing the
-amortisation constant with each channel's own measured filter lifetime. Also
-absent, and the only proper replacement for that constant: a dynamic program
-over the interval's blocks, bounded above by what filter descriptions cost at
-all — 0.20 % to 1.01 % of a stream. All the numbers, and the two conditions
-that would make the dynamic program worth a second forward pass, are in
-[`mlp.md`](mlp.md). The rule throughout: a lever winning on synthetic fixtures
+amortisation constant with each channel's own measured filter lifetime. All the
+numbers are in [`mlp.md`](mlp.md). The proper replacement for that constant, a
+search over the interval's blocks, is built, and is what `Effort::Thorough`
+is. The rule throughout: a lever winning on synthetic fixtures
 and losing on `prog_*` is not taken.
 
 ## What checks it

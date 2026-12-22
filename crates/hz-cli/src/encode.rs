@@ -119,8 +119,8 @@ pub struct Config {
     /// Read a master set's waveforms from `<prefix>_<n>.wav` rather than
     /// from its interleaved audio: see [`hz_io::container::mono`].
     pub mono_prefix: Option<PathBuf>,
-    /// Search less hard: see [`hz_mlp::Effort`].
-    pub fast: bool,
+    /// How hard to search: see [`hz_mlp::Effort`].
+    pub effort: hz_mlp::Effort,
     /// Fold the master's objects into this many elements rather than giving
     /// each one an element of its own.
     ///
@@ -726,9 +726,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         None => Encoder::new(stream_config),
     }
     .map_err(|why| Error::unsupported(&config.input, why.0))?;
-    if config.fast {
-        encoder.set_effort(hz_mlp::Effort::Fast);
-    }
+    encoder.set_effort(config.effort);
     if let Some(key) = &config.settings.evolution_key {
         encoder.set_evolution_key(key);
     }
@@ -5153,7 +5151,7 @@ mod thread_tests {
             out: out.to_path_buf(),
             frames: case.frames,
             mono_prefix: None,
-            fast: true,
+            effort: hz_mlp::Effort::Fast,
             cluster: case.cluster,
             overlay: case.overlay,
             overlaying: overlay::Options {

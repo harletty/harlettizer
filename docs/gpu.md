@@ -19,6 +19,10 @@ cargo build --locked --release -p hz-cli --features hip
 ./target/release/harlettizer ac3 --eac3 --joc --bitrate 768 --gpu hip input.atmos --out audio.ec3
 ```
 
+`encode --thorough` chooses each channel's filters on the CPU and is refused
+beside `--gpu`. An `Encoder` asked for `Effort::Thorough` on an accelerated
+stream searches those intervals on the CPU and the others on the device.
+
 ### NVIDIA CUDA (awaiting hardware validation)
 
 Use a CUDA toolkit with NVCC, a compatible C++ host compiler, ar and

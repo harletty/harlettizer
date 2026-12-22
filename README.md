@@ -199,6 +199,7 @@ elements, at the default depth and with no signing key configured:
 | `--presentations` | off | Make the stream carry real folds: a decoder stopping after any substream is handed a 2.0, a 5.1 or a 7.1 rather than the leading elements. A full decode is unchanged and still lossless. Off by default because it cannot always be done — the cascade that builds the hierarchy amplifies what it is given and the codec's domain is twenty-four bits, so a programme mixed near full scale is written without one, and the summary says so |
 | `--drc <MODE>` | `measured` | The dynamic range word each presentation states: `measured`, a gain in decibels, or `off`. Metadata only; a decoder asked for full range ignores it and the samples are unchanged |
 | `--fast` | off | Search less hard: one second-filter design, decided at every other restart. About a quarter off the time of an encode for a fraction of a per cent of stream |
+| `--thorough` | off | Search harder: each channel's filters chosen over a whole restart interval at once, not block by block. About two and a half per cent off the stream for two and a half times the processor time; the same samples decoded. On the CPU, so not with `--gpu` |
 | `--frames <N>` | | Stop after this many frames of audio |
 | `--mono-prefix <PREFIX>` | | Read a master set's waveforms from `<PREFIX>_<n>.wav`, one mono file each in the master's own order, rather than from the interleaved file its header names — what `harletty decode --mono-prefix` writes. For a master being made rather than delivered, where interleaving only to read the files back apart would copy the whole programme. The stream is byte-identical either way |
 | `--progress` | off | One `progress <n>%` line on standard error each time the whole percent changes — at most a hundred and one lines however long the programme — for a caller driving a bar. Standard output is untouched and the stream is byte-identical either way |
@@ -395,7 +396,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | | |
 |---|---|
-| [docs/encode.md](docs/encode.md) | The `encode` command: what a real programme did, the progress protocol, what `--fast` costs |
+| [docs/encode.md](docs/encode.md) | The `encode` command: what a real programme did, the progress protocol, what `--fast` costs and `--thorough` buys |
 | [docs/joc.md](docs/joc.md) | Joint object coding: the payload layer, how it is held to the reference streams, and the one shape every reference stream codes its objects in |
 | [docs/eac3.md](docs/eac3.md) | `ac3 --eac3`: the independent substream, where the objects go, how it compares with FFmpeg, and the graft of a reference stream's objects onto our core |
 | [docs/dts.md](docs/dts.md) | The `dts` command: the standard DTS:X profile and the 5.1 and 7.1 beds, raw or in Matroska, how they are checked, the navigation limit, and how to try it on a receiver |

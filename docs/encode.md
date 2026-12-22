@@ -7,6 +7,8 @@ harlettizer encode programme.atmos --out programme.thd
 `--fast` searches less hard — one second-filter design, decided at every other
 restart — for a quarter of a per cent of the stream and half the time; see
 [mlp.md](mlp.md#the-second-prediction-filter-which-pays-after-all).
+`--thorough` searches harder, for a smaller stream that decodes to the same
+samples: see [below](#what---thorough-buys).
 
 Takes a master set or an ADM BW64 file and writes the immersive presentation:
 the elements coded losslessly, and the master's own object metadata carried in
@@ -568,6 +570,28 @@ two; the size cost is not, and a scene of forty objects folded into twelve
 pays six times what an already-clustered master does — the fold leaves the
 elements less like each other, and that is exactly the material the second
 filter earns its keep on.
+
+## What `--thorough` buys
+
+By default a channel's filter is chosen a block at a time. `--thorough` chooses
+them over a whole restart interval, 128 access units, keeping sixteen ways of
+having coded it so far — see
+[mlp.md](mlp.md#the-search-over-an-interval-built-after-all). On fifteen
+seconds each of a set of real programmes:
+
+| | full | `--thorough` | | least and most | processor time |
+|---|---|---|---|---|---|
+| elements as they come | 72 814 846 B | 70 938 300 B | **−2.58 %** | −1.45, −5.65 % | × 2.55 |
+| `--presentations` | 80 877 522 B | 79 219 448 B | **−2.05 %** | −1.39, −3.70 % | × 2.42 |
+| `--cluster 12` | 74 415 644 B | 72 689 646 B | **−2.32 %** | −1.41, −5.64 % | × 2.46 |
+
+No programme came out larger. The time is one thread's; with five the wall
+clock went up between two and two and a half times. Next to it, `--fast` on the
+first row is +0.27 % for × 0.59.
+
+It is off by default for the time, and because the search on a GPU chooses
+block by block: `--gpu` writes the stream the CPU writes at full effort, byte
+for byte, and refuses `--thorough` rather than ignore it.
 
 ## A fold rounds its elements, and why
 
