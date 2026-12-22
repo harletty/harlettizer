@@ -39,8 +39,8 @@ pub struct Options {
     /// substream a full decode reads — and the verification below is what says
     /// they did not.
     pub presentation: bool,
-    /// Search less hard: see [`hz_mlp::Effort`].
-    pub fast: bool,
+    /// How hard to search.
+    pub effort: hz_mlp::Effort,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -69,9 +69,7 @@ pub fn run(options: Options) -> Result<()> {
         bits,
     })
     .map_err(|e| Error::unsupported(&options.input, e.to_string()))?;
-    if options.fast {
-        encoder.set_effort(hz_mlp::Effort::Fast);
-    }
+    encoder.set_effort(options.effort);
 
     // The dynamic range word is metadata: a decoder asked for full range
     // ignores it, so the round trip below still has to come back bit exact

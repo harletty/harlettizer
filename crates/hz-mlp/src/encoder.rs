@@ -1108,6 +1108,8 @@ impl Encoder {
                 interval_planes: vec![Vec::new(); config.channels],
                 interval_restart: vec![Decided::default(); config.channels],
                 past_residuals: vec![Vec::new(); config.channels],
+                searches: (0..config.channels).map(|_| Default::default()).collect(),
+                effort: Effort::default(),
                 prepared: Vec::new(),
                 past: Vec::new(),
                 second_mode: Vec::new(),
@@ -1357,7 +1359,7 @@ impl Encoder {
         // Fast can inherit the previous choice. On a mid-stream effort
         // change it must also see a full search still in the back stage.
         #[cfg(hz_gpu)]
-        if self.effort == Effort::Full
+        if self.effort != Effort::Fast
             && effort == Effort::Fast
             && let Some(pending) = self.fronted.as_ref().and_then(|f| f.gpu.as_ref())
         {
@@ -1885,6 +1887,11 @@ impl Encoder {
         // Retain it for the next fast interval even if no task was queued.
         #[cfg(hz_gpu)]
         let gpu = self.gpu.as_mut().and_then(|g| {
+            // The device chooses block by block, as [`Effort::Full`] does.
+            if self.effort == Effort::Thorough {
+                g.flush();
+                return None;
+            }
             g.start(
                 record.held.len(),
                 &before,
@@ -1899,6 +1906,7 @@ impl Encoder {
             record,
             past: before,
             second_mode,
+            effort: self.effort,
         }
     }
 
@@ -2482,7 +2490,10 @@ impl Encoder {
 
         #[cfg(hz_gpu)]
         if let Some(pool) = &mut self.gpu {
-            if (44..=128).contains(&units) && plans.iter().all(Result::is_ok) {
+            if effort != Effort::Thorough
+                && (44..=128).contains(&units)
+                && plans.iter().all(Result::is_ok)
+            {
                 pool.defer(histories, effort);
                 return;
             }
@@ -3986,6 +3997,7 @@ struct Front {
     record: Record,
     past: Vec<History>,
     second_mode: Vec<Option<usize>>,
+    effort: Effort,
 }
 
 /// What decides each block of an interval, channel by channel.
@@ -4017,6 +4029,10 @@ struct IntervalDecider {
     prepared: Vec<Vec<i32>>,
     past: Vec<History>,
     second_mode: Vec<Option<usize>>,
+    /// How the interval being decided was asked to be searched, and each
+    /// channel's search over the whole of it: see [`crate::paths`].
+    effort: Effort,
+    searches: Vec<crate::paths::Search>,
     /// What deciding the blocks counts; see [`Encoder::stats`].
     stats: Stats,
 }
@@ -4031,11 +4047,13 @@ impl IntervalDecider {
             mut record,
             past,
             second_mode,
+            effort,
         } = front;
         let units = record.held.len();
         self.prepared = std::mem::take(&mut record.prepared);
         self.past = past;
         self.second_mode = second_mode;
+        self.effort = effort;
         #[cfg(hz_gpu)]
         let packed = gpu.and_then(|x| x.collect(&mut self.second_mode, &self.threads));
         #[cfg(hz_gpu)]
@@ -4151,8 +4169,10 @@ impl IntervalDecider {
         let past_residuals = &self.past_residuals;
         let modes = &self.second_mode;
         let split_at = RESTART_BLOCK;
+        let thorough = self.effort == Effort::Thorough;
 
         let body = |channel: usize,
+                    search: &mut crate::paths::Search,
                     planes: &mut Vec<i32>,
                     decided: &mut Vec<Decided>,
                     restart_slot: &mut Decided,
@@ -4165,6 +4185,17 @@ impl IntervalDecider {
             // header, and a restart header throws away what it held.
             let mut held = crate::model::Held::default();
             let mut fits = filter::FitWindows::new();
+            // Where the interval is searched whole, its codings are known
+            // before the walk, which then only runs them.
+            let planned = thorough.then(|| {
+                search.plan(
+                    modes[channel],
+                    history.window(),
+                    &prepared[channel][..units * width],
+                    width,
+                    split_at,
+                )
+            });
 
             for index in 0..units {
                 let samples = &prepared[channel][index * width..(index + 1) * width];
@@ -4194,29 +4225,42 @@ impl IntervalDecider {
                 } else {
                     filter::state_from(history.window(), &residuals)
                 };
-                let window = if restart {
-                    None
+                let coding = if let Some(planned) = planned {
+                    let coding = planned[index];
+                    let needed = filter::residuals_from(
+                        &coding.filter,
+                        state,
+                        &samples[split..],
+                        &mut plane[split..],
+                    );
+                    debug_assert!(needed <= filter::MAX_HUFF_LSBS);
+                    coding
                 } else {
-                    fits.take(
+                    let window = if restart {
+                        None
+                    } else {
+                        fits.take(
+                            modes[channel],
+                            history.window(),
+                            &prepared[channel][index * width..units * width],
+                            width,
+                        )
+                    };
+                    filter::choose_prepared(
                         modes[channel],
                         history.window(),
-                        &prepared[channel][index * width..units * width],
-                        width,
+                        state,
+                        &samples[split..],
+                        &mut plane[split..],
+                        &if restart {
+                            crate::filter::Filter::default()
+                        } else {
+                            held.in_force()
+                        },
+                        window,
                     )
+                    .0
                 };
-                let (coding, _) = filter::choose_prepared(
-                    modes[channel],
-                    history.window(),
-                    state,
-                    &samples[split..],
-                    &mut plane[split..],
-                    &if restart {
-                        crate::filter::Filter::default()
-                    } else {
-                        held.in_force()
-                    },
-                    window,
-                );
                 let write_fir = held.restates_fir(&coding.filter);
                 let write_iir = held.restates_iir(&coding.filter);
                 decided[index] = Decided {
@@ -4240,6 +4284,7 @@ impl IntervalDecider {
         };
 
         let mut restated = vec![0u64; self.channels];
+        let searches = &mut self.searches;
         let carried: Vec<(History, Vec<i32>)> = {
             #[cfg(feature = "parallel")]
             if let Some(pool) = &self.threads.0 {
@@ -4253,8 +4298,9 @@ impl IntervalDecider {
                         .zip(decided.par_iter_mut())
                         .zip(restarts.par_iter_mut())
                         .zip(restated.par_iter_mut())
+                        .zip(searches.par_iter_mut())
                         .enumerate()
-                        .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                        .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                         .collect()
                 })
             } else {
@@ -4263,8 +4309,9 @@ impl IntervalDecider {
                     .zip(self.interval_decided.iter_mut())
                     .zip(self.interval_restart.iter_mut())
                     .zip(restated.iter_mut())
+                    .zip(searches.iter_mut())
                     .enumerate()
-                    .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                    .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                     .collect()
             }
             #[cfg(not(feature = "parallel"))]
@@ -4273,8 +4320,9 @@ impl IntervalDecider {
                 .zip(self.interval_decided.iter_mut())
                 .zip(self.interval_restart.iter_mut())
                 .zip(restated.iter_mut())
+                .zip(searches.iter_mut())
                 .enumerate()
-                .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                 .collect()
         };
 

@@ -319,6 +319,7 @@ impl Pool {
         let mut trials = match self.fitted.as_ref().map(|t| t.effort) {
             Some(Effort::Full) => 5,
             Some(Effort::Fast) => 2,
+            Some(Effort::Thorough) => unreachable!("decided on the CPU"),
             None => 1,
         };
         let follower = self.fitted.as_ref().is_some_and(|t| t.follower);

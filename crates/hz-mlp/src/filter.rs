@@ -264,11 +264,16 @@ pub(crate) const FAST_DESIGN: usize = 3;
 /// every other restart. Measured on the fixtures, `Fast` gives up 0.1 to
 /// 0.2 % of a programme stream and half a per cent of a synthetic one, for
 /// about half the encoding time.
+///
+/// `Thorough` decides the second filter as `Full` does, and then chooses each
+/// channel's filters over the whole interval at once rather than a block at a
+/// time — see [`crate::paths`], which says what that buys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Effort {
     #[default]
     Full,
     Fast,
+    Thorough,
 }
 
 /// Which second filter a channel should carry through the coming interval,
@@ -339,7 +344,7 @@ pub(crate) fn second_trials(
         return Err(None);
     }
     match effort {
-        Effort::Full => Ok(&[0, 1, 2, 3]),
+        Effort::Full | Effort::Thorough => Ok(&[0, 1, 2, 3]),
         Effort::Fast if restart % 2 == 1 => Err(current),
         Effort::Fast => Ok(&[FAST_DESIGN]),
     }
@@ -566,7 +571,7 @@ impl FitWindows {
 /// A residual is written in `huff_lsbs` bits and the field holds five, but a
 /// residual wider than the samples themselves means the filter made things
 /// worse, and order zero is always available.
-const MAX_HUFF_LSBS: u32 = 24;
+pub(crate) const MAX_HUFF_LSBS: u32 = 24;
 
 /// Choose a filter for one block and write out its residuals.
 ///
@@ -759,36 +764,7 @@ pub(crate) fn choose_prepared(
             &filtered[..total]
         });
         let fitted = lpc::fit(window, MAX_ORDER - second.len());
-        // Neighbouring FIR orders often use the same shift. Only
-        // that shift affects the quantisation of this fixed IIR design.
-        let mut iir = Taps::default();
-        let mut last_shift = None;
-        // Keep each order in its own slot. A rejected fit stays at order zero.
-        let mut filters = [Filter::default(); MAX_ORDER];
-        for order in 1..=fitted.orders {
-            let Some(quantised) = lpc::quantise_within(&fitted.coefficients[order - 1], order, cap)
-            else {
-                continue;
-            };
-            if last_shift != Some(quantised.shift) {
-                let mut taps = [0i32; MAX_ORDER];
-                for (slot, tap) in taps.iter_mut().zip(second) {
-                    *slot = (tap * f64::from(1u32 << quantised.shift)).round() as i32;
-                }
-                iir = describe(&taps, second.len());
-                last_shift = Some(quantised.shift);
-            }
-            filters[order - 1] = Filter {
-                fir: describe(&quantised.coefficients, order),
-                iir,
-                shift: quantised.shift,
-            };
-        }
-        let warm = warm_histories(
-            &filters,
-            fitted.orders,
-            &past[past.len().saturating_sub(WARM_UP)..],
-        );
+        let (filters, warm) = pairs(&fitted, second, cap, past);
         for (filter, history) in filters.into_iter().zip(&warm).take(fitted.orders) {
             if filter.fir.order == 0 {
                 continue;
@@ -848,8 +824,59 @@ pub(crate) fn choose_prepared(
     (best, best_cost)
 }
 
+/// The pairs a fit offers on one second filter, their shift capped at `cap`,
+/// and the residual history each would have left behind it. An order whose
+/// coefficients could not be quantised stays at order zero.
+pub(crate) fn pairs(
+    fitted: &lpc::Predictors,
+    second: &[f64],
+    cap: u32,
+    past: &[i32],
+) -> ([Filter; MAX_ORDER], [[i32; MAX_IIR_ORDER]; MAX_ORDER]) {
+    // Neighbouring FIR orders often use the same shift. Only
+    // that shift affects the quantisation of this fixed IIR design.
+    let mut iir = Taps::default();
+    let mut last_shift = None;
+    let mut filters = [Filter::default(); MAX_ORDER];
+    for order in 1..=fitted.orders {
+        let Some(quantised) = lpc::quantise_within(&fitted.coefficients[order - 1], order, cap)
+        else {
+            continue;
+        };
+        if last_shift != Some(quantised.shift) {
+            let mut taps = [0i32; MAX_ORDER];
+            for (slot, tap) in taps.iter_mut().zip(second) {
+                *slot = (tap * f64::from(1u32 << quantised.shift)).round() as i32;
+            }
+            iir = describe(&taps, second.len());
+            last_shift = Some(quantised.shift);
+        }
+        filters[order - 1] = Filter {
+            fir: describe(&quantised.coefficients, order),
+            iir,
+            shift: quantised.shift,
+        };
+    }
+    let warm = warm_histories(
+        &filters,
+        fitted.orders,
+        &past[past.len().saturating_sub(WARM_UP)..],
+    );
+    (filters, warm)
+}
+
+/// What residuals cost under a coding already in force, or `None` where it
+/// cannot carry them.
+pub(crate) fn cost_as_held(codebook: u8, huff_lsbs: u32, residuals: &[i32]) -> Option<usize> {
+    let (lowest, highest) = residuals
+        .iter()
+        .fold((0, 0), |(lo, hi), &x| (x.min(lo), x.max(hi)));
+    (minimum_width(codebook, i64::from(lowest), i64::from(highest)) <= huff_lsbs)
+        .then(|| huffman::cost_fitting(codebook, huff_lsbs, residuals))
+}
+
 /// Whether taps carried at `shift` are this design, to within quantisation.
-fn same_design(taps: &Taps, shift: u32, design: &[f64]) -> bool {
+pub(crate) fn same_design(taps: &Taps, shift: u32, design: &[f64]) -> bool {
     taps.order == design.len()
         && taps.coefficients[..taps.order]
             .iter()
@@ -952,7 +979,7 @@ fn history_after(filter: &Filter, samples: &[i32]) -> State {
 /// widest value needs, up to the field's fifteen, and a shift for the rest.
 /// The values kept are the ones the decoder will hold, low bits dropped by the
 /// shift included, so the block is evaluated from exactly that.
-fn install(residuals: &[i32; MAX_IIR_ORDER], order: usize) -> FilterState {
+pub(crate) fn install(residuals: &[i32; MAX_IIR_ORDER], order: usize) -> FilterState {
     let width = residuals[..order]
         .iter()
         .fold(1u32, |w, r| w.max(signed_width(*r)));
@@ -971,7 +998,7 @@ fn install(residuals: &[i32; MAX_IIR_ORDER], order: usize) -> FilterState {
 
 /// `x / (1 + B)`: what a second filter with taps `B` leaves the first one to
 /// model, `y[t] = x[t] − Σ b_k · y[t − k]`, run from rest.
-fn prefilter(samples: &[f64], taps: &[f64], out: &mut [f64]) {
+pub(crate) fn prefilter(samples: &[f64], taps: &[f64], out: &mut [f64]) {
     // Keep the previous outputs in registers for both search designs.
     if let &[a, b] = taps {
         let (mut prev, mut older) = (0.0, 0.0);
@@ -1002,7 +1029,7 @@ fn prefilter(samples: &[f64], taps: &[f64], out: &mut [f64]) {
 }
 
 /// The largest shift at which these taps still fit the coefficient field.
-fn shift_that_fits(taps: &[f64]) -> u32 {
+pub(crate) fn shift_that_fits(taps: &[f64]) -> u32 {
     let largest = taps.iter().fold(0.0f64, |m, t| m.max(t.abs()));
     let limit = f64::from(1i32 << (lpc::PRECISION - 1));
     let mut shift = lpc::MAX_SHIFT;
@@ -1085,7 +1112,7 @@ fn best_entropy(residuals: &[i32]) -> Option<(u8, u32, usize)> {
 /// width, so once it reaches the cheapest cost so far — or the budget — no
 /// wider field in this codebook can be kept, and the sweep moves on to the
 /// next. Nothing skipped could have been kept, so what is kept is the same.
-fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
+pub(crate) fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
     // Keep the entire sweep in one build so the reduction and each
     // cost loop can use the same vector width, including short blocks.
     #[cfg(target_arch = "x86_64")]
@@ -1338,6 +1365,22 @@ fn short_histories<const K: usize>(
     }
 }
 
+/// What coding a block with `filter` leaves, from the state a decoder holds or
+/// from the history the filter brings with it, and the width that needs.
+pub(crate) fn residuals_from(
+    filter: &Filter,
+    mut state: State,
+    samples: &[i32],
+    residuals: &mut [i32],
+) -> u32 {
+    if let Some(installed) = &filter.iir.state {
+        state
+            .residual
+            .copy_from_slice(&installed.values[..MAX_IIR_ORDER]);
+    }
+    fill_residuals(filter, &state, samples, residuals)
+}
+
 /// Run the filter and return the width the residuals need.
 ///
 /// The second filter feeds back: each residual becomes part of the state the
@@ -1409,7 +1452,7 @@ fn ring_residuals(filter: &Filter, start: &State, samples: &[i32], residuals: &m
 /// The coefficients often share trailing zero bits — a consequence of the
 /// shift the quantiser chose — and the format lets those be factored out into
 /// `coeff_shift` so the field itself can be narrower.
-fn describe(coefficients: &[i32; MAX_ORDER], order: usize) -> Taps {
+pub(crate) fn describe(coefficients: &[i32; MAX_ORDER], order: usize) -> Taps {
     // The highest set bit across all magnitudes also determines the
     // widest signed field, including room for either sign. Zero uses one bit.
     let union = coefficients[..order]
@@ -2256,7 +2299,7 @@ mod tests {
             return None;
         }
         let candidates: &[usize] = match effort {
-            Effort::Full => &[0, 1, 2, 3],
+            Effort::Full | Effort::Thorough => &[0, 1, 2, 3],
             Effort::Fast if restart % 2 == 1 => return current,
             Effort::Fast => &[FAST_DESIGN],
         };

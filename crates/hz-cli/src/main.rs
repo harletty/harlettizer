@@ -158,6 +158,15 @@ enum Command {
         #[arg(long)]
         fast: bool,
 
+        /// Search harder: choose each channel's filters over a whole restart
+        /// interval at once, rather than a block at a time.
+        ///
+        /// A smaller stream for a longer encode, decoding to the same
+        /// samples. Measured in `docs/encode.md`. The search runs on the CPU,
+        /// so `--gpu` does not take it.
+        #[arg(long, conflicts_with_all = ["fast", "gpu"])]
+        thorough: bool,
+
         /// Fold the master's objects into this many elements, rather than
         /// giving each object one of its own.
         ///
@@ -877,6 +886,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             frames,
             mono_prefix,
             fast,
+            thorough,
             cluster,
             overlay,
             overlaid,
@@ -924,7 +934,11 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
                     out,
                     frames,
                     mono_prefix,
-                    fast,
+                    effort: match (fast, thorough) {
+                        (true, _) => hz_mlp::Effort::Fast,
+                        (_, true) => hz_mlp::Effort::Thorough,
+                        _ => hz_mlp::Effort::Full,
+                    },
                     cluster,
                     overlay,
                     overlaying: overlaid.options(),
@@ -1208,6 +1222,10 @@ mod gpu_args {
         };
         assert_eq!(request(parse(&[]).unwrap()), None);
         assert!(parse(&["--gpu-verify"]).is_err());
+        // The device chooses block by block, so it is not asked to do more.
+        assert!(parse(&["--thorough"]).is_ok());
+        assert!(parse(&["--thorough", "--fast"]).is_err());
+        assert!(parse(&["--thorough", "--gpu", "hip"]).is_err());
         assert!(parse(&["--gpu", "unsupported"]).is_err());
         for (backend, enabled) in [
             ("cuda", cfg!(feature = "cuda")),
