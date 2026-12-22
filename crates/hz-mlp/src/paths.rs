@@ -65,6 +65,11 @@ const RESTATED: usize = 1 + 1 + 1 + 1 + 2 + 5;
 /// And on saying that everything it holds still stands.
 const UNCHANGED: usize = 1;
 
+/// What a coding already in force saves by saying nothing, which bounds how
+/// much dearer one that is kept can be.
+#[cfg(hz_gpu)]
+pub(crate) const SAID: usize = RESTATED - UNCHANGED;
+
 /// One way of having coded the interval so far.
 #[derive(Debug, Clone, Copy)]
 struct Path {

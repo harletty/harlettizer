@@ -1900,16 +1900,12 @@ impl Encoder {
         // Retain it for the next fast interval even if no task was queued.
         #[cfg(hz_gpu)]
         let gpu = self.gpu.as_mut().and_then(|g| {
-            // The device chooses block by block, as [`Effort::Full`] does.
-            if effort == Effort::Thorough {
-                g.flush();
-                return None;
-            }
             g.start(
                 record.held.len(),
                 &before,
                 &record.prepared,
                 &mut self.second_mode,
+                effort,
             )
         });
         #[cfg(hz_gpu)]
@@ -2506,10 +2502,7 @@ impl Encoder {
 
         #[cfg(hz_gpu)]
         if let Some(pool) = &mut self.gpu {
-            if effort != Effort::Thorough
-                && (44..=128).contains(&units)
-                && plans.iter().all(Result::is_ok)
-            {
+            if (44..=128).contains(&units) && plans.iter().all(Result::is_ok) {
                 pool.defer(histories, effort);
                 return;
             }
@@ -5146,6 +5139,7 @@ mod tests {
             (2, Effort::Fast),
             (6, Effort::Fast),
             (6, Effort::Full),
+            (6, Effort::Thorough),
             (2, Effort::Full),
         ] {
             let config = Config {
@@ -5216,8 +5210,8 @@ mod tests {
         assert!(reference == actual);
     }
 
-    /// An accelerated stream leaves the device for its thorough intervals and
-    /// comes back to it, asked at interval edges and in the middle of one.
+    /// Every search among the others, asked at interval edges and in the middle
+    /// of one: a batch holds one kind.
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
@@ -5270,7 +5264,7 @@ mod tests {
             channels: 6,
             bits: SampleBits::TwentyFour,
         };
-        for effort in [Effort::Full, Effort::Fast] {
+        for effort in [Effort::Full, Effort::Fast, Effort::Thorough] {
             let mut cpu = Encoder::new(config()).unwrap();
             let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
             cpu.set_effort(effort);
@@ -5299,6 +5293,66 @@ mod tests {
         }
     }
 
+    /// Resonances that move, pure tones and low rumble, at every level: what
+    /// the search over a whole interval keeps many paths for, at shifts from
+    /// the least the format allows to the most.
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_thorough_follows_what_moves() {
+        const CHANNELS: usize = 12;
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: CHANNELS,
+            bits: SampleBits::TwentyFour,
+        };
+        let mut cpu = Encoder::new(config()).unwrap();
+        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+        cpu.set_effort(Effort::Thorough);
+        gpu.set_effort(Effort::Thorough);
+        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+        let mut seed = 0x9e37_79b9u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            f64::from(seed as i32) / f64::from(1u32 << 31)
+        };
+        let mut state = [[0.0f64; 2]; CHANNELS];
+        let mut poles = [[0.0f64, 0.0, 1.0]; CHANNELS];
+        let mut unit = [0i32; CHANNELS * 40];
+        for at in 0..40 * 40 * RESTART_INTERVAL as usize {
+            for ch in 0..CHANNELS {
+                if (at + 97 * ch) % 1_300 == 0 {
+                    let b = 0.6 + 0.399 * noise().abs();
+                    poles[ch] = [
+                        2.0 * b.sqrt() * noise(),
+                        b,
+                        (4.0 + 8.0 * noise().abs()).exp2(),
+                    ];
+                }
+                let [a, b, loud] = poles[ch];
+                let next = a * state[ch][0] - b * state[ch][1] + noise() * loud;
+                state[ch] = [next, state[ch][0]];
+                let t = at as f64;
+                let sample = match ch % 4 {
+                    // As a mastered programme rolls off, and as it does not.
+                    0 | 1 => next,
+                    2 => 4e6 * (t * 0.002 * (ch as f64)).sin() + noise(),
+                    _ => 3e5 * (t * 0.05).sin() + 2e5 * (t * 0.31).sin() + next / 64.0,
+                };
+                unit[at % 40 * CHANNELS + ch] = sample.clamp(-8_388_608.0, 8_388_607.0) as i32;
+            }
+            if at % 40 == 39 {
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+        }
+        reference.extend(cpu.finish(&unit[..CHANNELS * 19]));
+        actual.extend(gpu.finish(&unit[..CHANNELS * 19]));
+        assert!(reference == actual);
+    }
+
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
@@ -5308,32 +5362,36 @@ mod tests {
             channels: 2,
             bits: SampleBits::TwentyFour,
         };
-        let mut cpu = Encoder::new(config()).unwrap();
-        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
-        let (mut reference, mut actual) = (Vec::new(), Vec::new());
-        // Test both signs around the 8, 9 and 15/2 width transitions.
-        // Include constant rows to exercise carries at the maximum cost.
-        for shift in 0..=20 {
-            let step = 1i32 << shift;
-            for edge in [8 * step, 9 * step, 15 * step / 2] {
-                for delta in -2..=2 {
-                    let peak = (edge + delta).min(8_388_607);
-                    for sparse in [false, true] {
-                        let mut unit = [0i32; 80];
-                        for (i, pair) in unit.chunks_exact_mut(2).enumerate() {
-                            let value = if sparse && i % 9 != 0 { 0 } else { peak };
-                            pair[0] = value;
-                            pair[1] = !value;
+        for effort in [Effort::Full, Effort::Thorough] {
+            let mut cpu = Encoder::new(config()).unwrap();
+            let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+            cpu.set_effort(effort);
+            gpu.set_effort(effort);
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            // Test both signs around the 8, 9 and 15/2 width transitions.
+            // Include constant rows to exercise carries at the maximum cost.
+            for shift in 0..=20 {
+                let step = 1i32 << shift;
+                for edge in [8 * step, 9 * step, 15 * step / 2] {
+                    for delta in -2..=2 {
+                        let peak = (edge + delta).min(8_388_607);
+                        for sparse in [false, true] {
+                            let mut unit = [0i32; 80];
+                            for (i, pair) in unit.chunks_exact_mut(2).enumerate() {
+                                let value = if sparse && i % 9 != 0 { 0 } else { peak };
+                                pair[0] = value;
+                                pair[1] = !value;
+                            }
+                            reference.extend(cpu.push(&unit));
+                            actual.extend(gpu.push(&unit));
                         }
-                        reference.extend(cpu.push(&unit));
-                        actual.extend(gpu.push(&unit));
                     }
                 }
             }
+            reference.extend(cpu.finish(&[]));
+            actual.extend(gpu.finish(&[]));
+            assert!(reference == actual);
         }
-        reference.extend(cpu.finish(&[]));
-        actual.extend(gpu.finish(&[]));
-        assert!(reference == actual);
     }
 
     #[cfg(hz_gpu)]
@@ -5345,7 +5403,7 @@ mod tests {
             channels: 2,
             bits: SampleBits::TwentyFour,
         };
-        for effort in [Effort::Full, Effort::Fast] {
+        for effort in [Effort::Full, Effort::Fast, Effort::Thorough] {
             let mut cpu = Encoder::new(config()).unwrap();
             let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
             cpu.set_effort(effort);

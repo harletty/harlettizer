@@ -71,7 +71,7 @@ struct Layout {
   int channels, streams, ends[4];
 };
 struct Lpc {
-  Pick *picks{};
+  Pick *picks{}, *steps{};
   Forecast *plans{};
   unsigned *codes{}, *books{}, *mapped{};
   Layout layout{};
@@ -80,7 +80,7 @@ struct Lpc {
   Fit *seed{};
   unsigned *costs{};
   Transfer io;
-  Replay fast, full;
+  Replay fast, full, whole;
 
   int *data{}, channels{}, capacity{};
   double *win{};
@@ -735,6 +735,312 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
     costs[trial ? 2 * stream : 2 * ch + 1] = trial ? total + 1 : end;
 }
 
+// paths::Search on the device: the cheapest sixteen ways of having coded the
+// interval so far, one for each filter in force, and the one that spent least
+// at its end. One group walks one channel. Lane 8p+i continues path p by
+// order i+1 of the block's fit, and its last lane by no filter and by the
+// filter the path holds.
+//
+// The CPU offers candidates one after another to a sorted list, where the
+// first of equals stays. Whatever the order, that keeps the best sixteen by
+// rank and then by arrival, once each filter has kept only its best: so each
+// candidate carries its place in that order in the low bits of its key, and
+// the group takes minima instead.
+constexpr int path_width = 16, path_lanes = 128;
+constexpr int fresh_blocks = 40, per_bit = 4 * fresh_blocks;
+constexpr unsigned restated = 11, unchanged = 1;
+// No filter, the filter of each path, then every order at every shift.
+constexpr int new_classes = 1 + path_width, classes = new_classes + 64;
+struct Way {
+  short q[8];
+  int shift, order; // Both zero with no filter.
+  int prev, older;
+  unsigned stated; // Low bits in [4:0], book in [6:5].
+  int spent, described, age;
+};
+struct Offer {
+  unsigned long long key;
+  int cls, spent, described, age, prev, older;
+  unsigned coding, rank;
+};
+constexpr unsigned long long no_offer = ~0ull;
+// `bits` for the residuals and `written` for the filters: what a path costs
+// once it has been continued by them, and where that ranks it.
+__device__ inline void price_offer(Offer &out, const Way &way, unsigned bits,
+                                   unsigned coding, int written, int arrival) {
+  bool says = written || coding != way.stated;
+  out.spent = way.spent + int(bits + (says ? restated : unchanged)) + written;
+  out.described = written ? written : way.described;
+  out.age = written ? 0 : min(way.age + 1, fresh_blocks);
+  out.coding = coding;
+  long long rank = (long long)out.spent * per_bit -
+                   (long long)out.described * 3 * (fresh_blocks - out.age);
+  out.key = (unsigned long long)rank << 9 | unsigned(arrival);
+}
+template <bool full>
+__global__ void search_paths(const int *data, const double *win,
+                             const Fit *fits, const Forecast *plans, int units,
+                             const Fit *seed, unsigned *costs, Pick *picks,
+                             Pick *steps) {
+  __shared__ int rows[40 * path_lanes];
+  __shared__ Way ways[2][path_width];
+  __shared__ unsigned long long table[classes];
+  __shared__ int merged[64], count[2], bad;
+  __shared__ unsigned char trail[128];
+  const int lane = threadIdx.x, id = lane & 7, path = lane >> 3;
+  const int ch = blockIdx.x;
+  const int *base = data + ch * (513 + units * 40);
+  if (*base & 16)
+    return;
+  const int mode = *base & 7;
+  const int taps = mode == 0 ? 0 : mode == 1 ? 1 : 2;
+  const int *pcm = base + 513;
+  int *row = rows + lane;
+  steps += ch * units * path_width;
+  if (!lane) {
+    // The restart's own eight samples are coded as they are.
+    int lo = pcm[0], hi = pcm[0];
+    for (int i = 1; i < 8; ++i) {
+      lo = min(lo, pcm[i]);
+      hi = max(hi, pcm[i]);
+    }
+    Way &way = ways[0][0];
+    way = Way{};
+    way.prev = pcm[7];
+    way.older = pcm[6];
+    way.stated = price<8, 1>(pcm, lo, hi) >> 10;
+    way.age = fresh_blocks;
+    count[0] = 1;
+    bad = 0;
+  }
+  for (int k = 0; k < units; ++k) {
+    const int now = k & 1;
+    const bool restart = k == 0;
+    if (lane < classes)
+      table[lane] = no_offer;
+    if (lane < 64)
+      merged[lane] = 0;
+    if (!lane)
+      count[!now] = 0;
+    __syncthreads();
+
+    const unsigned raw =
+        fits[fit_index(ch, k, gridDim.x, units, 0, full)].plain;
+    // The same on every lane.
+    if (raw == rejected)
+      return;
+    const int *x = pcm + 40 * k + (restart ? 8 : 0);
+    const bool active = path < count[now];
+    const Way way = active ? ways[now][path] : Way{};
+    // Nothing to predict, so nothing a filter described here could save.
+    bool silent = raw == 0;
+    if (restart) {
+      int any = 0;
+      for (int i = 0; i < 32; ++i)
+        any |= x[i];
+      silent = !any;
+    }
+    Offer offers[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      offers[i].key = no_offer;
+
+    Plan plan{};
+    unsigned fresh = 0;
+    if (active && !silent && id < 8 - taps) {
+      const int most = mode == 0 ? 15 : mode == 1 ? 14 : 13;
+      // A path that holds the design keeps its shift, so that the taps need
+      // not be stated again.
+      const int cap = taps && way.order ? way.shift : most;
+      if (restart) {
+        if (seed[ch].r[0] >= 0)
+          fresh = design<32, path_lanes>(seed[ch], mode, taps, id, win, x, cap,
+                                         &plan, row);
+      } else {
+        const int idx = fit_index(ch, k, gridDim.x, units, mode, full);
+        const Forecast &cache = plans[idx * 8 + id];
+        plan = cache.natural.load();
+        fresh = fits[idx].order[id];
+        if (plan.shift > cap) {
+          if (cap == 12) {
+            plan = cache.limited.load();
+            fresh = cache.bits;
+          } else if (cap == 13) {
+            plan = cache.capped.load();
+            fresh = cache.capped_bits;
+          } else
+            fresh = design<40, path_lanes>(fits[idx], mode, taps, id, win, x,
+                                           cap, &plan, row);
+        }
+      }
+      if (plan.shift < 0)
+        bad = 1;
+    }
+    const bool fitted = plan.shift > 0;
+    unsigned mask = 0;
+    bool same = fitted && way.order == id + 1 && way.shift == plan.shift;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      mask |= unsigned(abs(plan.q[j]));
+      same &= way.q[j] == plan.q[j];
+    }
+    if (same)
+      merged[id * 8 + plan.shift - 8] = 1 + path;
+
+    // One run a lane: the filter held on the last, and on the others the new
+    // pair over the residuals this path left.
+    const bool holds = active && id == 7;
+    if (holds || (fitted && taps)) {
+      int q[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        q[j] = holds ? way.q[j] : plan.q[j];
+      const int shift = holds ? way.shift : plan.shift;
+      const bool second = taps && (!holds || way.order);
+      const double scale = double(1u << shift);
+      const int a = second ? int(round(win[552 + 2 * (mode - 1)] * scale)) : 0;
+      const int b = second && taps == 2
+                        ? int(round(win[553 + 2 * (mode - 1)] * scale))
+                        : 0;
+      int prev = way.prev, older = way.older;
+      unsigned bits =
+          restart ? run<32, path_lanes>(x, q, shift, a, b, prev, older, row)
+          : taps == 2
+              ? run<40, path_lanes, 6>(x, q, shift, a, b, prev, older, row)
+              : run<40, path_lanes>(x, q, shift, a, b, prev, older, row);
+      if (holds) {
+        const int written = way.order ? 8 : 0;
+        const unsigned plain = restart ? bits : raw;
+        Offer &none = offers[0];
+        price_offer(none, way, plain & 1023, (plain >> 10) & 127, written,
+                    path * 3);
+        none.cls = 0;
+        none.rank = 0;
+        none.prev = pcm[40 * k + 39];
+        none.older = pcm[40 * k + 38];
+        if (bits != rejected) {
+          // As the path is coded already, which says nothing at all, and as
+          // these residuals would best be.
+          Offer &kept = offers[1];
+          unsigned held = restart ? price_as_held<32, path_lanes>(row, way.stated)
+                                  : price_as_held<40, path_lanes>(row, way.stated);
+          price_offer(kept, way, bits & 1023, (bits >> 10) & 127, 0,
+                      path * 3 + 2);
+          if (held != ~0u) {
+            Offer stay;
+            price_offer(stay, way, held, way.stated, 0, path * 3 + 1);
+            if (stay.key < kept.key)
+              kept = stay;
+          }
+          kept.cls = way.order ? 1 + path : 0;
+          kept.rank = way.order ? 1 : 0;
+          kept.prev = prev;
+          kept.older = older;
+        }
+      } else if (bits != rejected) {
+        Offer &own = offers[0];
+        int written = same ? 0 : description(mask, id + 1);
+        if (plan.shift != way.shift)
+          written += description(unsigned(abs(a) | abs(b)), taps);
+        price_offer(own, way, bits & 1023, (bits >> 10) & 127, written,
+                    48 + path * 14 + 7 + id);
+        own.rank = 2 + id * 2;
+        own.prev = prev;
+        own.older = older;
+      }
+    }
+    // Residuals no path's history enters into: with no second filter, or with
+    // one that brings its own.
+    if (fitted && (fresh & 1023) != rejected) {
+      Offer &brought = offers[2];
+      int written = same ? 0 : description(mask, id + 1);
+      if (taps) {
+        const double scale = double(1u << plan.shift);
+        const int a = int(round(win[552 + 2 * (mode - 1)] * scale));
+        const int b =
+            taps == 2 ? int(round(win[553 + 2 * (mode - 1)] * scale)) : 0;
+        written += description(unsigned(abs(a) | abs(b)), taps) + 8 +
+                   taps * ((fresh >> 21) & 15);
+      } else if (plan.shift != way.shift)
+        written += 4;
+      price_offer(brought, way, fresh & 1023, (fresh >> 10) & 127, written,
+                  taps ? 48 + path * 14 + id : 48 + id * path_width + path);
+      brought.rank = 3 + id * 2;
+      brought.prev = plan.p;
+      brought.older = plan.o;
+    }
+    __syncthreads();
+    if (bad)
+      return;
+    if (fitted) {
+      // A fit may land on a filter some path already holds.
+      const int at = id * 8 + plan.shift - 8;
+      const int cls = merged[at] ? merged[at] : new_classes + at;
+      if (id != 7)
+        offers[0].cls = cls;
+      offers[2].cls = cls;
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      if (offers[i].key != no_offer)
+        atomicMin(&table[offers[i].cls], offers[i].key);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const Offer &won = offers[i];
+      if (won.key == no_offer || table[won.cls] != won.key)
+        continue;
+      int place = 0;
+      for (int c = 0; c < classes; ++c)
+        place += table[c] < won.key;
+      if (place >= path_width)
+        continue;
+      atomicAdd(&count[!now], 1);
+      Way next{};
+      if (won.rank) {
+        const bool held = won.rank == 1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          next.q[j] = held ? way.q[j] : short(plan.q[j]);
+        next.shift = held ? way.shift : plan.shift;
+        next.order = held ? way.order : id + 1;
+      }
+      next.prev = won.prev;
+      next.older = won.older;
+      next.stated = won.coding;
+      next.spent = won.spent;
+      next.described = won.described;
+      next.age = won.age;
+      ways[!now][place] = next;
+      Pick &out = steps[k * path_width + place];
+#pragma unroll
+      for (int j = 0; j < 8; ++j)
+        out.q[j] = next.q[j];
+      out.prev = way.prev;
+      out.older = way.older;
+      out.token = unsigned(path) | (won.rank << 10) | (won.coding << 15) |
+                  (unsigned(next.shift) << 22) | (unsigned(mode) << 26) |
+                  (1u << 29);
+    }
+    __syncthreads();
+  }
+  if (!lane) {
+    const Way *last = ways[units & 1];
+    int best = 0;
+    for (int i = 1; i < count[units & 1]; ++i)
+      if (last[i].spent < last[best].spent)
+        best = i;
+    for (int k = units - 1; k >= 0; --k) {
+      trail[k] = best;
+      best = steps[k * path_width + best].token & (path_width - 1);
+    }
+    costs[2 * ch + 1] = units;
+  }
+  __syncthreads();
+  for (int k = lane; k < units; k += path_lanes)
+    picks[ch * units + k] = steps[k * path_width + trail[k]];
+}
+
 // The original training margin is zero. Strict comparison preserves
 // the raw mode and then the first design in a tie. Missing training
 // scores invalidate the whole channel so the CPU can redo the search.
@@ -1015,7 +1321,7 @@ __global__ void expand_planes(const int *src, int *dst, int width) {
       ch < 2 * width ? (ch - width + 1) * stride : pcm - (width - 1) * samples;
   dst[j] = i == 0 ? 0 : i < 513 ? src[end - 513 + i] : src[pcm + i - 513];
 }
-static bool kernels(Lpc *c, int units, int modes) {
+static bool kernels(Lpc *c, int units, int modes, bool whole) {
   int n = c->channels;
   auto stream = c->io.stream;
   if (n > c->layout.channels) {
@@ -1039,7 +1345,12 @@ static bool kernels(Lpc *c, int units, int modes) {
       return false;
   } else if (!prepare(c, units, 0, units, 1))
     return false;
-  if (modes > 1)
+  if (whole) {
+    auto search = modes > 1 ? search_paths<true> : search_paths<false>;
+    search<<<n, path_lanes, 0, stream>>>(c->data, c->win, c->dest, c->plans,
+                                         units, c->seed, c->costs, c->picks,
+                                         c->steps);
+  } else if (modes > 1)
     histories<false, true>
         <<<n, 16, 0, stream>>>(c->data, c->win, c->dest, c->plans, units,
                                c->seed, c->costs, c->picks, c->layout.channels);
@@ -1058,12 +1369,12 @@ static bool kernels(Lpc *c, int units, int modes) {
   CHECK(hipGetLastError());
   return true;
 }
-static bool launch(Lpc *c, int units, int modes) {
+static bool launch(Lpc *c, int units, int modes, bool whole) {
   auto stream = c->io.stream;
-  auto work = [&] { return kernels(c, units, modes); };
+  auto work = [&] { return kernels(c, units, modes, whole); };
 #ifdef HZ_GPU_GRAPHS
   const bool regular = units == 128 && modes > 1 && c->channels == c->capacity;
-  Replay &cache = modes == 5 ? c->full : c->fast;
+  Replay &cache = whole ? c->whole : modes == 5 ? c->full : c->fast;
   if (!(regular ? cache.run(stream, work) : work()))
     return false;
 #else
@@ -1129,7 +1440,8 @@ extern "C" bool lpc_new(Lpc **ptr, int channels, const double *w,
 }
 extern "C" int *lpc_input(Lpc *c) { return static_cast<int *>(c->io.host_in); }
 
-extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes) {
+extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes,
+                          bool whole) {
   if (channels < 1 || channels > c->capacity || channels % c->layout.channels ||
       (modes != 1 && modes != 2 && modes != 5) ||
       units < (modes == 1 ? 1 : 44) || units > 128)
@@ -1143,7 +1455,11 @@ extern "C" bool lpc_start(Lpc *c, int units, int channels, int modes) {
                        (c->layout.channels * 513 + channels * units * 40) *
                            sizeof(int),
                        hipMemcpyHostToDevice, c->io.stream));
-  return launch(c, units, modes);
+  // Sixteen steps a block, which only this search needs.
+  if (whole && !c->steps)
+    CHECK(hipMalloc(&c->steps,
+                    c->capacity * 128 * path_width * sizeof(Pick)));
+  return launch(c, units, modes, whole);
 }
 extern "C" void lpc_free(Lpc *c) {
   if (!c)
@@ -1151,6 +1467,7 @@ extern "C" void lpc_free(Lpc *c) {
   c->io.close();
   c->fast.close();
   c->full.close();
+  c->whole.close();
   if (c->done)
     (void)hipEventDestroy(c->done);
 
@@ -1166,6 +1483,8 @@ extern "C" void lpc_free(Lpc *c) {
     (void)hipFree(c->costs);
   if (c->plans)
     (void)hipFree(c->plans);
+  if (c->steps)
+    (void)hipFree(c->steps);
   if (c->picks)
     (void)hipFree(c->picks);
   if (c->dest)

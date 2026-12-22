@@ -13,13 +13,13 @@ unsafe extern "C" {
         books: *const u32,
     ) -> bool;
     fn lpc_input(p: *mut c_void) -> *mut i32;
-    fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32) -> bool;
+    fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32, whole: bool) -> bool;
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
 }
 /// The most bits one channel's block takes: raw at the widest field, or a
-/// coding kept for less than saying so is charged.
-const MOST: usize = 960 + crate::rate::SPEAKING;
+/// coding kept for less than saying another takes.
+const MOST: usize = 960 + crate::paths::SAID;
 
 #[derive(Debug)]
 pub(super) struct Slot {
@@ -35,6 +35,8 @@ pub(super) struct Slot {
     peak: usize,
     verify: bool,
     modes: i32,
+    /// Whether the filters are chosen over the whole interval at once.
+    whole: bool,
     submissions: usize,
     capacity: usize,
     batch: usize,
@@ -82,7 +84,15 @@ impl Slot {
     fn submit(&mut self) {
         if !self.sent && self.batch > 0 {
             let lanes = self.batch * self.channels;
-            assert!(unsafe { lpc_start(self.p, self.units as i32, lanes as i32, self.modes) });
+            assert!(unsafe {
+                lpc_start(
+                    self.p,
+                    self.units as i32,
+                    lanes as i32,
+                    self.modes,
+                    self.whole,
+                )
+            });
             self.sent = true;
         }
     }
@@ -244,6 +254,7 @@ impl Pool {
                 peak: 0,
                 verify,
                 modes: 1,
+                whole: false,
                 paths: 0,
                 submissions: 0,
                 batch: 0,
@@ -310,7 +321,9 @@ impl Pool {
         past: &[History],
         planes: &[Vec<i32>],
         modes: &mut [Option<usize>],
+        effort: Effort,
     ) -> Option<Pending> {
+        let whole = effort == Effort::Thorough;
         if !(1..=128).contains(&n) || past.iter().any(|h| (1..512).contains(&h.window().len())) {
             self.flush();
             if let Some(t) = self.fitted.take() {
@@ -322,9 +335,8 @@ impl Pool {
         // An abrupt series of effort changes can fragment the batches.
         // Never overwrite in-flight storage in that case.
         let mut trials = match self.fitted.as_ref().map(|t| t.effort) {
-            Some(Effort::Full) => 5,
+            Some(Effort::Full | Effort::Thorough) => 5,
             Some(Effort::Fast) => 2,
-            Some(Effort::Thorough) => unreachable!("decided on the CPU"),
             None => 1,
         };
         let follower = self.fitted.as_ref().is_some_and(|t| t.follower);
@@ -346,6 +358,7 @@ impl Pool {
             if slot.batch > 0
                 && (slot.units != n
                     || slot.modes != trials
+                    || slot.whole != whole
                     || (trials == 2 && slot.batch % 2 == 1 && !follower))
             {
                 slot.submit();
@@ -367,6 +380,7 @@ impl Pool {
         slot.units = n;
         let history = self.fitted.take();
         slot.modes = trials;
+        slot.whole = whole;
         if let Some(t) = &history {
             if trials == 2 && !t.follower {
                 self.carry = Some(t.planes.clone());
