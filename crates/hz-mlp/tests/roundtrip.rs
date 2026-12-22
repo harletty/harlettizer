@@ -427,6 +427,35 @@ fn an_effort_that_changes_mid_stream_round_trips() {
     check(&encoder, &stream, &planes, config);
 }
 
+/// An interval is searched at the effort asked for when it was complete,
+/// though it is decided later: asking for another after its last unit changes
+/// nothing already pushed.
+#[test]
+fn an_effort_asked_for_after_an_interval_leaves_it_as_it_was() {
+    let units = 128;
+    let planes = vec![tone(units * 40, 4.7, 3_000_000.0)];
+    let config = config(1, 48_000, SampleBits::TwentyFour);
+    let written = |first: Effort, then: Effort| {
+        let mut encoder = Encoder::new(config).expect("a shape the encoder writes");
+        encoder.set_effort(first);
+        let mut stream = Vec::new();
+        for unit in 0..units {
+            stream.extend(encoder.push(&interleave(&planes, unit * 40, 40)));
+        }
+        encoder.set_effort(then);
+        stream.extend(encoder.finish(&[]));
+        stream
+    };
+    let full = written(Effort::Full, Effort::Full);
+    let thorough = written(Effort::Thorough, Effort::Thorough);
+    assert_ne!(
+        full, thorough,
+        "the two efforts must differ to be told apart"
+    );
+    assert!(written(Effort::Full, Effort::Thorough) == full);
+    assert!(written(Effort::Thorough, Effort::Full) == thorough);
+}
+
 /// A dynamic range word on every substream, which makes each directory entry
 /// four bytes rather than two.
 #[test]

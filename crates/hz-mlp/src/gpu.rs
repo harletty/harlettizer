@@ -107,14 +107,15 @@ impl Drop for Slot {
         );
     }
 }
-#[derive(Debug)]
-struct Trial {
+/// The second filters a search has not handed back yet, by what it searched.
+#[derive(Clone, Debug)]
+pub(super) struct Trial {
     planes: Arc<Vec<Vec<i32>>>,
     effort: Effort,
     follower: bool,
 }
 impl Trial {
-    fn restore(&self, modes: &mut [Option<usize>]) {
+    pub(super) fn restore(&self, modes: &mut [Option<usize>]) {
         for (mode, plane) in modes.iter_mut().zip(self.planes.iter()) {
             *mode = filter::pick_second(plane, None, self.effort, 0);
         }
@@ -438,10 +439,9 @@ impl Pending {
         slot.peak = slot.peak.max(depth + usize::from(!ready));
         ready
     }
-    pub fn inherit(&self, modes: &mut [Option<usize>]) {
-        if let Some(t) = &self.2 {
-            t.restore(modes);
-        }
+    /// The history a full search was given, while its choice is not back.
+    pub fn full_search(&self) -> Option<Trial> {
+        self.2.clone().filter(|t| t.effort != Effort::Fast)
     }
     pub fn collect(
         self,

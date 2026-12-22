@@ -799,8 +799,14 @@ pub struct Encoder {
     /// interval, decided at its start on the interval it is about to meet — an
     /// index into the designs, or none. See [`crate::filter::pick_second`].
     second_mode: Vec<Option<usize>>,
-    /// How hard that decision searches.
+    /// How hard that decision searches, for the intervals completed from here
+    /// on: one already complete keeps what it was completed under, see
+    /// [`Deferred`].
     effort: Effort,
+    /// The last interval prepared, where its second filters are still with
+    /// the device: what a fast interval after it inherits them from.
+    #[cfg(hz_gpu)]
+    unsettled: Option<gpu::Trial>,
     /// What each channel's search decided, this unit and in the unpredicted
     /// block of a restarting one. Held rather than returned so that spreading
     /// Where the per-channel search runs.
@@ -1007,6 +1013,8 @@ impl Encoder {
             output_shift: vec![0; config.channels],
             second_mode: vec![None; config.channels],
             effort: Effort::default(),
+            #[cfg(hz_gpu)]
+            unsettled: None,
             matrices: Vec::new(),
             presentations: Vec::new(),
             arrangement: Vec::new(),
@@ -1356,15 +1364,6 @@ impl Encoder {
 
     /// How hard to search from here on. See [`Effort`].
     pub fn set_effort(&mut self, effort: Effort) {
-        // Fast can inherit the previous choice. On a mid-stream effort
-        // change it must also see a full search still in the back stage.
-        #[cfg(hz_gpu)]
-        if self.effort != Effort::Fast
-            && effort == Effort::Fast
-            && let Some(pending) = self.fronted.as_ref().and_then(|f| f.gpu.as_ref())
-        {
-            pending.inherit(&mut self.second_mode);
-        }
         self.effort = effort;
     }
 
@@ -1554,6 +1553,7 @@ impl Encoder {
         }
         let planning = self.planning();
         let dynamic_range = self.dynamic_range;
+        let effort = self.effort;
         let planned = self.deferred.take();
         #[cfg(hz_gpu)]
         let fronted = if let Some(gpu) = &self.gpu {
@@ -1615,6 +1615,7 @@ impl Encoder {
                 held,
                 planning: next.expect("the planning stage finished"),
                 dynamic_range,
+                effort,
             });
             self.writer = Some(writer);
             self.back = Some(back);
@@ -1654,6 +1655,7 @@ impl Encoder {
             held,
             planning,
             dynamic_range,
+            effort,
         });
         self.take_what_was_written(written)
     }
@@ -1820,7 +1822,16 @@ impl Encoder {
             held,
             planning,
             dynamic_range,
+            effort,
         } = deferred;
+        // Fast can inherit the previous choice. After a change of effort it
+        // must also see a full search still with the device.
+        #[cfg(hz_gpu)]
+        if effort == Effort::Fast
+            && let Some(search) = self.unsettled.take()
+        {
+            search.restore(&mut self.second_mode);
+        }
         let mut taken_in = if self.since_restart == 0 {
             self.take_the_plan(planning)
         } else {
@@ -1840,7 +1851,9 @@ impl Encoder {
             }
             encoder.prepare(&held, taken_in)
         });
-        self.timed_phase(5, |encoder| encoder.decide_second_filters(held.len()));
+        self.timed_phase(5, |encoder| {
+            encoder.decide_second_filters(held.len(), effort)
+        });
         self.intervals_decided += 1;
         let channels = self.channels;
         let width = self.coded.frame_size;
@@ -1888,7 +1901,7 @@ impl Encoder {
         #[cfg(hz_gpu)]
         let gpu = self.gpu.as_mut().and_then(|g| {
             // The device chooses block by block, as [`Effort::Full`] does.
-            if self.effort == Effort::Thorough {
+            if effort == Effort::Thorough {
                 g.flush();
                 return None;
             }
@@ -1899,6 +1912,10 @@ impl Encoder {
                 &mut self.second_mode,
             )
         });
+        #[cfg(hz_gpu)]
+        {
+            self.unsettled = gpu.as_ref().and_then(gpu::Pending::full_search);
+        }
         let second_mode = self.second_mode.clone();
         Front {
             #[cfg(hz_gpu)]
@@ -1906,7 +1923,7 @@ impl Encoder {
             record,
             past: before,
             second_mode,
-            effort: self.effort,
+            effort,
         }
     }
 
@@ -2447,7 +2464,7 @@ impl Encoder {
     ///
     /// The judge is still the block search with its exact costs, run in every
     /// mode — no model of the residuals' width will do, and that was measured.
-    fn decide_second_filters(&mut self, units: usize) {
+    fn decide_second_filters(&mut self, units: usize, effort: Effort) {
         if self.since_restart != 0 {
             return;
         }
@@ -2455,7 +2472,6 @@ impl Encoder {
         let block = filter::TRIAL_SIZE;
         let ahead = (units * width).min(filter::TRIAL_BLOCKS * block);
         let restart = self.intervals_decided;
-        let effort = self.effort;
 
         #[cfg(hz_gpu)]
         if effort == Effort::Fast
@@ -3230,13 +3246,14 @@ struct Planning {
 }
 
 /// An interval that is complete and not yet written: its units, what was
-/// decided for it, and the dynamic range the caller had asked for when it was
-/// complete — which is what writing it at once would have stated.
+/// decided for it, and the dynamic range and effort the caller had asked for
+/// when it was complete — which is what writing it at once would have used.
 #[derive(Debug)]
 struct Deferred {
     held: Vec<Held>,
     planning: Planning,
     dynamic_range: [Option<DynamicRange>; MAX_SUBSTREAMS],
+    effort: Effort,
 }
 
 /// Measure the elements once, even if a common shift has to be tried.
@@ -5878,6 +5895,7 @@ mod front_tests {
                 held,
                 planning,
                 dynamic_range: [None; MAX_SUBSTREAMS],
+                effort: encoder.effort,
             });
             let record = front.record;
             (
@@ -6051,7 +6069,7 @@ mod front_tests {
                     )
                 })
                 .collect();
-            encoder.decide_second_filters(units);
+            encoder.decide_second_filters(units, encoder.effort);
             assert_eq!(encoder.second_mode, expected, "case {case}");
             seen.extend(expected);
         }
