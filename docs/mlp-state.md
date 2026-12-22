@@ -112,6 +112,15 @@ under them. The narrowest width each codebook can hold is found by halving
 rather than by walking up from zero, then `SWEEP` = 4 widths above it are
 costed, because a wider field costs a raw bit a sample and buys shorter codes.
 
+A filter kept — no filter at all being one — is also priced at the codebook and
+width already in force, however far that is from the best, since a block that
+keeps everything says so in one bit. Anything that has to speak is charged
+`SPEAKING` = 7 of the ten bits it spends on doing so, in [`crate::rate`]. (No
+filter is still charged the eight bits its empty description would take, kept
+or not, as it always was.) The
+trials that pick the second filter, and those that judge the matrices, compare
+residuals and descriptions without that charge.
+
 ## Matrices
 
 | Constant | Value | What it is |
@@ -219,9 +228,9 @@ Per-fixture times are in [`mlp.md`](mlp.md).
 ## What is deliberately absent
 
 Five rate levers were built, measured over the fixture set at both efforts and
-put down: charging a candidate for having to say anything, the same charge
-narrowed to a kept filter, offering a plain first filter alongside a second,
-partitioning an access unit into more than one block, and replacing the
+put down: charging a candidate for having to say anything *without offering it
+the coding in force to keep*, the same charge narrowed to a kept filter,
+offering a plain first filter alongside a second, partitioning an access unit into more than one block, and replacing the
 amortisation constant with each channel's own measured filter lifetime. Also
 absent, and the only proper replacement for that constant: a dynamic program
 over the interval's blocks, bounded above by what filter descriptions cost at

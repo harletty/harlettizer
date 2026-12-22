@@ -469,6 +469,7 @@ pub(crate) fn trial(history: &[i32], second: Option<usize>) -> usize {
             &history[at..at + block],
             residuals,
             &in_force,
+            None,
             prepared,
         );
         total = total.saturating_add(cost);
@@ -612,9 +613,20 @@ pub fn choose_with(
     residuals: &mut [i32],
     in_force: &Filter,
 ) -> (Coding, usize) {
-    choose_prepared(second, context, state, samples, residuals, in_force, None)
+    choose_prepared(
+        second, context, state, samples, residuals, in_force, None, None,
+    )
 }
 
+/// As [`choose_with`], on a fit window already prefiltered and beside the
+/// codebook and width the decoder holds, where the caller has them.
+///
+/// With a coding `stated`, a filter kept is also priced at it: a block that
+/// keeps both says nothing, and every other candidate is charged
+/// [`crate::rate::SPEAKING`] for having to. Without one — the trials of the
+/// second filter, and the matrices' — codings are compared on their residuals
+/// and descriptions alone, and the cost returned is that.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn choose_prepared(
     second: Option<usize>,
     context: &[i32],
@@ -622,9 +634,26 @@ pub(crate) fn choose_prepared(
     samples: &[i32],
     residuals: &mut [i32],
     in_force: &Filter,
+    stated: Option<(u8, u32)>,
     prepared: Option<&[f64]>,
 ) -> (Coding, usize) {
     debug_assert_eq!(samples.len(), residuals.len());
+    let speaking = if stated.is_some() {
+        crate::rate::SPEAKING
+    } else {
+        0
+    };
+    // What a filter in force is best written in: the coding in force, which
+    // says nothing, unless another saves more than saying so is charged.
+    let keep = |residuals: &[i32], best: (u8, u32, usize)| {
+        let (codebook, huff_lsbs, bits) = best;
+        stated
+            .and_then(|(book, width)| {
+                cost_as_held(book, width, residuals).map(|bits| (book, width, bits))
+            })
+            .filter(|held| held.2 <= bits + speaking)
+            .unwrap_or((codebook, huff_lsbs, bits + speaking))
+    };
     let past = context;
 
     // Order zero: the sample is its own residual. Always available, and the
@@ -647,6 +676,13 @@ pub(crate) fn choose_prepared(
             samples.len() * MAX_HUFF_LSBS as usize,
         );
     };
+    // With no filter in force, this is the filter kept.
+    let filtering = in_force.fir.order > 0 || in_force.iir.order > 0;
+    let (codebook, huff_lsbs, bits) = if filtering {
+        (codebook, huff_lsbs, bits + speaking)
+    } else {
+        keep(residuals, (codebook, huff_lsbs, bits))
+    };
     let mut best = Coding {
         filter: Filter::default(),
         codebook,
@@ -665,9 +701,10 @@ pub(crate) fn choose_prepared(
     // two heap allocations per channel per block.
     let mut kept_buffer = [0i32; crate::format::MAX_BLOCK];
     let kept = &mut kept_buffer[..samples.len()];
-    if (in_force.fir.order > 0 || in_force.iir.order > 0)
+    if filtering
         && fill_residuals(in_force, &state, samples, kept) <= MAX_HUFF_LSBS
-        && let Some((codebook, huff_lsbs, bits)) = best_entropy(kept)
+        && let Some(entropy) = best_entropy(kept)
+        && let (codebook, huff_lsbs, bits) = keep(kept, entropy)
         && bits < best_cost
     {
         best_cost = bits;
@@ -679,9 +716,12 @@ pub(crate) fn choose_prepared(
         residuals.copy_from_slice(kept);
     }
 
-    // Nothing beats a free coding. A silent fit from rest would give
+    // Nothing beats a free coding, and nothing still to come costs less than
+    // speaking does. A silent fit from rest would give
     // no orders in either search, even if the decoder has prior state.
-    if best_cost == 0 || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0)) {
+    if best_cost <= speaking
+        || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0))
+    {
         return (best, best_cost);
     }
 
@@ -729,12 +769,15 @@ pub(crate) fn choose_prepared(
                 &mut best,
                 &mut best_cost,
                 residuals,
-                filter.fir.cost_bits(),
-                if in_force.iir.order > 0 {
-                    filter.iir.cost_bits()
-                } else {
-                    0
-                },
+                speaking
+                    + crate::rate::filters(
+                        filter.fir.cost_bits(),
+                        if in_force.iir.order > 0 {
+                            filter.iir.cost_bits()
+                        } else {
+                            0
+                        },
+                    ),
             );
         }
     }
@@ -823,8 +866,7 @@ pub(crate) fn choose_prepared(
                     &mut best,
                     &mut best_cost,
                     residuals,
-                    filter.fir.cost_bits(),
-                    second,
+                    speaking + crate::rate::filters(filter.fir.cost_bits(), second),
                 );
             }
             if fresh_width <= MAX_HUFF_LSBS {
@@ -836,8 +878,11 @@ pub(crate) fn choose_prepared(
                     &mut best,
                     &mut best_cost,
                     residuals,
-                    with_state.fir.cost_bits(),
-                    with_state.iir.cost_bits(),
+                    speaking
+                        + crate::rate::filters(
+                            with_state.fir.cost_bits(),
+                            with_state.iir.cost_bits(),
+                        ),
                 );
             }
         }
@@ -846,6 +891,16 @@ pub(crate) fn choose_prepared(
     // plain copied the samples up front. Only a winning filter
     // overwrites those residuals.
     (best, best_cost)
+}
+
+/// What residuals cost under a coding already in force, or `None` where it
+/// cannot carry them.
+pub(crate) fn cost_as_held(codebook: u8, huff_lsbs: u32, residuals: &[i32]) -> Option<usize> {
+    let (lowest, highest) = residuals
+        .iter()
+        .fold((0, 0), |(lo, hi), &x| (x.min(lo), x.max(hi)));
+    (minimum_width(codebook, i64::from(lowest), i64::from(highest)) <= huff_lsbs)
+        .then(|| huffman::cost_fitting(codebook, huff_lsbs, residuals))
 }
 
 /// Whether taps carried at `shift` are this design, to within quantisation.
@@ -1013,19 +1068,19 @@ fn shift_that_fits(taps: &[f64]) -> u32 {
 }
 
 /// Cost a candidate filter's residuals and keep it if it wins.
+///
+/// `description` is what the block is charged for stating it: a share of each
+/// filter's description rather than the whole of it, because a filter is
+/// described once and kept until it stops paying — see [`crate::rate`], which
+/// holds the shares and what measured them.
 fn consider(
     filter: &Filter,
     candidate_residuals: &[i32],
     best: &mut Coding,
     best_cost: &mut usize,
     residuals: &mut [i32],
-    first: usize,
-    second: usize,
+    description: usize,
 ) {
-    // A share of each description rather than the whole of it, because a
-    // filter is described once and kept until it stops paying — see
-    // [`crate::rate`], which holds the shares and what measured them.
-    let description = crate::rate::filters(first, second);
     // Only a coding under what is left of the best cost once the description
     // is paid can win, so the search need not price anything at or above it.
     let budget = best_cost.saturating_sub(description);
@@ -2157,6 +2212,197 @@ mod tests {
                 assert_eq!(got[i].to_bits(), expected.to_bits());
             }
         }
+    }
+
+    /// Uniform noise of `bits` bits, both signs.
+    fn uniform(state: &mut u32, bits: u32) -> Vec<i32> {
+        (0..40)
+            .map(|_| {
+                *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (*state as i32) >> (32 - bits)
+            })
+            .collect()
+    }
+
+    /// The price of a coding in force is what the format says it is, and it is
+    /// refused exactly where a residual would not fit.
+    #[test]
+    fn a_coding_in_force_is_priced_as_it_would_be_written() {
+        let mut noise = 11u32;
+        let (mut held, mut refused) = (0, 0);
+        for bits in 1..=24 {
+            let mut blocks = vec![uniform(&mut noise, bits), vec![0; 40]];
+            // One sign only, and the exact edges of a width.
+            blocks.push(blocks[0].iter().map(|x| x | 1).map(i32::abs).collect());
+            blocks.push(blocks[0].iter().map(|x| -(x | 1).abs()).collect());
+            for edge in [8, 9, 15] {
+                let peak = ((i64::from(edge) << bits) / 2).min(8_388_607) as i32;
+                blocks.extend([-1, 0, 1].map(|d| vec![peak + d; 40]));
+                blocks.extend([-1, 0, 1].map(|d| vec![-peak + d; 40]));
+            }
+            for block in blocks {
+                for codebook in 0..=3 {
+                    for width in 0..=24 {
+                        let got = cost_as_held(codebook, width, &block);
+                        assert_eq!(got, huffman::cost(codebook, width, 0, &block));
+                        held += usize::from(got.is_some());
+                        refused += usize::from(got.is_none());
+                    }
+                }
+            }
+        }
+        assert!(held > 1000 && refused > 1000);
+    }
+
+    /// A block that keeps its filter keeps its coding too, unless another
+    /// saves more than saying so is charged — with a filter in force and
+    /// without one, which is a filter kept like any other.
+    #[test]
+    fn a_kept_filter_keeps_its_coding_unless_restating_it_pays() {
+        let speaking = crate::rate::SPEAKING;
+        let first = Filter {
+            fir: describe(&[1 << 12, 0, 0, 0, 0, 0, 0, 0], 1),
+            iir: Taps::default(),
+            shift: 13,
+        };
+        for in_force in [Filter::default(), first] {
+            let mut noise = 5u32;
+            let (mut silent, mut dearer, mut spoken) = (0, 0, 0);
+            for round in 0..600 {
+                // Peaked, so that the codebooks are close, at every scale.
+                let parts: [_; 4] = std::array::from_fn(|_| uniform(&mut noise, 6 + round % 14));
+                let samples: Vec<i32> = (0..40)
+                    .map(|i| parts.iter().map(|p| p[i]).sum::<i32>() * (8 + round as i32 % 9) / 16)
+                    .collect();
+                let mut kept = [0i32; 40];
+                fill_residuals(&in_force, &State::default(), &samples, &mut kept);
+                let (book, width, best) = best_entropy(&kept).unwrap();
+                for stated in [
+                    (book, width + 1),
+                    (book % 3 + 1, width),
+                    (3, width),
+                    (0, 24),
+                ] {
+                    let mut residuals = [0i32; 40];
+                    let (coding, cost) = choose_prepared(
+                        None,
+                        &[],
+                        State::default(),
+                        &samples,
+                        &mut residuals,
+                        &in_force,
+                        Some(stated),
+                        None,
+                    );
+                    if coding.filter != in_force {
+                        continue;
+                    }
+                    assert_eq!(residuals, kept);
+                    let description = if in_force.fir.order == 0 {
+                        in_force.cost_bits()
+                    } else {
+                        0
+                    };
+                    let chosen = (coding.codebook, coding.huff_lsbs);
+                    match cost_as_held(stated.0, stated.1, &kept) {
+                        Some(bits) if bits <= best + speaking => {
+                            assert_eq!(chosen, stated);
+                            assert_eq!(cost, bits + description);
+                            silent += 1;
+                            dearer += usize::from(bits > best);
+                        }
+                        _ => {
+                            assert_eq!(chosen, (book, width));
+                            assert_eq!(cost, best + speaking + description);
+                            spoken += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                silent > 20 && dearer > 20 && spoken > 20,
+                "{silent} {dearer} {spoken}"
+            );
+        }
+    }
+
+    /// Everything but the coding in force is charged alike, so the cheapest of
+    /// a block costs what it did without the charge and the charge on top, or
+    /// what keeping everything costs. Walked through every second filter, over
+    /// a signal that changes enough for filters to be taken, kept and dropped.
+    #[test]
+    fn speaking_is_charged_to_every_candidate_alike() {
+        let mut noise = 23u32;
+        let mut signal = Vec::new();
+        for unit in 0..160 {
+            let scale = [3, 7, 12, 17, 5][unit / 8 % 5];
+            let hiss = uniform(&mut noise, scale);
+            let swell = [0.0, 40_000.0, 30.0, 3_000_000.0][unit / 6 % 4];
+            signal.extend(hiss.iter().enumerate().map(|(i, x)| {
+                let at = (unit * 40 + i) as f64;
+                x + (swell * (at / 19.0).sin()) as i32
+            }));
+        }
+        // Kept in silence, a filter taken, one kept but restated, one dropped.
+        let mut seen = [0; 4];
+        for second in std::iter::once(None).chain((0..SECOND_FILTERS.len()).map(Some)) {
+            let mut held = crate::model::Held::default();
+            let mut tail = [0i32; 40];
+            for at in (FIT_CONTEXT..signal.len()).step_by(40) {
+                let Some(samples) = signal.get(at..at + 40) else {
+                    break;
+                };
+                let past = &signal[..at];
+                let state = state_from(past, &tail);
+                let in_force = held.in_force();
+                let stated = (held.codebook, held.huff_lsbs);
+                let mut free = [0i32; 40];
+                let (unstated, cheapest) =
+                    choose_with(second, past, state, samples, &mut free, &in_force);
+                let mut kept = [0i32; 40];
+                let width = fill_residuals(&in_force, &state, samples, &mut kept);
+                let empty = in_force.fir.order == 0 && in_force.iir.order == 0;
+                let silent = (empty || width <= MAX_HUFF_LSBS)
+                    .then(|| cost_as_held(stated.0, stated.1, &kept))
+                    .flatten()
+                    .map_or(usize::MAX, |b| {
+                        b + if empty { in_force.cost_bits() } else { 0 }
+                    });
+
+                let mut residuals = [0i32; 40];
+                let (coding, cost) = choose_prepared(
+                    second,
+                    past,
+                    state,
+                    samples,
+                    &mut residuals,
+                    &in_force,
+                    Some(stated),
+                    None,
+                );
+                let spoken = cheapest + crate::rate::SPEAKING;
+                assert_eq!(cost, silent.min(spoken), "{second:?} at {at}");
+                if silent < spoken {
+                    assert!(!held.restates(&coding));
+                    assert_eq!(residuals, kept);
+                    seen[0] += 1;
+                } else if spoken < silent {
+                    assert_eq!(coding, unstated);
+                    assert_eq!(residuals, free);
+                    let none = coding.filter == Filter::default();
+                    seen[if none && !empty {
+                        3
+                    } else if coding.filter == in_force {
+                        2
+                    } else {
+                        1
+                    }] += 1;
+                }
+                held.state(&coding);
+                tail = residuals;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 5), "{seen:?}");
     }
 
     #[test]

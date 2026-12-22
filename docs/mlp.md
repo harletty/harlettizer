@@ -1069,6 +1069,71 @@ the filter and the coding *together*, over a whole interval rather than a
 block, would not have that interaction to lose to; that is the two-pass
 decision, and it is where this belongs.
 
+*Superseded in part: with the coding in force priced as a candidate the charge
+pays, block by block — see the next section.*
+
+## Pricing the coding already in force, which is what was missing
+
+Both rules above charge for speaking, and neither offers the alternative. The
+sweep returns the cheapest codebook and width for a block's residuals and
+nothing else, so a block whose best coding is one bit cheaper than the one in
+force is charged for restating it and restates it all the same: the charge
+moves the choice of *filter* and leaves the coding alone. What was missing is a
+candidate: the kept filter **at the codebook and width the decoder holds**,
+which costs one bit to say and is often a few bits dearer to code.
+
+With it, on fifteen seconds each of fourteen slices of real programmes, several
+of them from the same one, elements as they come and at full effort:
+
+| rule | stream |
+|---|---|
+| chosen as before; then the coding in force if it costs at most ten bits more | −0.773 % |
+| the same, nine bits | −0.796 % |
+| offered, and ten bits charged only to a kept filter that restates its coding | −0.070 % |
+| offered, and everything that speaks charged 4 | −0.781 % |
+| 5 | −0.857 % |
+| 6 | −0.904 % |
+| **7** | **−0.923 %** |
+| 8 | −0.916 % |
+| 10 | −0.854 % |
+
+Seven is also the best of those at `--fast`, with `--presentations`, and with
+both, on ten seconds of each slice.
+
+The third row is the narrower rule of the section above, and it still loses the
+gain: a block that would restate its coding takes a new filter instead, since
+that restates it for nothing. Charging everything that speaks alike does not
+have that hole. Seven is `rate::SPEAKING`, and it is under the ten bits
+speaking costs for the reason a filter is charged a quarter: what is stated
+stays in force for the blocks after.
+
+| | before | after | least and most | processor time |
+|---|---|---|---|---|
+| full | 75 898 754 B | −0.92 % | −0.23, −1.77 % | × 1.01 |
+| `--fast` | 76 114 840 B | −0.94 % | −0.26, −1.86 % | × 0.98 |
+| `--presentations` | 84 215 418 B | −0.83 % | −0.35, −1.49 % | × 1.00 |
+| `--fast --presentations` | 84 433 506 B | −0.84 % | −0.35, −1.55 % | × 1.00 |
+
+The constant was settled on those slices, so it was then tried on nine others,
+from nine programmes, seven of them not among the first:
+
+| | before | after | least and most |
+|---|---|---|---|
+| full | 62 359 218 B | −0.74 % | −0.35, −1.53 % |
+| `--fast` | 62 516 480 B | −0.74 % | −0.38, −1.52 % |
+| `--presentations` | 66 939 294 B | −0.71 % | −0.33, −1.45 % |
+| `--fast --presentations` | 67 091 732 B | −0.70 % | −0.36, −1.43 % |
+
+The time is one thread's, best of three, and its differences are noise: one more
+pricing pass over a kept filter's residuals. No slice came out larger, and
+nor did any of the twenty-five fixtures: −0.41 % over the set at full effort and
+−0.40 % at `--fast`, from −0.02 % on a short 96 kHz file to −1.9 % on the
+smallest.
+
+The trials that choose the second filter do not see the coding in force. Giving
+it to them was measured, with five bits charged and the coding in force kept
+for up to eight: 0.01 % either way.
+
 ## Offering a first filter without the second, and why it churns
 
 When a second filter is in force, every candidate the block sees is a pair

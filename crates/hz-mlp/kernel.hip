@@ -282,6 +282,58 @@ __device__ inline unsigned price(const int *row, int lo, int hi) {
   consider(best, c2 + (c + 3) * N, c + 2, 3);
   return best;
 }
+// rate::SPEAKING: what the final walk charges a block for stating anything.
+constexpr unsigned speaking = 7;
+// filter::cost_as_held: these residuals at the coding in force (low bits in
+// [4:0], book in [6:5]), or all ones where it cannot carry them. A coding
+// that does can cost more than the ten bits a price is packed in, `rejected`
+// included, so the sum is compared before it is packed.
+template <int N, int stride>
+__device__ inline unsigned price_as_held(const int *row, unsigned coding) {
+  unsigned w = coding & 31, book = (coding >> 5) & 3;
+  int lo = 0, hi = 0;
+#pragma unroll 4
+  for (int k = 0; k < N; k++) {
+    lo = min(lo, row[k * stride]);
+    hi = max(hi, row[k * stride]);
+  }
+  unsigned span = max(-lo, hi + 1) - 1;
+  unsigned need = book == 0   ? (lo == 0 && hi == 0 ? 0 : nbits(span) + 1)
+                  : book == 1 ? nbits(span / 9)
+                  : book == 2 ? nbits(span >> 3)
+                  : lo >= -7 && hi <= 7 ? 0
+                                        : nbits((2 * span + 1) / 15);
+  if (need > w)
+    return ~0u;
+  unsigned total = N * w;
+  if (!book)
+    return total;
+  unsigned half = (1u << w) >> 1;
+#pragma unroll 4
+  for (int k = 0; k < N; k++) {
+    int x = row[k * stride];
+    if (book == 3) {
+      unsigned m = w ? (fold(x) + half) >> w : unsigned(abs(x));
+      total += 1 + m + (m != 0);
+    } else {
+      unsigned d = fold(x) >> w;
+      total += book == 1 ? max(d + 1, 3u) : d + 2;
+    }
+  }
+  return total;
+}
+// Settle how a kept filter is written, given the best price of its residuals:
+// the coding in force where that saves no more than speaking is charged.
+// Returns the charge and leaves the packed price in `coding`.
+template <int N, int stride>
+__device__ inline unsigned keep(const int *row, unsigned stated,
+                                unsigned &coding) {
+  unsigned bits = price_as_held<N, stride>(row, stated);
+  if (bits > (coding & 1023) + speaking)
+    return speaking;
+  coding = bits | (stated << 10);
+  return 0;
+}
 // A lane keeps the last eight inputs in registers. Warm-up starts
 // with zero history. A price trial sees the actual samples before x.
 struct Samples {
@@ -523,6 +575,10 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
   __shared__ Plan retained;
   bool held = false;
   int cap = 0;
+  // The codebook and width the last block left in force. The trials compare
+  // residuals and descriptions alone, as filter::trial does.
+  unsigned stated = 0;
+  constexpr unsigned charge = trial ? 0 : speaking;
 
   // A failed path leaves its counter zero. Never read partially written
   // results.
@@ -555,8 +611,20 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
           hi = max(hi, x[i]);
         }
         plain = price<32, 16>(row, lo, hi);
+        // The restart's own eight samples state the first coding.
+        lo = hi = x[-8];
+        for (int i = 1; i < 8; ++i) {
+          lo = min(lo, x[i - 8]);
+          hi = max(hi, x[i - 8]);
+        }
+        stated = price<8, 1>(x - 8, lo, hi) >> 10;
       }
-      choice = key((plain & 1023) + 8, 0);
+      // With no filter in force, this is the filter kept.
+      unsigned said = charge;
+      if (!trial && !held)
+        said = restart ? keep<32, 1>(x, stated, plain)
+                       : keep<40, 1>(x, stated, plain);
+      choice = key((plain & 1023) + 8 + said, 0);
       coding = plain;
       p = pcm[40 * k + 39];
       o = pcm[40 * k + 38];
@@ -600,7 +668,7 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
 #pragma unroll
         for (int j = 0; j < 8; ++j)
           mask |= unsigned(abs(plan.q[j]));
-        const unsigned fir = description(mask, id + 1) / 4;
+        const unsigned fir = description(mask, id + 1) / 4 + charge;
         const unsigned iir =
             taps ? description(unsigned(abs(a) | abs(b)), taps) : 0;
 
@@ -613,7 +681,11 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
           else
             bits = run<40, 16>(x, plan.q, shift, a, b, p, o, row);
           if (bits != rejected) {
-            unsigned desc = id == 8 ? 0 : fir + (shift == cap ? 0 : iir / 4);
+            unsigned desc = fir + (shift == cap ? 0 : iir / 4);
+            if (id == 8)
+              desc = trial     ? 0
+                     : restart ? keep<32, 16>(row, stated, bits)
+                               : keep<40, 16>(row, stated, bits);
             choice = key((bits & 1023) + desc, id == 8 ? 1 : 2 + id * 2);
             coding = bits;
           }
@@ -650,6 +722,8 @@ __global__ void histories(const int *data, const double *win, Fit *fits,
     prev = lane_read(p, winner);
     older = lane_read(o, winner);
     held = rank != 0;
+    if (!trial)
+      stated = lane_read((coding >> 10) & 127, winner);
     __syncthreads();
     if (id == winner && id < 8)
       retained = plan;

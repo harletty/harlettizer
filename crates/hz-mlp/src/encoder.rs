@@ -4215,6 +4215,7 @@ impl IntervalDecider {
                     } else {
                         held.in_force()
                     },
+                    Some((held.codebook, held.huff_lsbs)),
                     window,
                 );
                 let write_fir = held.restates_fir(&coding.filter);
@@ -5275,6 +5276,35 @@ mod tests {
             actual.extend(gpu.finish(&unit[..38]));
             assert!(reference == actual);
         }
+    }
+
+    /// The interval's walk tells the search what the decoder holds. Steady
+    /// noise is best coded a little differently from block to block, and the
+    /// round trip cannot see whether it was: only how often a channel speaks.
+    #[test]
+    fn a_steady_channel_mostly_says_nothing() {
+        let mut encoder = Encoder::new(Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        })
+        .unwrap();
+        let mut noise = 7u32;
+        let mut draw = || {
+            noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+            (noise as i32) >> 18
+        };
+        let mut unit = vec![0i32; encoder.frame_size() * 2];
+        for _ in 0..2 * RESTART_INTERVAL {
+            for sample in &mut unit {
+                *sample = draw() + draw() + draw() + draw();
+            }
+            encoder.push(&unit);
+        }
+        encoder.finish(&[]);
+        let blocks = 2 * 2 * RESTART_INTERVAL as u64;
+        let spoke = encoder.stats().params_restated;
+        assert!(spoke * 100 < blocks * 20, "{spoke} of {blocks}");
     }
 
     /// A stream that ends on a unit boundary must not gain an empty one:
