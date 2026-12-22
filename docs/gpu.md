@@ -19,9 +19,9 @@ cargo build --locked --release -p hz-cli --features hip
 ./target/release/harlettizer ac3 --eac3 --joc --bitrate 768 --gpu hip input.atmos --out audio.ec3
 ```
 
-`encode --thorough` chooses each channel's filters on the CPU and is refused
-beside `--gpu`. An `Encoder` asked for `Effort::Thorough` on an accelerated
-stream searches those intervals on the CPU and the others on the device.
+`encode --thorough` runs on the device too: one group of 128 lanes walks each
+channel's interval, sixteen paths by eight candidates, and keeps what the CPU
+keeps, ties included.
 
 ### NVIDIA CUDA (awaiting hardware validation)
 
@@ -72,7 +72,7 @@ features. The CLI enables the selected backend for all three together.
   histories, selects filters, reconstructs the winning residuals and packs
   the entropy payload. Results are published in mapped host buffers after
   a completion event. The CPU schedules intervals and writes the stream.
-  Both efforts can queue 36 extra restart intervals (3.84 s of audio at
+  Every effort can queue 36 extra restart intervals (3.84 s of audio at
   48 kHz), in batches of up to 12. This trades memory and first-output
   latency for throughput. Each slot holds its own pinned input, device
   workspace and mapped results. A complete batch uploads one 512-sample
@@ -97,6 +97,9 @@ features. The CLI enables the selected backend for all three together.
   shifts as needed. Thirteen is the cap a full search meets most, after
   a one-tap winner. The two capped designs take 152 KiB per channel per
   interval of slot capacity.
+  With `--thorough` a slot also keeps every path's step, 56 KiB per channel
+  per interval of slot capacity, allocated at its first use. Without room for
+  it the CPU takes the interval.
   An unusable packet causes the whole interval to be recomputed on CPU.
   Matrix decisions, framing, checksums and output remain on CPU.
   With the search on the device the encoder's pool has at most eight

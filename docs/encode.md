@@ -592,9 +592,8 @@ The time is one thread's; with five the wall
 clock went up between two and two and a half times. Next to it, `--fast` on the
 first row is +0.26 % for × 0.58.
 
-It is off by default for the time, and because the search on a GPU chooses
-block by block: `--gpu` writes the stream the CPU writes at full effort, byte
-for byte, and refuses `--thorough` rather than ignore it.
+It is off by default for the time. `--gpu` takes it as well, and writes the
+stream the CPU writes, byte for byte.
 
 ## A fold rounds its elements, and why
 

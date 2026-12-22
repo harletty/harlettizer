@@ -13,13 +13,14 @@ unsafe extern "C" {
         books: *const u32,
     ) -> bool;
     fn lpc_input(p: *mut c_void) -> *mut i32;
-    fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32) -> bool;
+    fn lpc_reserve(p: *mut c_void, blocks: usize) -> bool;
+    fn lpc_start(p: *mut c_void, n: i32, ch: i32, modes: i32, whole: bool) -> bool;
     fn lpc_view(p: *mut c_void, ptr: *mut *const u32, blocked: *mut bool, wait: bool) -> bool;
     fn lpc_free(p: *mut c_void);
 }
 /// The most bits one channel's block takes: raw at the widest field, or a
-/// coding kept for less than saying so is charged.
-const MOST: usize = 960 + crate::rate::SPEAKING;
+/// coding kept for less than saying another takes.
+const MOST: usize = 960 + crate::paths::SAID;
 
 #[derive(Debug)]
 pub(super) struct Slot {
@@ -35,6 +36,8 @@ pub(super) struct Slot {
     peak: usize,
     verify: bool,
     modes: i32,
+    /// Whether the filters are chosen over the whole interval at once.
+    whole: bool,
     submissions: usize,
     capacity: usize,
     batch: usize,
@@ -82,7 +85,15 @@ impl Slot {
     fn submit(&mut self) {
         if !self.sent && self.batch > 0 {
             let lanes = self.batch * self.channels;
-            assert!(unsafe { lpc_start(self.p, self.units as i32, lanes as i32, self.modes) });
+            assert!(unsafe {
+                lpc_start(
+                    self.p,
+                    self.units as i32,
+                    lanes as i32,
+                    self.modes,
+                    self.whole,
+                )
+            });
             self.sent = true;
         }
     }
@@ -244,6 +255,7 @@ impl Pool {
                 peak: 0,
                 verify,
                 modes: 1,
+                whole: false,
                 paths: 0,
                 submissions: 0,
                 batch: 0,
@@ -310,7 +322,9 @@ impl Pool {
         past: &[History],
         planes: &[Vec<i32>],
         modes: &mut [Option<usize>],
+        effort: Effort,
     ) -> Option<Pending> {
+        let whole = effort == Effort::Thorough;
         if !(1..=128).contains(&n) || past.iter().any(|h| (1..512).contains(&h.window().len())) {
             self.flush();
             if let Some(t) = self.fitted.take() {
@@ -322,9 +336,8 @@ impl Pool {
         // An abrupt series of effort changes can fragment the batches.
         // Never overwrite in-flight storage in that case.
         let mut trials = match self.fitted.as_ref().map(|t| t.effort) {
-            Some(Effort::Full) => 5,
+            Some(Effort::Full | Effort::Thorough) => 5,
             Some(Effort::Fast) => 2,
-            Some(Effort::Thorough) => unreachable!("decided on the CPU"),
             None => 1,
         };
         let follower = self.fitted.as_ref().is_some_and(|t| t.follower);
@@ -346,6 +359,7 @@ impl Pool {
             if slot.batch > 0
                 && (slot.units != n
                     || slot.modes != trials
+                    || slot.whole != whole
                     || (trials == 2 && slot.batch % 2 == 1 && !follower))
             {
                 slot.submit();
@@ -364,9 +378,19 @@ impl Pool {
                 return None;
             }
         };
+        // A full device is no reason to lose the stream.
+        if whole && !unsafe { lpc_reserve(slot.p, 128) } {
+            drop(slot);
+            if let Some(history) = self.fitted.take() {
+                history.restore(modes);
+            }
+            eprintln!("GPU MLP out of memory for this search, CPU fallback");
+            return None;
+        }
         slot.units = n;
         let history = self.fitted.take();
         slot.modes = trials;
+        slot.whole = whole;
         if let Some(t) = &history {
             if trials == 2 && !t.follower {
                 self.carry = Some(t.planes.clone());
@@ -673,5 +697,60 @@ impl Slot {
         self.entropy += result.parts.iter().map(|p| p.bits).sum::<usize>();
         self.packed += self.channels * n;
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Effort, Encoder, SampleBits};
+
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn a_refused_reservation_leaves_no_error_behind() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        let mut cpu = Encoder::new(config()).unwrap();
+        let mut gpu = Encoder::new_accelerated(config(), true).unwrap();
+        cpu.set_effort(Effort::Thorough);
+        gpu.set_effort(Effort::Thorough);
+
+        // A slot of its own, asked for more steps than any device holds.
+        let window = vec![0.0; 1104 + 14 * 552];
+        let (layout, books) = ([2, 1, 2], [0u32; 54]);
+        let mut slot = std::ptr::null_mut();
+        // SAFETY: the tables have the sizes lpc_new reads, and the slot is
+        // freed before they are dropped.
+        unsafe {
+            assert!(lpc_new(
+                &mut slot,
+                2,
+                window.as_ptr(),
+                layout.as_ptr(),
+                books.as_ptr()
+            ));
+            assert!(!lpc_reserve(slot, 1 << 40));
+        }
+
+        // The next submission on this thread must not read that failure.
+        let mut noise = 17u32;
+        let mut unit = [0i32; 80];
+        let (mut reference, mut actual) = (Vec::new(), Vec::new());
+        for _ in 0..1800 {
+            for sample in &mut unit {
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                *sample = (noise as i32) >> 10;
+            }
+            reference.extend(cpu.push(&unit));
+            actual.extend(gpu.push(&unit));
+        }
+        reference.extend(cpu.finish(&[]));
+        actual.extend(gpu.finish(&[]));
+        assert!(reference == actual);
+        // SAFETY: nothing was submitted to this slot.
+        unsafe { lpc_free(slot) };
     }
 }

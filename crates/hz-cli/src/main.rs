@@ -162,9 +162,8 @@ enum Command {
         /// interval at once, rather than a block at a time.
         ///
         /// A smaller stream for a longer encode, decoding to the same
-        /// samples. Measured in `docs/encode.md`. The search runs on the CPU,
-        /// so `--gpu` does not take it.
-        #[arg(long, conflicts_with_all = ["fast", "gpu"])]
+        /// samples. Measured in `docs/encode.md`.
+        #[arg(long, conflicts_with = "fast")]
         thorough: bool,
 
         /// Fold the master's objects into this many elements, rather than
@@ -1222,16 +1221,15 @@ mod gpu_args {
         };
         assert_eq!(request(parse(&[]).unwrap()), None);
         assert!(parse(&["--gpu-verify"]).is_err());
-        // The device chooses block by block, so it is not asked to do more.
         assert!(parse(&["--thorough"]).is_ok());
         assert!(parse(&["--thorough", "--fast"]).is_err());
-        assert!(parse(&["--thorough", "--gpu", "hip"]).is_err());
         assert!(parse(&["--gpu", "unsupported"]).is_err());
         for (backend, enabled) in [
             ("cuda", cfg!(feature = "cuda")),
             ("hip", cfg!(feature = "hip")),
         ] {
             let normal = parse(&["--gpu", backend]);
+            assert_eq!(parse(&["--thorough", "--gpu", backend]).is_ok(), enabled);
             let checked = parse(&["--gpu", backend, "--gpu-verify"]);
             if enabled {
                 assert_eq!(request(normal.unwrap()), Some(false));
