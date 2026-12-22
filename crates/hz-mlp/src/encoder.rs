@@ -799,8 +799,14 @@ pub struct Encoder {
     /// interval, decided at its start on the interval it is about to meet — an
     /// index into the designs, or none. See [`crate::filter::pick_second`].
     second_mode: Vec<Option<usize>>,
-    /// How hard that decision searches.
+    /// How hard that decision searches, for the intervals completed from here
+    /// on: one already complete keeps what it was completed under, see
+    /// [`Deferred`].
     effort: Effort,
+    /// The last interval prepared, where its second filters are still with
+    /// the device: what a fast interval after it inherits them from.
+    #[cfg(hz_gpu)]
+    unsettled: Option<gpu::Trial>,
     /// What each channel's search decided, this unit and in the unpredicted
     /// block of a restarting one. Held rather than returned so that spreading
     /// Where the per-channel search runs.
@@ -1007,6 +1013,8 @@ impl Encoder {
             output_shift: vec![0; config.channels],
             second_mode: vec![None; config.channels],
             effort: Effort::default(),
+            #[cfg(hz_gpu)]
+            unsettled: None,
             matrices: Vec::new(),
             presentations: Vec::new(),
             arrangement: Vec::new(),
@@ -1108,6 +1116,8 @@ impl Encoder {
                 interval_planes: vec![Vec::new(); config.channels],
                 interval_restart: vec![Decided::default(); config.channels],
                 past_residuals: vec![Vec::new(); config.channels],
+                searches: (0..config.channels).map(|_| Default::default()).collect(),
+                effort: Effort::default(),
                 prepared: Vec::new(),
                 past: Vec::new(),
                 second_mode: Vec::new(),
@@ -1354,15 +1364,6 @@ impl Encoder {
 
     /// How hard to search from here on. See [`Effort`].
     pub fn set_effort(&mut self, effort: Effort) {
-        // Fast can inherit the previous choice. On a mid-stream effort
-        // change it must also see a full search still in the back stage.
-        #[cfg(hz_gpu)]
-        if self.effort == Effort::Full
-            && effort == Effort::Fast
-            && let Some(pending) = self.fronted.as_ref().and_then(|f| f.gpu.as_ref())
-        {
-            pending.inherit(&mut self.second_mode);
-        }
         self.effort = effort;
     }
 
@@ -1552,6 +1553,7 @@ impl Encoder {
         }
         let planning = self.planning();
         let dynamic_range = self.dynamic_range;
+        let effort = self.effort;
         let planned = self.deferred.take();
         #[cfg(hz_gpu)]
         let fronted = if let Some(gpu) = &self.gpu {
@@ -1613,6 +1615,7 @@ impl Encoder {
                 held,
                 planning: next.expect("the planning stage finished"),
                 dynamic_range,
+                effort,
             });
             self.writer = Some(writer);
             self.back = Some(back);
@@ -1652,6 +1655,7 @@ impl Encoder {
             held,
             planning,
             dynamic_range,
+            effort,
         });
         self.take_what_was_written(written)
     }
@@ -1818,7 +1822,16 @@ impl Encoder {
             held,
             planning,
             dynamic_range,
+            effort,
         } = deferred;
+        // Fast can inherit the previous choice. After a change of effort it
+        // must also see a full search still with the device.
+        #[cfg(hz_gpu)]
+        if effort == Effort::Fast
+            && let Some(search) = self.unsettled.take()
+        {
+            search.restore(&mut self.second_mode);
+        }
         let mut taken_in = if self.since_restart == 0 {
             self.take_the_plan(planning)
         } else {
@@ -1838,7 +1851,9 @@ impl Encoder {
             }
             encoder.prepare(&held, taken_in)
         });
-        self.timed_phase(5, |encoder| encoder.decide_second_filters(held.len()));
+        self.timed_phase(5, |encoder| {
+            encoder.decide_second_filters(held.len(), effort)
+        });
         self.intervals_decided += 1;
         let channels = self.channels;
         let width = self.coded.frame_size;
@@ -1885,6 +1900,11 @@ impl Encoder {
         // Retain it for the next fast interval even if no task was queued.
         #[cfg(hz_gpu)]
         let gpu = self.gpu.as_mut().and_then(|g| {
+            // The device chooses block by block, as [`Effort::Full`] does.
+            if effort == Effort::Thorough {
+                g.flush();
+                return None;
+            }
             g.start(
                 record.held.len(),
                 &before,
@@ -1892,6 +1912,10 @@ impl Encoder {
                 &mut self.second_mode,
             )
         });
+        #[cfg(hz_gpu)]
+        {
+            self.unsettled = gpu.as_ref().and_then(gpu::Pending::full_search);
+        }
         let second_mode = self.second_mode.clone();
         Front {
             #[cfg(hz_gpu)]
@@ -1899,6 +1923,7 @@ impl Encoder {
             record,
             past: before,
             second_mode,
+            effort,
         }
     }
 
@@ -2439,7 +2464,7 @@ impl Encoder {
     ///
     /// The judge is still the block search with its exact costs, run in every
     /// mode — no model of the residuals' width will do, and that was measured.
-    fn decide_second_filters(&mut self, units: usize) {
+    fn decide_second_filters(&mut self, units: usize, effort: Effort) {
         if self.since_restart != 0 {
             return;
         }
@@ -2447,7 +2472,6 @@ impl Encoder {
         let block = filter::TRIAL_SIZE;
         let ahead = (units * width).min(filter::TRIAL_BLOCKS * block);
         let restart = self.intervals_decided;
-        let effort = self.effort;
 
         #[cfg(hz_gpu)]
         if effort == Effort::Fast
@@ -2482,7 +2506,10 @@ impl Encoder {
 
         #[cfg(hz_gpu)]
         if let Some(pool) = &mut self.gpu {
-            if (44..=128).contains(&units) && plans.iter().all(Result::is_ok) {
+            if effort != Effort::Thorough
+                && (44..=128).contains(&units)
+                && plans.iter().all(Result::is_ok)
+            {
                 pool.defer(histories, effort);
                 return;
             }
@@ -3219,13 +3246,14 @@ struct Planning {
 }
 
 /// An interval that is complete and not yet written: its units, what was
-/// decided for it, and the dynamic range the caller had asked for when it was
-/// complete — which is what writing it at once would have stated.
+/// decided for it, and the dynamic range and effort the caller had asked for
+/// when it was complete — which is what writing it at once would have used.
 #[derive(Debug)]
 struct Deferred {
     held: Vec<Held>,
     planning: Planning,
     dynamic_range: [Option<DynamicRange>; MAX_SUBSTREAMS],
+    effort: Effort,
 }
 
 /// Measure the elements once, even if a common shift has to be tried.
@@ -3986,6 +4014,7 @@ struct Front {
     record: Record,
     past: Vec<History>,
     second_mode: Vec<Option<usize>>,
+    effort: Effort,
 }
 
 /// What decides each block of an interval, channel by channel.
@@ -4017,6 +4046,10 @@ struct IntervalDecider {
     prepared: Vec<Vec<i32>>,
     past: Vec<History>,
     second_mode: Vec<Option<usize>>,
+    /// How the interval being decided was asked to be searched, and each
+    /// channel's search over the whole of it: see [`crate::paths`].
+    effort: Effort,
+    searches: Vec<crate::paths::Search>,
     /// What deciding the blocks counts; see [`Encoder::stats`].
     stats: Stats,
 }
@@ -4031,11 +4064,13 @@ impl IntervalDecider {
             mut record,
             past,
             second_mode,
+            effort,
         } = front;
         let units = record.held.len();
         self.prepared = std::mem::take(&mut record.prepared);
         self.past = past;
         self.second_mode = second_mode;
+        self.effort = effort;
         #[cfg(hz_gpu)]
         let packed = gpu.and_then(|x| x.collect(&mut self.second_mode, &self.threads));
         #[cfg(hz_gpu)]
@@ -4151,8 +4186,10 @@ impl IntervalDecider {
         let past_residuals = &self.past_residuals;
         let modes = &self.second_mode;
         let split_at = RESTART_BLOCK;
+        let thorough = self.effort == Effort::Thorough;
 
         let body = |channel: usize,
+                    search: &mut crate::paths::Search,
                     planes: &mut Vec<i32>,
                     decided: &mut Vec<Decided>,
                     restart_slot: &mut Decided,
@@ -4165,6 +4202,17 @@ impl IntervalDecider {
             // header, and a restart header throws away what it held.
             let mut held = crate::model::Held::default();
             let mut fits = filter::FitWindows::new();
+            // Where the interval is searched whole, its codings are known
+            // before the walk, which then only runs them.
+            let planned = thorough.then(|| {
+                search.plan(
+                    modes[channel],
+                    history.window(),
+                    &prepared[channel][..units * width],
+                    width,
+                    split_at,
+                )
+            });
 
             for index in 0..units {
                 let samples = &prepared[channel][index * width..(index + 1) * width];
@@ -4194,30 +4242,43 @@ impl IntervalDecider {
                 } else {
                     filter::state_from(history.window(), &residuals)
                 };
-                let window = if restart {
-                    None
+                let coding = if let Some(planned) = planned {
+                    let coding = planned[index];
+                    let needed = filter::residuals_from(
+                        &coding.filter,
+                        state,
+                        &samples[split..],
+                        &mut plane[split..],
+                    );
+                    debug_assert!(filter::usable(&coding.filter, needed));
+                    coding
                 } else {
-                    fits.take(
+                    let window = if restart {
+                        None
+                    } else {
+                        fits.take(
+                            modes[channel],
+                            history.window(),
+                            &prepared[channel][index * width..units * width],
+                            width,
+                        )
+                    };
+                    filter::choose_prepared(
                         modes[channel],
                         history.window(),
-                        &prepared[channel][index * width..units * width],
-                        width,
+                        state,
+                        &samples[split..],
+                        &mut plane[split..],
+                        &if restart {
+                            crate::filter::Filter::default()
+                        } else {
+                            held.in_force()
+                        },
+                        Some((held.codebook, held.huff_lsbs)),
+                        window,
                     )
+                    .0
                 };
-                let (coding, _) = filter::choose_prepared(
-                    modes[channel],
-                    history.window(),
-                    state,
-                    &samples[split..],
-                    &mut plane[split..],
-                    &if restart {
-                        crate::filter::Filter::default()
-                    } else {
-                        held.in_force()
-                    },
-                    Some((held.codebook, held.huff_lsbs)),
-                    window,
-                );
                 let write_fir = held.restates_fir(&coding.filter);
                 let write_iir = held.restates_iir(&coding.filter);
                 decided[index] = Decided {
@@ -4241,6 +4302,7 @@ impl IntervalDecider {
         };
 
         let mut restated = vec![0u64; self.channels];
+        let searches = &mut self.searches;
         let carried: Vec<(History, Vec<i32>)> = {
             #[cfg(feature = "parallel")]
             if let Some(pool) = &self.threads.0 {
@@ -4254,8 +4316,9 @@ impl IntervalDecider {
                         .zip(decided.par_iter_mut())
                         .zip(restarts.par_iter_mut())
                         .zip(restated.par_iter_mut())
+                        .zip(searches.par_iter_mut())
                         .enumerate()
-                        .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                        .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                         .collect()
                 })
             } else {
@@ -4264,8 +4327,9 @@ impl IntervalDecider {
                     .zip(self.interval_decided.iter_mut())
                     .zip(self.interval_restart.iter_mut())
                     .zip(restated.iter_mut())
+                    .zip(searches.iter_mut())
                     .enumerate()
-                    .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                    .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                     .collect()
             }
             #[cfg(not(feature = "parallel"))]
@@ -4274,8 +4338,9 @@ impl IntervalDecider {
                 .zip(self.interval_decided.iter_mut())
                 .zip(self.interval_restart.iter_mut())
                 .zip(restated.iter_mut())
+                .zip(searches.iter_mut())
                 .enumerate()
-                .map(|(channel, (((p, d), r), n))| body(channel, p, d, r, n))
+                .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
                 .collect()
         };
 
@@ -5151,6 +5216,51 @@ mod tests {
         assert!(reference == actual);
     }
 
+    /// An accelerated stream leaves the device for its thorough intervals and
+    /// comes back to it, asked at interval edges and in the middle of one.
+    #[cfg(hz_gpu)]
+    #[test]
+    #[ignore = "requires a GPU matching the selected backend"]
+    fn gpu_thorough_intervals_among_others_match_cpu() {
+        let config = || Config {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: SampleBits::TwentyFour,
+        };
+        for verify in [false, true] {
+            let mut cpu = Encoder::new(config()).unwrap();
+            let mut gpu = Encoder::new_accelerated(config(), verify).unwrap();
+            let (mut reference, mut actual) = (Vec::new(), Vec::new());
+            let mut noise = 29u32;
+            let mut previous = [0i32; 2];
+            let mut unit = [0i32; 80];
+            for at in 0..40 * RESTART_INTERVAL + 51 {
+                let (interval, within) = (at / RESTART_INTERVAL, at % RESTART_INTERVAL);
+                if within == [0, 1, 64, RESTART_INTERVAL - 1][interval as usize % 4] {
+                    let effort = match interval * 7 % 10 {
+                        0..=2 => Effort::Thorough,
+                        3..=6 => Effort::Full,
+                        _ => Effort::Fast,
+                    };
+                    cpu.set_effort(effort);
+                    gpu.set_effort(effort);
+                }
+                for frame in unit.chunks_exact_mut(2) {
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *sample = (noise as i32 >> 14) + previous[ch] / 8 * (7 - ch as i32);
+                        previous[ch] = *sample;
+                    }
+                }
+                reference.extend(cpu.push(&unit));
+                actual.extend(gpu.push(&unit));
+            }
+            reference.extend(cpu.finish(&unit[..38]));
+            actual.extend(gpu.finish(&unit[..38]));
+            assert!(reference == actual, "verify {verify}");
+        }
+    }
+
     #[cfg(hz_gpu)]
     #[test]
     #[ignore = "requires a GPU matching the selected backend"]
@@ -5860,6 +5970,7 @@ mod front_tests {
                 held,
                 planning,
                 dynamic_range: [None; MAX_SUBSTREAMS],
+                effort: encoder.effort,
             });
             let record = front.record;
             (
@@ -6033,7 +6144,7 @@ mod front_tests {
                     )
                 })
                 .collect();
-            encoder.decide_second_filters(units);
+            encoder.decide_second_filters(units, encoder.effort);
             assert_eq!(encoder.second_mode, expected, "case {case}");
             seen.extend(expected);
         }

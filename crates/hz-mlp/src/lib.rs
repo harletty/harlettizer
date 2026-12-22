@@ -30,6 +30,7 @@ pub mod huffman;
 pub mod lpc;
 pub mod matrix;
 mod model;
+mod paths;
 pub mod protection;
 mod rate;
 pub mod reader;

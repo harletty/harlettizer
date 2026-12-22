@@ -2354,6 +2354,9 @@ slowly. Reverted.
 
 ### So the Viterbi stays unbuilt, and this says what would change that
 
+*Superseded: the search was built, and the bound below was too low — see
+[the next section](#the-search-over-an-interval-built-after-all).*
+
 It is the only correct way to replace the constant: it optimises the total
 rather than pricing by a proxy, which is exactly why the proxy failed. Against
 that, it needs a second forward pass and a second decoder model — the thing
@@ -2368,6 +2371,68 @@ material shows the description share above about two per cent, or the second
 filter is decided per block rather than per interval, which is the change that
 would make the lattice path-dependent everywhere and force the exact treatment
 anyway.
+
+## The search over an interval, built after all
+
+The section above bounds what a schedule can win by what descriptions cost, and
+puts the prize at a couple of tenths of a per cent. The bound was wrong, because
+it counts one side only: a filter that is described in full when it is worth
+having also leaves smaller *residuals* than the one a block would settle for,
+and those are nearly all of the stream. `Effort::Thorough` — `--thorough` —
+takes **1.2 to 1.4 %** off real programmes, folds or none, and no programme it
+was tried on came out larger. The table is in
+[`encode.md`](encode.md#what---thorough-buys).
+
+It is a beam and not a Viterbi. With a second filter in force the state a block
+starts from includes the last residuals, which depend on every choice before it,
+so there is no small lattice to be exact over. [`crate::paths`] keeps the best
+sixteen ways of having coded the interval so far, one for each filter in force.
+
+**It needs no second decoder model**, which is what the section above had
+against it. A path holds one channel's `Held`, the same one the block-by-block
+walk asks; and once the codings are chosen the ordinary walk runs them, and
+decides what is restated as it always did. A test counts every plan again,
+the filters with the writer's own functions, and asks for the same bits.
+
+**Nor does it cost sixteen times as much.** The fit reads samples, which are the
+same on every path, so there is one a block; and the residuals of a candidate
+depend on the path only through the second filter's history, so with none, or
+with the history the candidate brings, they are coded once.
+
+The tables below were measured before the block-by-block search priced
+[the coding in force](#pricing-the-coding-already-in-force-which-is-what-was-missing),
+against that search as it then was, and on another set. They compare the
+settings of this one with each other; what it is worth now is the figure above.
+
+What it was worth, over five seconds each of that set:
+
+| paths kept | stream | processor time |
+|---|---|---|
+| 4 | −2.07 % | × 1.4 |
+| 8 | −2.37 % | × 1.8 |
+| **16** | **−2.54 %** | × 2.5 |
+| 64 | −2.65 % | × 7.6 |
+
+Two things in it were measured on their own.
+
+**A new filter has to be let live.** Ranked on bits alone, a path that has just
+described a filter is behind by the whole description, and is dropped before it
+can pay. So a share of the description is forgiven in the ranking while it is
+new, and never in the count:
+
+| forgiven over | 5 blocks | 10 | 20 | **40** | 80 |
+|---|---|---|---|---|---|
+| three quarters | −2.35 % | −2.45 % | −2.50 % | **−2.54 %** | −2.55 % |
+
+At forty blocks, half forgiven is −2.49 % and the whole of it −2.40 %.
+
+**Saying nothing is a candidate.** A channel that keeps its filters, codebook
+and width spends one bit on saying so and eleven otherwise, and choosing block
+by block took the best codebook and width without looking at those ten. This
+search also prices a kept filter at the codebook and width already in force.
+Without that, at ten blocks, it took off 1.61 % and not 2.45 %: a third of the
+gain was there, and the block-by-block search has since been given the same
+candidate.
 
 ## Where the encode's time goes, and what four commits took off it
 

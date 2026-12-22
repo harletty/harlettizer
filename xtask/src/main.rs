@@ -237,6 +237,11 @@ enum Command {
         /// time.
         #[arg(long)]
         fast: bool,
+
+        /// Search harder: each channel's filters chosen over a whole restart
+        /// interval at once.
+        #[arg(long, conflicts_with = "fast")]
+        thorough: bool,
     },
 
     /// Render a master and each rule's fold of it on 7.1.4 as blinded
@@ -878,6 +883,7 @@ fn main() -> ExitCode {
             no_verify,
             presentation,
             fast,
+            thorough,
         } => mlp::run(mlp::Options {
             input,
             out,
@@ -887,7 +893,11 @@ fn main() -> ExitCode {
             objects,
             no_verify,
             presentation,
-            fast,
+            effort: match (fast, thorough) {
+                (true, _) => hz_mlp::Effort::Fast,
+                (_, true) => hz_mlp::Effort::Thorough,
+                _ => hz_mlp::Effort::Full,
+            },
         }),
         Command::Bench {
             input,

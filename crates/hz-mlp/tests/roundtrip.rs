@@ -318,7 +318,7 @@ fn a_ragged_length_round_trips() {
 /// history is thrown away and the second filter is decided.
 #[test]
 fn several_restart_intervals_round_trip() {
-    for effort in [Effort::Full, Effort::Fast] {
+    for effort in [Effort::Full, Effort::Fast, Effort::Thorough] {
         // Two hundred and sixty units at forty samples: two restarts and a bit,
         // and past the history `pick_second` needs before it will choose one.
         let frames = 260 * 40;
@@ -329,6 +329,136 @@ fn several_restart_intervals_round_trip() {
         ];
         round_trip(config(2, 48_000, SampleBits::TwentyFour), &planes, effort);
     }
+}
+
+/// Searching an interval whole changes what a stream weighs and nothing it
+/// decodes to: at every block length, over a silent channel, a pair a matrix
+/// takes apart, a resonance and noise, ending part of the way through a unit.
+#[test]
+fn a_thorough_search_round_trips_and_is_smaller() {
+    for rate in [48_000u32, 96_000, 192_000] {
+        let frames = 300 * 40 * (rate / 48_000) as usize + 13;
+        let mut source = Noise::new(0x6a09_e667);
+        let mut last = [0.0f64; 2];
+        let resonant: Vec<i32> = (0..frames)
+            .map(|_| {
+                let next = 1.8 * last[0] - 0.85 * last[1] + f64::from(source.sample(14));
+                last = [next, last[0]];
+                next as i32
+            })
+            .collect();
+        let beside: Vec<i32> = resonant.iter().map(|x| x / 2 + source.sample(9)).collect();
+        let planes = vec![
+            resonant,
+            beside,
+            tone(frames, 4.7, 7_000_000.0),
+            vec![0; frames],
+            noise(0xbb67_ae85, frames, 24),
+            tone(frames, 311.0, 90_000.0),
+        ];
+        let config = config(6, rate, SampleBits::TwentyFour);
+        let thorough = round_trip(config, &planes, Effort::Thorough);
+        let full = round_trip(config, &planes, Effort::Full);
+        assert!(
+            thorough.len() < full.len(),
+            "{} bytes against {} at {rate} Hz",
+            thorough.len(),
+            full.len()
+        );
+    }
+}
+
+/// A loud tone at a different level in every channel, turned over now and then
+/// by a full-scale impulse of its own: the matrices that take the tone off
+/// leave the impulses wider than a sample, which an object programme's last
+/// substream may store, and some of those blocks are best with no filter.
+#[test]
+fn a_thorough_search_codes_what_a_matrix_left_wide() {
+    let full = (1i64 << 23) - 1;
+    for channels in [9usize, 12, 16] {
+        for seed in 0..3u64 {
+            let mut source = Noise::new(seed * 7_919 + 13 + channels as u64);
+            let planes: Vec<Vec<i32>> = (0..channels)
+                .map(|_| {
+                    let level = (source.next() % 200) as i64 - 100;
+                    (0..1_300)
+                        .map(|at| {
+                            let tone = (f64::from(at) / (9.0 + seed as f64)).sin() * full as f64;
+                            match source.next() % 100 {
+                                0 => full as i32,
+                                1 => -full as i32,
+                                _ => (tone as i64 * level / 100) as i32,
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            round_trip(
+                config(channels, 48_000, SampleBits::TwentyFour),
+                &planes,
+                Effort::Thorough,
+            );
+        }
+    }
+}
+
+/// The effort may change while intervals asked for at another are still being
+/// decided, and all of them decode.
+#[test]
+fn an_effort_that_changes_mid_stream_round_trips() {
+    let frames = 9 * 128 * 40 + 17;
+    let planes = vec![
+        tone(frames, 4.7, 3_000_000.0),
+        noise(0x3c6e_f372, frames, 19),
+    ];
+    let config = config(2, 48_000, SampleBits::TwentyFour);
+    let mut encoder = Encoder::new(config).expect("a shape the encoder writes");
+    let mut stream = Vec::new();
+    let whole = frames / 40;
+    for unit in 0..whole {
+        encoder.set_effort(match unit / 90 % 3 {
+            0 => Effort::Thorough,
+            1 => Effort::Fast,
+            _ => Effort::Full,
+        });
+        stream.extend(encoder.push(&interleave(&planes, unit * 40, 40)));
+    }
+    stream.extend(encoder.finish(&interleave(&planes, whole * 40, frames - whole * 40)));
+    check(&encoder, &stream, &planes, config);
+}
+
+/// An interval is searched at the effort asked for when it was complete,
+/// though it is decided later: asking for another after its last unit changes
+/// nothing already pushed.
+#[test]
+fn an_effort_asked_for_after_an_interval_leaves_it_as_it_was() {
+    let units = 128;
+    // A tone alone is coded the same at both.
+    let mut plane = tone(units * 40, 4.7, 3_000_000.0);
+    for (sample, hiss) in plane.iter_mut().zip(noise(3, units * 40, 14)) {
+        *sample += hiss;
+    }
+    let planes = vec![plane];
+    let config = config(1, 48_000, SampleBits::TwentyFour);
+    let written = |first: Effort, then: Effort| {
+        let mut encoder = Encoder::new(config).expect("a shape the encoder writes");
+        encoder.set_effort(first);
+        let mut stream = Vec::new();
+        for unit in 0..units {
+            stream.extend(encoder.push(&interleave(&planes, unit * 40, 40)));
+        }
+        encoder.set_effort(then);
+        stream.extend(encoder.finish(&[]));
+        stream
+    };
+    let full = written(Effort::Full, Effort::Full);
+    let thorough = written(Effort::Thorough, Effort::Thorough);
+    assert_ne!(
+        full, thorough,
+        "the two efforts must differ to be told apart"
+    );
+    assert!(written(Effort::Full, Effort::Thorough) == full);
+    assert!(written(Effort::Thorough, Effort::Full) == thorough);
 }
 
 /// A dynamic range word on every substream, which makes each directory entry
@@ -611,10 +741,10 @@ fn randomised_short_streams_round_trip() {
         round_trip(
             config(channels, 48_000, SampleBits::TwentyFour),
             &planes,
-            if seed % 2 == 0 {
-                Effort::Full
-            } else {
-                Effort::Fast
+            match seed % 3 {
+                0 => Effort::Full,
+                1 => Effort::Fast,
+                _ => Effort::Thorough,
             },
         );
     }
