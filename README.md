@@ -106,7 +106,7 @@ cargo build --release -p hz-cli
 ./target/release/harlettizer --help
 ```
 
-Rust 1.87 or later. The default build is pure Rust, with no C toolchain,
+Rust 1.89 or later. The default build is pure Rust, with no C toolchain,
 vendor SDK or git dependency. Available opt-in features include the following.
 
 - `--features opus` enables `iamf --codec opus` with the
