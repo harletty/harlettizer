@@ -726,12 +726,15 @@ pub(crate) fn choose_prepared(
     // whole reason a deep filter can pay for itself over a forty-sample block
     // when describing one afresh never could.
     //
-    // It is run beside the others, unless there will be none.
+    // It is run beside the others, unless it feeds back more taps than they
+    // may, and from what the decoder holds: a history it brought with it was
+    // installed when it was first written, and is not written again.
     let mut lanes = Lanes::new(state);
     let alone = best_cost <= speaking
         || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0));
-    if filtering {
-        lanes.push(*in_force, 0);
+    let beside = filtering && in_force.iir.order <= lanes::FEEDBACK;
+    if beside {
+        lanes.push(*in_force, state.residual, 0);
     }
     if !alone {
         lanes.fit(second, context, samples, in_force, prepared, runs);
@@ -745,40 +748,48 @@ pub(crate) fn choose_prepared(
     );
     let mut buffer = [0i32; crate::format::MAX_BLOCK];
     let candidate = &mut buffer[..samples.len()];
-    for lane in 0..lanes.len {
+    if filtering {
+        let extent = if beside {
+            runs.copy(0, candidate);
+            runs.extent(0)
+        } else {
+            (fill_residuals(in_force, &state, samples, candidate) <= MAX_HUFF_LSBS)
+                .then(|| Extent::of(candidate))
+        };
+        if let Some(extent) = extent
+            && let Some(entropy) = best_entropy_of(Some(extent), candidate, usize::MAX)
+            && let (codebook, huff_lsbs, cost) = keep(candidate, entropy)
+            && cost < best_cost
+        {
+            best_cost = cost;
+            best = Coding {
+                filter: *in_force,
+                codebook,
+                huff_lsbs,
+            };
+            residuals.copy_from_slice(candidate);
+        }
+    }
+    for lane in usize::from(beside)..lanes.len {
         let Some(extent) = runs.extent(lane) else {
             continue;
         };
-        let filter = lanes.filters[lane];
-        // The filter in force is the one that goes in first.
-        let (codebook, huff_lsbs, cost) = if filtering && lane == 0 {
-            runs.copy(lane, candidate);
-            let Some(entropy) = best_entropy_of(Some(extent), candidate, usize::MAX) else {
-                continue;
-            };
-            keep(candidate, entropy)
-        } else {
-            // Only a coding under what is left of the best cost once the
-            // description is paid can win, so nothing at or above it need be
-            // priced. `description` is a share of each filter's description
-            // rather than the whole of it: see [`crate::rate`].
-            let description = speaking + lanes.described[lane];
-            let budget = best_cost.saturating_sub(description);
-            if !may_cost_less(&extent, samples.len(), budget) {
-                continue;
-            }
-            runs.copy(lane, candidate);
-            let Some((codebook, huff_lsbs, bits)) =
-                best_entropy_of(Some(extent), candidate, budget)
-            else {
-                continue;
-            };
-            (codebook, huff_lsbs, bits + description)
-        };
-        if cost < best_cost {
-            best_cost = cost;
+        // Only a coding under what is left of the best cost once the
+        // description is paid can win, so nothing at or above it need be
+        // priced. `description` is a share of each filter's description
+        // rather than the whole of it: see [`crate::rate`].
+        let description = speaking + lanes.described[lane];
+        let budget = best_cost.saturating_sub(description);
+        if !may_cost_less(&extent, samples.len(), budget) {
+            continue;
+        }
+        runs.copy(lane, candidate);
+        // Under the budget, so cheaper than the best.
+        if let Some((codebook, huff_lsbs, bits)) = best_entropy_of(Some(extent), candidate, budget)
+        {
+            best_cost = bits + description;
             best = Coding {
-                filter,
+                filter: lanes.filters[lane],
                 codebook,
                 huff_lsbs,
             };
@@ -817,13 +828,10 @@ impl Lanes {
         }
     }
 
-    /// Add a filter, run from the history it brings or else the decoder's.
-    fn push(&mut self, filter: Filter, described: usize) {
+    /// Add a filter, run from `history`.
+    fn push(&mut self, filter: Filter, history: [i32; MAX_IIR_ORDER], described: usize) {
         self.filters[self.len] = filter;
-        self.histories[self.len] = match &filter.iir.state {
-            Some(installed) => std::array::from_fn(|back| installed.values[back]),
-            None => self.state.residual,
-        };
+        self.histories[self.len] = history;
         self.described[self.len] = described;
         self.len += 1;
     }
@@ -865,7 +873,11 @@ impl Lanes {
                 } else {
                     0
                 };
-                self.push(filter, crate::rate::filters(filter.fir.cost_bits(), second));
+                self.push(
+                    filter,
+                    self.state.residual,
+                    crate::rate::filters(filter.fir.cost_bits(), second),
+                );
             }
             return;
         };
@@ -906,13 +918,20 @@ impl Lanes {
                 0
             };
             let fir = filter.fir.cost_bits();
-            self.push(filter, crate::rate::filters(fir, second));
+            self.push(
+                filter,
+                self.state.residual,
+                crate::rate::filters(fir, second),
+            );
             // The decoder's history was made with the previous first
-            // filter. Also try the history this pair would have left.
+            // filter. Also try the history this pair would have left, as a
+            // state block can carry it.
+            let installed = install(history, filter.iir.order);
+            let history = std::array::from_fn(|back| installed.values[back]);
             let mut with_state = filter;
-            with_state.iir.state = Some(install(history, filter.iir.order));
+            with_state.iir.state = Some(installed);
             let second = with_state.iir.cost_bits();
-            self.push(with_state, crate::rate::filters(fir, second));
+            self.push(with_state, history, crate::rate::filters(fir, second));
         }
     }
 }
@@ -1598,6 +1617,57 @@ mod tests {
         p.token = (1 << 29) | (2 << 26) | (12 << 22) | (1 << 10);
         assert_eq!(p.parameters(Some(1), retained).filter, retained);
     }
+
+    /// A filter kept runs from what the decoder holds, whatever history it
+    /// was once installed with and however many taps it feeds back.
+    #[test]
+    fn a_filter_kept_runs_from_the_history_carried() {
+        let state = State {
+            signal: std::array::from_fn(|k| 90_000 - 7_000 * k as i32),
+            residual: [40_000, -30_000, 20_000, -10_000],
+        };
+        for order in 1..=MAX_IIR_ORDER {
+            for installed in [None, Some(install(&[-70_000, 60_000, 5, 6], order))] {
+                let taps = [[230, -120, 0, 0, 0, 0, 0, 0], [90, -60, 40, 25, 0, 0, 0, 0]];
+                let mut in_force = Filter {
+                    fir: describe(&taps[0], 2),
+                    iir: describe(&taps[1], order),
+                    shift: 8,
+                };
+                in_force.iir.coefficients[order..].fill(0);
+                in_force.iir.state = installed;
+                // What the filter predicts from that history, all but a little.
+                let (mut signal, mut past) = (state.signal, state.residual);
+                let mut samples = [0; 40];
+                let mut wanted = [0; 40];
+                for (at, (sample, residual)) in samples.iter_mut().zip(&mut wanted).enumerate() {
+                    let products = |filter: &Taps, held: &[i32]| -> i64 {
+                        filter.coefficients[..filter.order]
+                            .iter()
+                            .zip(held)
+                            .map(|(&tap, &x)| i64::from(tap) * i64::from(x))
+                            .sum()
+                    };
+                    let sum = products(&in_force.fir, &signal) + products(&in_force.iir, &past);
+                    *residual = at as i32 % 3 - 1;
+                    *sample = (sum >> in_force.shift) as i32 + *residual;
+                    signal.rotate_right(1);
+                    signal[0] = *sample;
+                    past.rotate_right(1);
+                    past[0] = *residual;
+                }
+                let context: Vec<i32> = state.signal.iter().rev().copied().collect();
+                for second in [None, Some(0)] {
+                    let mut residuals = [0; 40];
+                    let (coding, _) =
+                        choose_with(second, &context, state, &samples, &mut residuals, &in_force);
+                    assert_eq!(coding.filter, in_force, "order {order}, {second:?}");
+                    assert_eq!(residuals, wanted, "order {order}, {second:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn wide_plain_samples_can_still_use_huffman() {
         for value in [1 << 23, -(1 << 23) - 1, 1 << 24] {

@@ -20,7 +20,7 @@ pub(crate) const LANES: usize = 16;
 
 /// The feedback taps a design has at most. A filter with more is refused
 /// outright rather than run without them.
-const FEEDBACK: usize = 2;
+pub(crate) const FEEDBACK: usize = 2;
 
 /// The widest residual a filter may leave is one of the codec's own samples.
 const HALF_RANGE: i64 = 1 << 23;
