@@ -13,18 +13,18 @@
 //! An energy says so of itself: its partial sums only grow, and rounding
 //! cannot take one that reached [`EXACT`] back under it.
 //!
-//! As elsewhere, each kernel is written once and built twice, for the
-//! target's baseline and for AVX2.
+//! Each kernel is written once and built three times: for the target's
+//! baseline, for AVX2 and for AVX-512.
 
 use crate::matrix::{FRACTION, MAX_FIT_SOURCES};
 
 /// The largest magnitude up to which a double holds every integer.
 const EXACT: f64 = (1u64 << f64::MANTISSA_DIGITS) as f64;
 
-/// Build a kernel for AVX2 beside its baseline, and run whichever the CPU
-/// takes.
-macro_rules! built_twice {
-    ($(#[$doc:meta])* $vis:vis fn $name:ident / $avx2:ident / $inner:ident
+/// Build a kernel for AVX2 and for AVX-512 beside its baseline, and run the
+/// widest the CPU takes.
+macro_rules! built_for_each {
+    ($(#[$doc:meta])* $vis:vis fn $name:ident / $avx2:ident / $avx512:ident / $inner:ident
         $([const $n:ident: usize])? ($($arg:ident: $of:ty),* $(,)?) $(-> $out:ty)?) => {
         $(#[$doc])*
         $vis fn $name$(<const $n: usize>)?($($arg: $of),*) $(-> $out)? {
@@ -33,6 +33,14 @@ macro_rules! built_twice {
                 #[target_feature(enable = "avx2")]
                 fn $avx2$(<const $n: usize>)?($($arg: $of),*) $(-> $out)? {
                     $inner($($arg),*)
+                }
+                #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+                fn $avx512$(<const $n: usize>)?($($arg: $of),*) $(-> $out)? {
+                    $inner($($arg),*)
+                }
+                if crate::wide_vectors() {
+                    // SAFETY: `wide_vectors` checked for every feature.
+                    return unsafe { $avx512($($arg),*) };
                 }
                 if std::is_x86_feature_detected!("avx2") {
                     // SAFETY: this CPU supports AVX2.
@@ -49,9 +57,9 @@ fn in_order(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).fold(0.0, |sum, (a, b)| sum + a * b)
 }
 
-built_twice! {
+built_for_each! {
     /// The sum in no order in particular.
-    fn in_any_order / in_any_order_avx2 / in_any_order_inner(a: &[f64], b: &[f64]) -> f64
+    fn in_any_order / in_any_order_avx2 / in_any_order_avx512 / in_any_order_inner(a: &[f64], b: &[f64]) -> f64
 }
 
 #[inline(always)]
@@ -169,8 +177,8 @@ impl Moments {
     }
 }
 
-built_twice! {
-    fn moments / moments_avx2 / moments_inner [const N: usize] (channels: [&[i32]; N])
+built_for_each! {
+    fn moments / moments_avx2 / moments_avx512 / moments_inner [const N: usize] (channels: [&[i32]; N])
         -> [[f64; FITTED]; FITTED]
 }
 
@@ -229,8 +237,8 @@ pub(crate) fn take_off(target: &[i32], sources: &[&[i32]], weights: &[i32], out:
     }
 }
 
-built_twice! {
-    fn taken_off / taken_off_avx2 / taken_off_inner [const N: usize]
+built_for_each! {
+    fn taken_off / taken_off_avx2 / taken_off_avx512 / taken_off_inner [const N: usize]
         (target: &[i32], sources: [&[i32]; N], weights: [i32; N], out: &mut [i32])
 }
 
@@ -251,9 +259,9 @@ fn taken_off_inner<const N: usize>(
     }
 }
 
-built_twice! {
+built_for_each! {
     /// Whether every sample is in `-domain..domain`.
-    pub(crate) fn within / within_avx2 / within_inner(samples: &[i32], domain: i32) -> bool
+    pub(crate) fn within / within_avx2 / within_avx512 / within_inner(samples: &[i32], domain: i32) -> bool
 }
 
 #[inline(always)]
@@ -264,9 +272,9 @@ fn within_inner(samples: &[i32], domain: i32) -> bool {
     })
 }
 
-built_twice! {
+built_for_each! {
     /// Add `by` times each of `samples` to a sum of its own.
-    pub(crate) fn accumulate / accumulate_avx2 / accumulate_inner
+    pub(crate) fn accumulate / accumulate_avx2 / accumulate_avx512 / accumulate_inner
         (sums: &mut [i64], samples: &[i32], by: i32)
 }
 
@@ -277,9 +285,9 @@ fn accumulate_inner(sums: &mut [i64], samples: &[i32], by: i32) {
     }
 }
 
-built_twice! {
+built_for_each! {
     /// Take each sum, `shift` bits down, off its sample.
-    pub(crate) fn settle / settle_avx2 / settle_inner(samples: &mut [i32], sums: &[i64], shift: u32)
+    pub(crate) fn settle / settle_avx2 / settle_avx512 / settle_inner(samples: &mut [i32], sums: &[i64], shift: u32)
 }
 
 #[inline(always)]
@@ -324,117 +332,125 @@ mod tests {
     /// length around a vector's: a sum is the one taken in order, to the bit.
     #[test]
     fn a_sum_is_the_one_taken_in_order() {
-        let mut noise = Noise(0x7072_6f64_7563_7473);
-        let (mut exact, mut rounded) = (0, 0);
-        for case in 0..600 {
-            let len = [0, 1, 3, 4, 15, 16, 17, 33, 2560, 5120][case % 10];
-            let bits = [2, 12, 20, 24, 32][case / 10 % 5];
-            let other = [24, 4, 31, 18][case / 50 % 4];
-            let (a, b) = (noise.channel(len, bits), noise.channel(len, other));
-            let (a, b) = (floats(&a), floats(&b));
-            assert_eq!(
-                in_any_order_inner(&a, &b).to_bits(),
-                in_any_order(&a, &b).to_bits()
-            );
-            let energies = [energy(&a), energy(&b)];
-            assert_eq!(energies[0].to_bits(), in_order(&a, &a).to_bits());
-            assert_eq!(dot(&a, &b, energies).to_bits(), in_order(&a, &b).to_bits());
-            if energies.iter().all(|&energy| energy < EXACT) {
-                exact += 1;
-            } else {
-                rounded += usize::from(in_any_order(&a, &b) != in_order(&a, &b));
+        crate::builds::each(|| {
+            let mut noise = Noise(0x7072_6f64_7563_7473);
+            let (mut exact, mut rounded) = (0, 0);
+            for case in 0..600 {
+                let len = [0, 1, 3, 4, 15, 16, 17, 33, 2560, 5120][case % 10];
+                let bits = [2, 12, 20, 24, 32][case / 10 % 5];
+                let other = [24, 4, 31, 18][case / 50 % 4];
+                let (a, b) = (noise.channel(len, bits), noise.channel(len, other));
+                let (a, b) = (floats(&a), floats(&b));
+                assert_eq!(
+                    in_any_order_inner(&a, &b).to_bits(),
+                    in_any_order(&a, &b).to_bits()
+                );
+                let energies = [energy(&a), energy(&b)];
+                assert_eq!(energies[0].to_bits(), in_order(&a, &a).to_bits());
+                assert_eq!(dot(&a, &b, energies).to_bits(), in_order(&a, &b).to_bits());
+                if energies.iter().all(|&energy| energy < EXACT) {
+                    exact += 1;
+                } else {
+                    rounded += usize::from(in_any_order(&a, &b) != in_order(&a, &b));
+                }
             }
-        }
-        assert!(exact > 100 && rounded > 10, "{exact} {rounded}");
+            assert!(exact > 100 && rounded > 10, "{exact} {rounded}");
+        });
     }
 
     /// The moments of a passage are the sums taken in order wherever they say
-    /// they are exact, taken whole or in pieces, in either build.
+    /// they are exact, taken whole or in pieces, in every build.
     #[test]
     fn moments_are_the_sums_taken_in_order() {
-        let mut noise = Noise(0x6d6f_6d65_6e74_7321);
-        let mut inexact = 0;
-        for case in 0..240 {
-            let len = [1, 3, 4, 41, 160, 5120][case % 6];
-            let count = 2 + case / 6 % 3;
-            let channels: Vec<Vec<i32>> = (0..count)
-                .map(|channel| noise.channel(len, [8, 16, 20, 24, 32][(case / 18 + channel) % 5]))
-                .collect();
-            let views: Vec<&[i32]> = channels.iter().map(Vec::as_slice).collect();
-            let whole = Moments::of(&views);
-            let cut = len / 3;
-            let head: Vec<&[i32]> = views.iter().map(|view| &view[..cut]).collect();
-            let tail: Vec<&[i32]> = views.iter().map(|view| &view[cut..]).collect();
-            let mut pieces = Moments::of(&head);
-            pieces.add(&Moments::of(&tail));
-            assert_eq!(whole.exact(), pieces.exact());
-            match *views.as_slice() {
-                [a, b] => assert_eq!(moments_inner([a, b]), whole.0),
-                [a, b, c] => assert_eq!(moments_inner([a, b, c]), whole.0),
-                [a, b, c, d] => assert_eq!(moments_inner([a, b, c, d]), whole.0),
-                _ => unreachable!(),
-            }
-            if !whole.exact() {
-                inexact += 1;
-                continue;
-            }
-            assert_eq!(whole, pieces);
-            for (row, a) in channels.iter().enumerate() {
-                for (column, b) in channels.iter().enumerate() {
-                    let sum = in_order(&floats(a), &floats(b));
-                    assert_eq!(whole.0[row][column].to_bits(), sum.to_bits());
+        crate::builds::each(|| {
+            let mut noise = Noise(0x6d6f_6d65_6e74_7321);
+            let mut inexact = 0;
+            for case in 0..240 {
+                let len = [1, 3, 4, 41, 160, 5120][case % 6];
+                let count = 2 + case / 6 % 3;
+                let channels: Vec<Vec<i32>> = (0..count)
+                    .map(|channel| {
+                        noise.channel(len, [8, 16, 20, 24, 32][(case / 18 + channel) % 5])
+                    })
+                    .collect();
+                let views: Vec<&[i32]> = channels.iter().map(Vec::as_slice).collect();
+                let whole = Moments::of(&views);
+                let cut = len / 3;
+                let head: Vec<&[i32]> = views.iter().map(|view| &view[..cut]).collect();
+                let tail: Vec<&[i32]> = views.iter().map(|view| &view[cut..]).collect();
+                let mut pieces = Moments::of(&head);
+                pieces.add(&Moments::of(&tail));
+                assert_eq!(whole.exact(), pieces.exact());
+                match *views.as_slice() {
+                    [a, b] => assert_eq!(moments_inner([a, b]), whole.0),
+                    [a, b, c] => assert_eq!(moments_inner([a, b, c]), whole.0),
+                    [a, b, c, d] => assert_eq!(moments_inner([a, b, c, d]), whole.0),
+                    _ => unreachable!(),
+                }
+                if !whole.exact() {
+                    inexact += 1;
+                    continue;
+                }
+                assert_eq!(whole, pieces);
+                for (row, a) in channels.iter().enumerate() {
+                    for (column, b) in channels.iter().enumerate() {
+                        let sum = in_order(&floats(a), &floats(b));
+                        assert_eq!(whole.0[row][column].to_bits(), sum.to_bits());
+                    }
                 }
             }
-        }
-        assert!((20..200).contains(&inexact), "{inexact}");
+            assert!((20..200).contains(&inexact), "{inexact}");
+        });
     }
 
-    /// The integer kernels are the same in either build, up to the widest
+    /// The integer kernels are the same in every build, up to the widest
     /// samples and weights a matrix has.
     #[test]
     fn the_builds_of_the_integer_kernels_agree() {
-        let mut noise = Noise(0x696e_7465_6765_7221);
-        for case in 0..200 {
-            let len = [0, 1, 5, 8, 40, 160, 1000][case % 7];
-            let bits = [4, 16, 24, 28][case / 7 % 4];
-            let target = noise.channel(len, bits);
-            let sources: [Vec<i32>; 3] = std::array::from_fn(|_| noise.channel(len, bits));
-            // The weights of a fit reach two; their terms may add up past
-            // the word only where the samples are wider than any stored one.
-            let weights = noise.channel(3, 16);
-            let views: Vec<&[i32]> = sources.iter().map(Vec::as_slice).collect();
-            for count in 1..=3 {
-                let mut out = Vec::new();
-                take_off(&target, &views[..count], &weights, &mut out);
-                for at in 0..len {
-                    let sum: i64 = (0..count)
-                        .map(|k| i64::from(sources[k][at]) * i64::from(weights[k]))
-                        .sum();
-                    assert_eq!(out[at], target[at] - (sum >> FRACTION) as i32);
+        crate::builds::each(|| {
+            let mut noise = Noise(0x696e_7465_6765_7221);
+            for case in 0..200 {
+                let len = [0, 1, 5, 8, 40, 160, 1000][case % 7];
+                let bits = [4, 16, 24, 28][case / 7 % 4];
+                let target = noise.channel(len, bits);
+                let sources: [Vec<i32>; 3] = std::array::from_fn(|_| noise.channel(len, bits));
+                // The weights of a fit reach two; their terms may add up past
+                // the word only where the samples are wider than any stored one.
+                let weights = noise.channel(3, 16);
+                let views: Vec<&[i32]> = sources.iter().map(Vec::as_slice).collect();
+                for count in 1..=3 {
+                    let mut out = Vec::new();
+                    take_off(&target, &views[..count], &weights, &mut out);
+                    for at in 0..len {
+                        let sum: i64 = (0..count)
+                            .map(|k| i64::from(sources[k][at]) * i64::from(weights[k]))
+                            .sum();
+                        assert_eq!(out[at], target[at] - (sum >> FRACTION) as i32);
+                    }
                 }
+                for domain in [1 << 3, 1 << 23, (1 << 23) - 1, i32::MAX] {
+                    let expected = target.iter().all(|s| (-domain..domain).contains(s));
+                    assert_eq!(within(&target, domain), expected);
+                    assert_eq!(within_inner(&target, domain), expected);
+                }
+                let (mut fast, mut slow) = (vec![1i64 << 40; len], vec![1i64 << 40; len]);
+                let mut settled = target.clone();
+                let mut expected = target.clone();
+                for (source, &weight) in views.iter().zip(&weights) {
+                    accumulate(&mut fast, source, weight << 4);
+                    accumulate_inner(&mut slow, source, weight << 4);
+                }
+                assert_eq!(fast, slow);
+                settle(&mut settled, &fast, 18);
+                settle_inner(&mut expected, &slow, 18);
+                assert_eq!(settled, expected);
             }
-            for domain in [1 << 3, 1 << 23, (1 << 23) - 1, i32::MAX] {
-                let expected = target.iter().all(|s| (-domain..domain).contains(s));
-                assert_eq!(within(&target, domain), expected);
-                assert_eq!(within_inner(&target, domain), expected);
+            for edge in [i32::MIN, i32::MAX, -i32::MAX, i32::MAX - 1] {
+                assert_eq!(
+                    within(&[0, edge], i32::MAX),
+                    (-i32::MAX..i32::MAX).contains(&edge)
+                );
             }
-            let (mut fast, mut slow) = (vec![1i64 << 40; len], vec![1i64 << 40; len]);
-            let mut settled = target.clone();
-            let mut expected = target.clone();
-            for (source, &weight) in views.iter().zip(&weights) {
-                accumulate(&mut fast, source, weight << 4);
-                accumulate_inner(&mut slow, source, weight << 4);
-            }
-            assert_eq!(fast, slow);
-            settle(&mut settled, &fast, 18);
-            settle_inner(&mut expected, &slow, 18);
-            assert_eq!(settled, expected);
-        }
-        for edge in [i32::MIN, i32::MAX, -i32::MAX, i32::MAX - 1] {
-            assert_eq!(
-                within(&[0, edge], i32::MAX),
-                (-i32::MAX..i32::MAX).contains(&edge)
-            );
-        }
+        });
     }
 }

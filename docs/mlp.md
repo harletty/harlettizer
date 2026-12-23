@@ -2769,10 +2769,27 @@ With the search on a device this last step is the one that counts, since the
 matrices are what the CPU is left with: five minutes at `--thorough` on an RX
 9070 XT went from 1.23 s to 1.08, and from 4.8 s of processor time to 3.4.
 
-### Tried, and left out
+### AVX-512, where the processor has it
 
-**AVX-512**, the same lanes in one vector rather than two: 2 % of the cycles,
-for a toolchain newer than this workspace asks for.
+The lanes above were first two vectors of AVX2. A processor with AVX-512 and
+its sixteen-bit dot products now takes all sixteen in one, and the entropy
+pricings, a matrix's sums and the fits' autocorrelations are built for it too.
+The stream does not change, nor what a processor without it runs. In billions
+of processor cycles, over ten seconds each of four programmes:
+
+| | AVX2 | AVX-512 | |
+|---|---|---|---|
+| `--thorough` | 54.4 | 50.5 | −7 % |
+| default | 29.2 | 26.9 | −8 % |
+| `--fast` | 16.3 | 15.1 | −7 % |
+
+A minute at `--thorough` went from 0.86 s to 0.81 on sixteen cores and from
+1.45 s to 1.34 on eight. It is less than a vector twice as wide suggests
+because the feedback waits for its own last result however many lanes there
+are. The first processors to have AVX-512 lack the dot products and slow down
+for it, and are left on AVX2.
+
+### Tried, and left out
 
 **Whole-program optimisation** took 4 % off the cycles and a build for the
 machine's own processor 7 %. Neither is a change to the encoder.

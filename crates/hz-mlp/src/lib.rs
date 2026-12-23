@@ -43,3 +43,35 @@ pub use encoder::Workspace;
 pub use filter::Effort;
 pub use format::{Config, MAX_CHANNELS, SampleBits, Unsupported};
 pub use hz_core::bits::BitWriter;
+
+/// Whether to run the kernels built for AVX-512: see
+/// [`hz_core::cpu::wide_vectors`].
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn wide_vectors() -> bool {
+    #[cfg(test)]
+    if builds::WITHOUT_AVX512.get() {
+        return false;
+    }
+    hz_core::cpu::wide_vectors()
+}
+
+/// Lets a test meet the AVX2 kernels on a processor that would pass them over.
+#[cfg(test)]
+pub(crate) mod builds {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static WITHOUT_AVX512: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Run `test` on what this CPU would choose, then on what one without
+    /// AVX-512 would. It holds for the calling thread alone.
+    pub(crate) fn each(test: impl Fn()) {
+        for without in [false, true] {
+            WITHOUT_AVX512.set(without);
+            test();
+        }
+        WITHOUT_AVX512.set(false);
+    }
+}
