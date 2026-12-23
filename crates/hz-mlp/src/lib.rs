@@ -27,6 +27,7 @@ mod frame;
 pub mod hierarchy;
 pub mod hires;
 pub mod huffman;
+mod lanes;
 pub mod lpc;
 pub mod matrix;
 mod model;

@@ -4195,6 +4195,7 @@ impl IntervalDecider {
             // header, and a restart header throws away what it held.
             let mut held = crate::model::Held::default();
             let mut fits = filter::FitWindows::new();
+            let mut runs = crate::lanes::Runs::new();
             // Where the interval is searched whole, its codings are known
             // before the walk, which then only runs them.
             let planned = thorough.then(|| {
@@ -4269,6 +4270,7 @@ impl IntervalDecider {
                         },
                         Some((held.codebook, held.huff_lsbs)),
                         window,
+                        &mut runs,
                     )
                     .0
                 };

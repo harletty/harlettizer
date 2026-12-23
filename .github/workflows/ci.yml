@@ -97,13 +97,14 @@ jobs:
       - name: Kernels built for AVX2 (release)
         run: |
           grep -qw avx2 /proc/cpuinfo || echo "::warning::no AVX2 on this runner: its builds are not compared"
-          cargo test --release -p hz-analysis -p hz-joc -p hz-render
-          tests=$(cargo test --release -p hz-analysis -p hz-joc -p hz-render --no-run --message-format=json \
+          cargo test --release -p hz-analysis -p hz-joc -p hz-mlp -p hz-render
+          tests=$(cargo test --release -p hz-analysis -p hz-joc -p hz-mlp -p hz-render --no-run --message-format=json \
             | jq -r 'select(.executable != null) | .executable')
           test -n "$tests"
           objdump -d --no-show-raw-insn $tests > "$RUNNER_TEMP/kernels.s"
           for kernel in loudest_avx2 upper_avx2 against_avx2 trade_plain_avx2 \
-            four_lanes_avx2 render_avx2; do
+            four_lanes_avx2 render_avx2 entropy_avx2 each_filter_avx2 \
+            narrow11each_filter; do
             grep -q "$kernel" "$RUNNER_TEMP/kernels.s" \
               || { echo "::error::$kernel is not in the test binaries"; exit 1; }
           done

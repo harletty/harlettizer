@@ -39,6 +39,7 @@ use crate::filter::{
     self, Coding, FIT_CONTEXT, Filter, FitWindows, MAX_IIR_ORDER, SECOND_FILTERS, State,
 };
 use crate::format::MAX_BLOCK;
+use crate::lanes::Runs;
 use crate::lpc::{self, MAX_ORDER};
 use crate::model::Held;
 
@@ -142,6 +143,8 @@ pub(crate) struct Search {
     /// block.
     steps: Vec<Option<(Coding, usize)>>,
     codings: Vec<Coding>,
+    /// Where filters run side by side.
+    runs: Runs,
 }
 
 impl Search {
@@ -214,7 +217,7 @@ impl Search {
                 samples: &self.signal[at..end],
                 window,
             }
-            .extend(&self.paths, &mut self.next);
+            .extend(&self.paths, &mut self.next, &mut self.runs);
             for (slot, path) in self.steps[unit * WIDTH..].iter_mut().zip(&self.next) {
                 *slot = Some((path.coding, path.parent));
             }
@@ -249,7 +252,7 @@ struct Block<'a> {
 
 impl Block<'_> {
     /// Continue every path by every candidate, and keep the best in `next`.
-    fn extend(&self, paths: &[Path], next: &mut Vec<Path>) {
+    fn extend(&self, paths: &[Path], next: &mut Vec<Path>, runs: &mut Runs) {
         let mut buffer = [0i32; MAX_BLOCK];
         let residuals = &mut buffer[..self.samples.len()];
         // Always there, as it is block by block: what nothing can code, which
@@ -315,7 +318,10 @@ impl Block<'_> {
         };
         match self.second {
             None => self.first_filters(window, paths, next, residuals),
-            Some(design) => self.pairs(window, SECOND_FILTERS[design], paths, next, residuals),
+            Some(design) => {
+                let next = (next, runs);
+                self.pairs(window, SECOND_FILTERS[design], paths, next, residuals)
+            }
         }
     }
 
@@ -353,7 +359,7 @@ impl Block<'_> {
         window: &[f64],
         design: &[f64],
         paths: &[Path],
-        next: &mut Vec<Path>,
+        (next, runs): (&mut Vec<Path>, &mut Runs),
         residuals: &mut [i32],
     ) {
         let fitted = lpc::fit(window, MAX_ORDER - design.len());
@@ -374,7 +380,7 @@ impl Block<'_> {
                 .position(|group| group.as_ref().is_none_or(|group| group.cap == cap))
                 .expect("no more caps than paths");
             let group = groups[slot].get_or_insert_with(|| {
-                let (filters, warm) = filter::pairs(&fitted, design, cap, self.past);
+                let (filters, warm) = filter::pairs(&fitted, design, cap, self.past, runs);
                 let installed = std::array::from_fn(|order| {
                     let mut candidate = filters[order];
                     if candidate.fir.order == 0 {
