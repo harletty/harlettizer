@@ -99,11 +99,8 @@ fn path_subblocks(path: &Path, a: i64, b: i64, hint: &mut usize, out: &mut Vec<S
             (b.min(0), p, p)
         } else {
             let segment = *path.segment(t as u64, hint);
-            let end = if segment.end == u64::MAX {
-                b
-            } else {
-                b.min(segment.end as i64)
-            };
+            // One that ends past any signed sample, or never, outlasts `b`.
+            let end = i64::try_from(segment.end).map_or(b, |end| b.min(end));
             let from = segment.at(t as u64).position;
             let to = segment.at(end as u64).position;
             (end, from, to)
@@ -3624,5 +3621,17 @@ mod tests {
         let mut wide = vec![Element::Channels(hz_iamf::layout::SEVEN_ONE_FOUR)];
         wide.extend([object; 13]);
         assert_eq!(profile_name(&wide), "advanced-2");
+    }
+
+    /// An update can be stated for a sample no signed number reaches, and what
+    /// comes before it is still there.
+    #[test]
+    fn a_segment_that_ends_past_every_unit_fills_the_unit() {
+        let path = Path::new(&[keyframe(0, 0.5, 1.0, 0), keyframe(1 << 63, -0.5, 1.0, 0)]);
+        let mut out = Vec::new();
+        path_subblocks(&path, -312, 712, &mut 0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].duration, 1024);
+        assert_eq!(out[0].animation, Animation::Step([0.5, 1.0, 0.0]));
     }
 }
