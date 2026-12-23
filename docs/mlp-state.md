@@ -58,7 +58,9 @@ five minutes to 11.8 s, with the autocorrelation's lanes; deciding the blocks
 beside the preparing, on a pool of their own, took them to 10.1 s. `finish` takes a
 last, possibly short, unit and hands back everything not yet handed back. A
 caller appends what it is given either way, and reads the statistics once it
-has finished. Latency: 512 units.
+has finished. The blocks being the longest of the four, up to four intervals
+have theirs decided at once where there is a pool. Latency: 896 units, or 512
+without one.
 
 ## What is written, and what is left unsaid
 
@@ -192,7 +194,11 @@ Encoder alone, release, best of three, on a Ryzen 9 9950X: **about 3 ms per
 channel-second** at full effort. `hz-cli` and `xtask` build `hz-mlp` with its
 `parallel` feature. The encoder has a pool of its own, two threads a channel,
 never fewer than a channel's five second-filter trials and never more than the
-machine has, and the channel search another, a thread a channel.
+machine has, and the channel search another, a thread a channel. On that one
+four intervals are under way at once, each channel's second-filter trials in
+front of its blocks: an interval opens with a restart header, so nothing it is
+decided by comes from the deciding of another. `HZ_TIME`'s `interval` is what
+collecting them waited for.
 
 `HZ_TIME=1` in the environment makes the encoder time its phases and print
 them when the stream is finished. `suggest` includes judging the matrices, and

@@ -342,6 +342,18 @@ pub fn pick_second(
     cheapest_second(candidates, &costs)
 }
 
+/// As [`pick_second`] with every design to try, one trial after another on
+/// this thread.
+#[cfg(feature = "parallel")]
+pub(crate) fn pick_second_here(history: &[i32]) -> Option<usize> {
+    let candidates = second_trials(history.len(), None, Effort::Full, 0).ok()?;
+    let costs: Vec<usize> = std::iter::once(None)
+        .chain(candidates.iter().map(|index| Some(*index)))
+        .map(|mode| trial(history, mode))
+        .collect();
+    cheapest_second(candidates, &costs)
+}
+
 /// The designs [`pick_second`] codes a history of `len` samples in, after the
 /// mode with no second filter — or, where it codes nothing, its answer.
 ///
