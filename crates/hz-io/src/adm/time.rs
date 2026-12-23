@@ -155,7 +155,12 @@ impl Time {
             None => (rest, None),
         };
         let seconds: u64 = seconds.trim().parse().map_err(|_| bad("seconds"))?;
-        let whole_seconds = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
+        // Saturating, as `narrow` is: wrapped, a time past the end of the clock
+        // is one near the start of the programme.
+        let whole_seconds = hours
+            .saturating_mul(SECONDS_PER_HOUR)
+            .saturating_add(minutes.saturating_mul(SECONDS_PER_MINUTE))
+            .saturating_add(seconds);
 
         match fraction {
             None => Ok(Self::Fractional {
@@ -178,7 +183,9 @@ impl Time {
                     let scale = 10u64.pow(9 - digits.len() as u32);
                     let nanos = digits.parse::<u64>().map_err(|_| bad("fraction"))? * scale;
                     Ok(Self::Decimal {
-                        nanos: whole_seconds * NANOS_PER_SECOND + nanos,
+                        nanos: whole_seconds
+                            .saturating_mul(NANOS_PER_SECOND)
+                            .saturating_add(nanos),
                     })
                 }
             },
@@ -339,6 +346,28 @@ mod overflow_tests {
         // what the wide intermediate is for. The answer is the exact one.
         let nanos = Time::Decimal { nanos: u64::MAX };
         assert_eq!(nanos.to_samples(192_000), 3_541_774_862_152_234);
+    }
+
+    /// Nor does one wrap while it is read: each step from hours down to
+    /// nanoseconds can pass the end.
+    #[test]
+    fn an_absurd_time_saturates_as_it_is_read() {
+        let parse = |text: &str| Time::parse(Path::new("t.wav"), text).unwrap();
+        let max = u64::MAX;
+        for text in [
+            format!("{}:00:00", max / 3600 + 1),
+            format!("00:{}:00", max / 60 + 1),
+            format!("{}:59:59", max / 3600),
+            format!("00:01:{max}"),
+        ] {
+            assert_eq!(parse(&text).to_samples(48_000), max, "{text}");
+        }
+        for text in [
+            format!("00:00:{}.5", max / 1_000_000_000 + 1),
+            format!("00:00:{}.999999999", max / 1_000_000_000),
+        ] {
+            assert_eq!(parse(&text).to_nanos(), max, "{text}");
+        }
     }
 
     /// And an ordinary time is unaffected, to the sample.

@@ -283,8 +283,9 @@ pub fn keyframes_of(
             ramp_samples: block
                 .jump_position
                 .and_then(|jump| jump.interpolation_length)
-                .map(|length| length.to_samples(sample_rate) as u32)
-                .unwrap_or(0),
+                .map_or(0, |length| {
+                    u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
+                }),
             spread: block.width.unwrap_or(0.0).clamp(0.0, 1.0),
             // The description carries importance as 0 to 10; the fold weighs
             // objects by it as a fraction. Absent is one, not zero: an object
@@ -311,8 +312,9 @@ pub fn keyframes_of(
 mod tests {
     use super::*;
     use hz_io::adm::model::{
-        AudioBlockFormat, AudioChannelFormat, Frequency, Position, TypeDefinition,
+        AudioBlockFormat, AudioChannelFormat, Frequency, JumpPosition, Position, TypeDefinition,
     };
+    use hz_io::adm::time::Time;
 
     fn channel_format(blocks: Vec<AudioBlockFormat>) -> AudioChannelFormat {
         AudioChannelFormat {
@@ -360,5 +362,19 @@ mod tests {
     fn an_unranked_object_matters() {
         let keyframes = keyframes_of(&channel_format(vec![block(None)]), 48_000);
         assert_eq!(keyframes[0].importance, 1.0);
+    }
+
+    /// A ramp of 2³² samples and 5 more is not one of 5.
+    #[test]
+    fn a_ramp_too_long_to_count_is_the_longest_there_is() {
+        let long = AudioBlockFormat {
+            jump_position: Some(JumpPosition {
+                flag: true,
+                interpolation_length: Some(Time::at_sample((1 << 32) + 5, 48_000)),
+            }),
+            ..block(None)
+        };
+        let keyframes = keyframes_of(&channel_format(vec![long]), 48_000);
+        assert_eq!(keyframes[0].ramp_samples, u32::MAX);
     }
 }
