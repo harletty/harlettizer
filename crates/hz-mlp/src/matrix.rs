@@ -55,6 +55,8 @@
 //! *matrixed* channel, and this encoder's history buffers hold matrixed
 //! samples for the same reason.
 
+use crate::products::{self, Moments};
+
 /// Fractional bits the format counts matrix coefficients in.
 pub const FRACTION: u32 = 14;
 /// A coefficient of one.
@@ -237,19 +239,38 @@ impl Primitive {
         self.coefficients[source] >> (FRACTION - self.frac_bits + self.shift)
     }
 
-    /// What the decoder will add to the destination, for one sample.
+    /// Take off the destination what the decoder will add to it, over a run
+    /// of a unit's `frames` samples.
     ///
-    /// `unit` counts access units since this matrix was stated and `sample`
-    /// counts within the unit, which together place the coefficient on its
+    /// `unit` counts access units since this matrix was stated and `run` the
+    /// samples within the unit, which together place the coefficient on its
     /// ramp. Written in the decoder's own widths and shifts rather than in the
     /// obvious ones: the drift is folded down by eighteen bits *before* it is
     /// scaled by the sample index, and reproducing that loss is the difference
     /// between a stream that decodes and one that decodes to something else.
-    #[inline]
-    fn correction(&self, frame: &[i32], unit: usize, sample: usize, frames: usize) -> i64 {
-        let mut accumulator = 0i64;
-        let mut drift = 0i64;
-        for (source, coefficient) in self.coefficients.iter().enumerate() {
+    fn take_off<P: AsRef<[i32]> + AsMut<[i32]>>(
+        &self,
+        planes: &mut [P],
+        unit: usize,
+        run: std::ops::Range<usize>,
+        frames: usize,
+    ) {
+        if self.dest >= planes.len() {
+            return;
+        }
+        let mut sums = [0i64; crate::format::MAX_BLOCK];
+        let mut drifts = [0i64; crate::format::MAX_BLOCK];
+        let (sums, drifts) = (&mut sums[..run.len()], &mut drifts[..run.len()]);
+        let mut moves = false;
+        let add = |sums: &mut [i64], samples: &[i32], by: i64| match i32::try_from(by) {
+            Ok(by) => products::accumulate(sums, samples, by),
+            Err(_) => {
+                for (sum, &sample) in sums.iter_mut().zip(samples) {
+                    *sum += by * i64::from(sample);
+                }
+            }
+        };
+        for (source, (plane, coefficient)) in planes.iter().zip(&self.coefficients).enumerate() {
             // A source with no coefficient is not in the stream at all — the
             // mask names the non-zero ones and the steps follow the mask — so
             // whatever `delta` says of it, the decoder applies nothing, and
@@ -257,21 +278,24 @@ impl Primitive {
             if source == self.dest || *coefficient == 0 {
                 continue;
             }
-            let delta = self.delta[source];
-            let value = i64::from(frame.get(source).copied().unwrap_or(0));
-            let carried = i64::from(*coefficient) + unit as i64 * i64::from(delta);
-            accumulator += (carried << SCALE) * value;
+            let samples = &plane.as_ref()[run.clone()];
+            let delta = i64::from(self.delta[source]);
+            let carried = i64::from(*coefficient) + unit as i64 * delta;
+            add(sums, samples, carried << SCALE);
             if delta != 0 {
-                drift += (i64::from(delta) << SCALE) * value;
+                moves = true;
+                add(drifts, samples, delta << SCALE);
             }
         }
-        if drift != 0 {
+        if moves {
             // The decoder's own reciprocal, integer-divided, then shifted up by
             // two — not a division by the frame count.
             let reciprocal = (1i64 << 16) / frames.max(1) as i64;
-            accumulator += (drift >> ACCUMULATOR) * sample as i64 * (reciprocal << 2);
+            for ((sum, drift), sample) in sums.iter_mut().zip(drifts).zip(run.clone()) {
+                *sum += (*drift >> ACCUMULATOR) * sample as i64 * (reciprocal << 2);
+            }
         }
-        accumulator >> ACCUMULATOR
+        products::settle(&mut planes[self.dest].as_mut()[run], sums, ACCUMULATOR);
     }
 
     /// The bits this matrix costs to describe in a given substream.
@@ -316,17 +340,13 @@ pub fn apply_inverse<P: AsRef<[i32]> + AsMut<[i32]>>(
     frames: usize,
     unit: usize,
 ) {
-    let mut frame_buffer = [0i32; MAX_SOURCES];
-    for frame in 0..frames {
-        for (slot, plane) in frame_buffer.iter_mut().zip(planes.iter()) {
-            *slot = plane.as_ref()[frame];
-        }
+    // No sample's matrixing reads another sample, so each matrix goes over a
+    // run of them before the next does.
+    const RUN: usize = crate::format::MAX_BLOCK;
+    for from in (0..frames).step_by(RUN) {
+        let to = frames.min(from + RUN);
         for matrix in matrices.iter().rev() {
-            let correction = matrix.correction(&frame_buffer, unit, frame, frames);
-            frame_buffer[matrix.dest] -= correction as i32;
-        }
-        for (plane, value) in planes.iter_mut().zip(&frame_buffer) {
-            plane.as_mut()[frame] = *value;
+            matrix.take_off(planes, unit, from..to, frames);
         }
     }
 }
@@ -344,6 +364,10 @@ pub fn best_weight(target: &[i32], source: &[i32], frac_bits: u32) -> Option<i32
         cross += i128::from(*a) * i128::from(*b);
         energy += i128::from(*b) * i128::from(*b);
     }
+    weight_of(cross, energy, frac_bits)
+}
+
+fn weight_of(cross: i128, energy: i128, frac_bits: u32) -> Option<i32> {
     if energy == 0 {
         return None;
     }
@@ -456,6 +480,20 @@ pub(crate) fn fit_system(target: &[i32], sources: &[&[i32]]) -> Normal {
     Normal { normal, cross }
 }
 impl Normal {
+    /// The system the target `dest` and `sources` make, of sums of products
+    /// taken already.
+    pub(crate) fn picked(sums: &[Vec<f64>], dest: usize, sources: &[usize]) -> Self {
+        let mut normal = [[0.0; MAX_FIT_SOURCES]; MAX_FIT_SOURCES];
+        let mut cross = [0.0; MAX_FIT_SOURCES];
+        for (row, &source) in sources.iter().enumerate() {
+            for (slot, &other) in normal[row].iter_mut().zip(sources) {
+                *slot = sums[source][other];
+            }
+            cross[row] = sums[source][dest];
+        }
+        Self { normal, cross }
+    }
+
     pub(crate) fn weights(self, n: usize, frac_bits: u32) -> Option<Vec<i32>> {
         let Normal {
             mut normal,
@@ -481,6 +519,97 @@ impl Normal {
         }
         // A matrix all of whose weights round to nothing is not a matrix.
         out.iter().any(|w| *w != 0).then_some(out)
+    }
+}
+
+/// Every fit of a channel against the first, the first two and the first
+/// three of its sources, over an interval and over the pieces it is cut in.
+///
+/// The sums of a passage are those of its pieces, and the sums of fewer
+/// sources are some of those of more, so one pass over the samples has them
+/// all — where nothing rounds, which is almost everywhere: see
+/// [`products`]. Where something would, each fit goes over its own samples.
+pub(crate) struct Fits<'a, const PIECES: usize> {
+    target: &'a [i32],
+    sources: &'a [&'a [i32]],
+    /// Samples a piece.
+    piece: usize,
+    sums: Option<(Moments, [Moments; PIECES])>,
+    /// Where there are none, the whole interval's, taken in order.
+    system: Option<Normal>,
+}
+
+impl<'a, const PIECES: usize> Fits<'a, PIECES> {
+    /// The pieces are of `piece` samples from the start on, which may leave a
+    /// rest; none is of any where there are to be none.
+    pub(crate) fn new(target: &'a [i32], sources: &'a [&'a [i32]], piece: usize) -> Self {
+        let over = |range: std::ops::Range<usize>| {
+            let mut channels: [&[i32]; MAX_FIT_SOURCES + 1] = [&[]; MAX_FIT_SOURCES + 1];
+            channels[0] = &target[range.clone()];
+            for (slot, source) in channels[1..].iter_mut().zip(sources) {
+                *slot = &source[range.clone()];
+            }
+            Moments::of(&channels[..=sources.len()])
+        };
+        let pieces: [Moments; PIECES] = std::array::from_fn(|index| {
+            if piece == 0 {
+                Moments::default()
+            } else {
+                over(index * piece..(index + 1) * piece)
+            }
+        });
+        let mut whole = over(PIECES * piece..target.len());
+        for piece in &pieces {
+            whole.add(piece);
+        }
+        let exact = whole.exact();
+        Self {
+            target,
+            sources,
+            piece,
+            sums: exact.then_some((whole, pieces)),
+            system: (!exact && sources.len() > 1).then(|| fit_system(target, sources)),
+        }
+    }
+
+    /// The weights of the first `count` sources over the whole interval.
+    pub(crate) fn whole(&self, count: usize) -> Option<Vec<i32>> {
+        match (&self.sums, self.system) {
+            (Some((whole, _)), _) => Self::weights(whole, count),
+            (None, Some(system)) if count > 1 => system.weights(count, FRACTION),
+            _ => Self::fit(self.target, &self.sources[..count]),
+        }
+    }
+
+    /// And over one piece of it.
+    pub(crate) fn piece(&self, index: usize, count: usize) -> Option<Vec<i32>> {
+        match &self.sums {
+            Some((_, pieces)) => Self::weights(&pieces[index], count),
+            None => {
+                let range = index * self.piece..(index + 1) * self.piece;
+                let mut sources: [&[i32]; MAX_FIT_SOURCES] = [&[]; MAX_FIT_SOURCES];
+                for (slot, source) in sources.iter_mut().zip(self.sources) {
+                    *slot = &source[range.clone()];
+                }
+                Self::fit(&self.target[range], &sources[..count])
+            }
+        }
+    }
+
+    fn weights(sums: &Moments, count: usize) -> Option<Vec<i32>> {
+        let (normal, cross) = (sums.normal(), sums.cross());
+        if count == 1 {
+            // Exact, so the integers they are.
+            return weight_of(cross[0] as i128, normal[0][0] as i128, FRACTION).map(|w| vec![w]);
+        }
+        Normal { normal, cross }.weights(count, FRACTION)
+    }
+
+    fn fit(target: &[i32], sources: &[&[i32]]) -> Option<Vec<i32>> {
+        match *sources {
+            [source] => best_weight(target, source, FRACTION).map(|w| vec![w]),
+            _ => best_weights(target, sources, FRACTION),
+        }
     }
 }
 
@@ -837,6 +966,163 @@ mod tests {
         // Correlated, but not identical.
         let right: Vec<i32> = left.iter().map(|l| l / 2 + next() / 8).collect();
         vec![left, right]
+    }
+
+    /// One sample's correction as the decoder works it out, and as this file
+    /// did before its matrices went over runs of samples.
+    fn correction(
+        matrix: &Primitive,
+        frame: &[i32],
+        unit: usize,
+        sample: usize,
+        frames: usize,
+    ) -> i64 {
+        let mut accumulator = 0i64;
+        let mut drift = 0i64;
+        for (source, coefficient) in matrix.coefficients.iter().enumerate() {
+            if source == matrix.dest || *coefficient == 0 {
+                continue;
+            }
+            let delta = matrix.delta[source];
+            let value = i64::from(frame.get(source).copied().unwrap_or(0));
+            let carried = i64::from(*coefficient) + unit as i64 * i64::from(delta);
+            accumulator += (carried << SCALE) * value;
+            if delta != 0 {
+                drift += (i64::from(delta) << SCALE) * value;
+            }
+        }
+        if drift != 0 {
+            let reciprocal = (1i64 << 16) / frames.max(1) as i64;
+            accumulator += (drift >> ACCUMULATOR) * sample as i64 * (reciprocal << 2);
+        }
+        accumulator >> ACCUMULATOR
+    }
+
+    /// A run of samples at a time, a sequence of matrices leaves what it
+    /// leaves a sample at a time: still and moving, with coefficients past
+    /// the wire's narrowest field, over several lengths of unit.
+    #[test]
+    fn matrices_over_runs_leave_what_they_leave_a_sample_at_a_time() {
+        let mut state = 0x6d61_7472_6978_6573u64;
+        let mut below = |n: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as i64
+        };
+        for case in 0..200 {
+            let channels = [1, 2, 6, 16][case % 4];
+            let frames = [1, 40, 80, 160, 400][case % 5];
+            let unit = below(128) as usize;
+            let mut fast: Vec<Vec<i32>> = (0..channels)
+                .map(|_| {
+                    (0..frames)
+                        .map(|_| (below(1 << 24) - (1 << 23)) as i32)
+                        .collect()
+                })
+                .collect();
+            let mut slow = fast.clone();
+            let matrices: Vec<Primitive> = (0..1 + case % 7)
+                .map(|_| {
+                    let mut coefficients = [0; MAX_SOURCES];
+                    let mut delta = [0; MAX_SOURCES];
+                    for source in 0..MAX_SOURCES {
+                        if below(3) == 0 {
+                            coefficients[source] = (below(1 << 16) - (1 << 15)) as i32;
+                        }
+                        if case % 2 == 0 && below(3) == 0 {
+                            delta[source] = (below(1 << 9) - (1 << 8)) as i32;
+                        }
+                    }
+                    // Sources sixteen strong add up to far more than a
+                    // sample; the few of a real matrix do not.
+                    for source in 3..MAX_SOURCES {
+                        coefficients[source] /= 64;
+                        delta[source] /= 64;
+                    }
+                    Primitive {
+                        dest: below(channels as i64) as usize,
+                        coefficients,
+                        frac_bits: FRACTION,
+                        delta,
+                        shift: 0,
+                    }
+                })
+                .collect();
+            // Loud matrices in a row run past the word, which neither way of
+            // applying them is for.
+            let quiet = 6 + 2 * matrices.len() as u32;
+            for plane in fast.iter_mut().chain(&mut slow) {
+                plane.iter_mut().for_each(|sample| *sample >>= quiet);
+            }
+            apply_inverse(&matrices, &mut fast, frames, unit);
+            for frame in 0..frames {
+                let mut buffer = [0i32; MAX_SOURCES];
+                for (slot, plane) in buffer.iter_mut().zip(&slow) {
+                    *slot = plane[frame];
+                }
+                for matrix in matrices.iter().rev() {
+                    buffer[matrix.dest] -= correction(matrix, &buffer, unit, frame, frames) as i32;
+                }
+                for (plane, value) in slow.iter_mut().zip(&buffer) {
+                    plane[frame] = *value;
+                }
+            }
+            assert_eq!(fast, slow, "case {case}");
+        }
+    }
+
+    /// Fits read from one pass's sums are the fits each made of its own
+    /// samples, whole and in pieces, quiet and too loud to be exact.
+    #[test]
+    fn fits_from_shared_sums_are_the_fits_made_one_at_a_time() {
+        let (mut shared, mut alone) = (0, 0);
+        for frames in [512, 5120, 5127] {
+            for loud in [1, 16, 512] {
+                let [a, b]: [Vec<_>; 2] = pair(0x1234_5678, frames).try_into().unwrap();
+                let [c, d]: [Vec<_>; 2] = pair(0xabcd_5678, frames).try_into().unwrap();
+                let scale = |x: &[i32]| x.iter().map(|v| v * loud).collect::<Vec<_>>();
+                let mix = |x: &[i32], y: &[i32]| -> Vec<i32> {
+                    x.iter().zip(y).map(|(x, y)| x / 2 - y / 3).collect()
+                };
+                let silent = vec![0; frames];
+                let target = scale(&mix(&a, &c));
+                let (a, b, c, d) = (scale(&a), scale(&b), scale(&c), scale(&d));
+                for sources in [
+                    &[&a[..], &c[..], &b[..]][..],
+                    &[&c[..], &c[..], &a[..]],
+                    &[&silent[..], &d[..]],
+                    &[&d[..]],
+                ] {
+                    let piece = frames / 4;
+                    let fits = Fits::<4>::new(&target, sources, piece);
+                    let none = Fits::<4>::new(&target, sources, 0);
+                    if fits.sums.is_some() {
+                        shared += 1;
+                    } else {
+                        alone += 1;
+                    }
+                    for count in 1..=sources.len() {
+                        let fit = |range: std::ops::Range<usize>| {
+                            let windows: Vec<&[i32]> =
+                                sources[..count].iter().map(|s| &s[range.clone()]).collect();
+                            if count == 1 {
+                                best_weight(&target[range], windows[0], FRACTION).map(|w| vec![w])
+                            } else {
+                                best_weights(&target[range], &windows, FRACTION)
+                            }
+                        };
+                        assert_eq!(fits.whole(count), fit(0..frames));
+                        assert_eq!(none.whole(count), fit(0..frames));
+                        for index in 0..4 {
+                            let range = index * piece..(index + 1) * piece;
+                            assert_eq!(fits.piece(index, count), fit(range));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shared > 5 && alone > 5, "{shared} {alone}");
     }
 
     #[test]

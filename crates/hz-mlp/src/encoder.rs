@@ -7,6 +7,7 @@ use crate::format::{Coded, Config, DynamicRange, Unsupported};
 use crate::frame::{self, Block, Unit};
 use crate::hierarchy::Dependents;
 use crate::matrix::{self, Primitive};
+use crate::products::{self, Ranked};
 
 /// The end-of-stream marker, which is also how a final short unit says how
 /// many of its samples are padding.
@@ -2001,35 +2002,35 @@ impl Encoder {
         let this = &*self;
         let interval = &this.prepared;
         let frames = this.coded.frame_size;
-        // Every destination sees the same held interval. Share the
-        // strided channels and each channel's energy across all rankings.
+        // Every destination sees the same held interval. Share the strided
+        // channels and their products across all rankings.
         debug_assert!(interval.iter().all(|ch| ch.len() == interval[0].len()));
         let stride = (interval[0].len() / RANK_SAMPLES).max(1);
-        let strided: Vec<Vec<i32>> = interval
-            .iter()
-            .map(|channel| channel.iter().step_by(stride).copied().collect())
-            .collect();
-        let energies: Vec<f64> = strided
-            .iter()
-            .map(|channel| channel.iter().map(|&v| f64::from(v) * f64::from(v)).sum())
-            .collect();
+        let ranked = Ranked::new(interval, stride);
         let body = |dest: usize, into: &mut Vec<Candidate>| -> Judged {
             let (available, aimable) = bounds[dest];
             into.clear();
-            let sources = Self::best_partners(&strided, &energies, dest, available);
+            let sources = Self::best_partners(&ranked, dest, available);
+            if sources.is_empty() {
+                return Judged::default();
+            }
             let target = &interval[dest];
             let windows: Vec<&[i32]> = sources.iter().map(|&i| interval[i].as_slice()).collect();
-            let system = (windows.len() > 1).then(|| matrix::fit_system(target, &windows));
+            // Too short an interval has no line to put through its pieces.
+            let aimable =
+                aimable && units >= MATRIX_SEGMENTS * 2 && target.len() >= MATRIX_SEGMENTS * frames;
+            let piece = if aimable {
+                units / MATRIX_SEGMENTS * frames
+            } else {
+                0
+            };
+            let fits = matrix::Fits::<MATRIX_SEGMENTS>::new(target, &windows, piece);
             for count in 1..=sources.len() {
-                let windows = &windows[..count];
-                let weights = if count == 1 {
-                    matrix::best_weight(target, windows[0], matrix::FRACTION).map(|w| vec![w])
-                } else {
-                    system.unwrap().weights(count, matrix::FRACTION)
+                let Some(weights) = fits.whole(count) else {
+                    continue;
                 };
-                let Some(weights) = weights else { continue };
                 let (weights, steps) = if aimable {
-                    Self::line_through(frames, target, windows, &weights, units)
+                    Self::line_through(&fits, &weights, units)
                 } else {
                     let steps = vec![0i32; weights.len()];
                     (weights, steps)
@@ -2088,28 +2089,15 @@ impl Encoder {
     /// Falls back to the whole-interval weight, standing still, when a segment
     /// cannot be fitted or the line says the weight is not moving.
     fn line_through(
-        frames: usize,
-        target: &[i32],
-        windows: &[&[i32]],
+        fits: &matrix::Fits<MATRIX_SEGMENTS>,
         whole: &[i32],
         units: usize,
     ) -> (Vec<i32>, Vec<i32>) {
         let still = vec![0i32; whole.len()];
-        if units < MATRIX_SEGMENTS * 2 || target.len() < MATRIX_SEGMENTS * frames {
-            return (whole.to_vec(), still);
-        }
         let per_segment = units / MATRIX_SEGMENTS;
         let mut fitted: Vec<Vec<i32>> = Vec::with_capacity(MATRIX_SEGMENTS);
         for segment in 0..MATRIX_SEGMENTS {
-            let from = segment * per_segment * frames;
-            let to = from + per_segment * frames;
-            let slices: Vec<&[i32]> = windows.iter().map(|w| &w[from..to]).collect();
-            let piece = if slices.len() == 1 {
-                matrix::best_weight(&target[from..to], slices[0], matrix::FRACTION).map(|w| vec![w])
-            } else {
-                matrix::best_weights(&target[from..to], &slices, matrix::FRACTION)
-            };
-            match piece {
+            match fits.piece(segment, whole.len()) {
                 Some(piece) => fitted.push(piece),
                 None => return (whole.to_vec(), still),
             }
@@ -2357,9 +2345,7 @@ impl Encoder {
             let mut over = [false; crate::format::MAX_CHANNELS];
             for ((slot, plane), domain) in over.iter_mut().zip(&planes).zip(&domains).take(channels)
             {
-                *slot = plane
-                    .iter()
-                    .any(|sample| !(-*domain..*domain).contains(sample));
+                *slot = !products::within(plane, *domain);
             }
             over
         };
@@ -2875,68 +2861,42 @@ impl Encoder {
     /// matrix is undone by every substream that codes its destination, and the
     /// first of those is the one `dest` is in, so a source cannot be past that
     /// substream's last channel.
-    fn best_partners(
-        strided: &[Vec<i32>],
-        energies: &[f64],
-        dest: usize,
-        available: usize,
-    ) -> Vec<usize> {
-        let target = &strided[dest];
-        if energies[dest] <= 0.0 {
+    fn best_partners(ranked: &Ranked, dest: usize, available: usize) -> Vec<usize> {
+        if ranked.energy(dest) <= 0.0 {
             return Vec::new();
         }
-        let frames = target.len();
-        let mut left: Vec<f64> = target.iter().copied().map(f64::from).collect();
         let mut chosen: Vec<usize> = Vec::new();
+        // What the fit so far leaves, once there is one.
+        let mut left: Vec<f64> = Vec::new();
+        let mut taken: Vec<i32> = Vec::new();
         while chosen.len() < matrix::MAX_FIT_SOURCES {
             let own = if chosen.is_empty() {
-                energies[dest]
+                ranked.energy(dest)
             } else {
-                left.iter().map(|v| v * v).sum()
+                products::energy(&left)
             };
             if own <= 0.0 {
                 break;
             }
             let mut best = None;
             let mut best_score = 0.0f64;
-            // Rank four independent sources at a time. Every column
-            // keeps its original sample order, including for close ties.
-            for (group, columns) in strided[..=available].chunks(4).enumerate() {
-                let mut dots = [-0.0; 4];
-                match columns {
-                    [a, b, c, d] if columns.iter().all(|v| v.len() == frames) => {
-                        for (i, &sample) in left.iter().enumerate() {
-                            dots[0] += sample * f64::from(a[i]);
-                            dots[1] += sample * f64::from(b[i]);
-                            dots[2] += sample * f64::from(c[i]);
-                            dots[3] += sample * f64::from(d[i]);
-                        }
-                    }
-                    _ => {
-                        for (dot, col) in dots.iter_mut().zip(columns) {
-                            *dot = left.iter().zip(col).map(|(a, b)| a * f64::from(*b)).sum();
-                        }
-                    }
+            for source in 0..=available {
+                let theirs = ranked.energy(source);
+                if source == dest || chosen.contains(&source) || theirs <= 0.0 {
+                    continue;
                 }
-                for (j, other) in columns.iter().enumerate() {
-                    let source = group * 4 + j;
-                    let theirs = energies[source];
-                    if source == dest
-                        || chosen.contains(&source)
-                        || other.len() != frames
-                        || theirs <= 0.0
-                    {
-                        continue;
-                    }
-                    let together = dots[j];
-                    // The share of what is left that this source explains, which
-                    // is the correlation squared and needs no square root to
-                    // compare.
-                    let score = together * together / (own * theirs);
-                    if score > best_score {
-                        best_score = score;
-                        best = Some(source);
-                    }
+                let together = if chosen.is_empty() {
+                    ranked.sums[dest][source]
+                } else {
+                    products::dot(&left, &ranked.columns[source], [own, theirs])
+                };
+                // The share of what is left that this source explains, which
+                // is the correlation squared and needs no square root to
+                // compare.
+                let score = together * together / (own * theirs);
+                if score > best_score {
+                    best_score = score;
+                    best = Some(source);
                 }
             }
             let Some(source) = best else { break };
@@ -2946,11 +2906,8 @@ impl Encoder {
             // judged on. In the decoder's arithmetic — one accumulator for
             // every source and one shift at the end — because that is the
             // signal the coding would actually see.
-            let windows: Vec<&[i32]> = chosen
-                .iter()
-                .map(|source| strided[*source].as_slice())
-                .collect();
-            let Some(weights) = matrix::best_weights(target, &windows, matrix::FRACTION) else {
+            let system = matrix::Normal::picked(&ranked.sums, dest, &chosen);
+            let Some(weights) = system.weights(chosen.len(), matrix::FRACTION) else {
                 chosen.pop();
                 break;
             };
@@ -2959,22 +2916,13 @@ impl Encoder {
             if chosen.len() == matrix::MAX_FIT_SOURCES {
                 break;
             }
-            // Only the first two fits feed another ranking.
-            const _: () = assert!(matrix::MAX_FIT_SOURCES == 3);
-            let weight = i64::from(weights[0]);
-            let first = windows[0];
-            if windows.len() == 1 {
-                for ((slot, &x), &t) in left.iter_mut().zip(first).zip(target) {
-                    *slot = f64::from(t - ((weight * i64::from(x)) >> matrix::FRACTION) as i32);
-                }
-            } else {
-                let second = i64::from(weights[1]);
-                for (((slot, &x), &y), &t) in left.iter_mut().zip(first).zip(windows[1]).zip(target)
-                {
-                    let sum = weight * i64::from(x) + second * i64::from(y);
-                    *slot = f64::from(t - (sum >> matrix::FRACTION) as i32);
-                }
-            }
+            let windows: Vec<&[i32]> = chosen
+                .iter()
+                .map(|source| ranked.samples[*source].as_slice())
+                .collect();
+            products::take_off(&ranked.samples[dest], &windows, &weights, &mut taken);
+            left.clear();
+            left.extend(taken.iter().copied().map(f64::from));
         }
         chosen
     }
@@ -3051,41 +2999,17 @@ impl Encoder {
                 continue;
             };
 
-            // The decoder accumulates every source at the matrix
-            // accumulator's own scale and shifts once at the end, so the
-            // inverse has to as well: shifting each term on its own rounds
-            // differently and the stream decodes to something else.
-            // Specialize the three fixed-size products. A whole sample's
-            // accumulator is shifted once after its final source.
-            fn project<const N: usize>(
-                target: &[i32],
-                planes: &[Vec<i32>],
-                sources: &[usize],
-                weights: &[i32],
-                out: &mut Vec<i32>,
-            ) {
-                let input: [&[i32]; N] =
-                    std::array::from_fn(|i| &planes[sources[i]][..target.len()]);
-                let weight: [i64; N] = std::array::from_fn(|i| i64::from(weights[i]));
-                out.clear();
-                out.extend(target.iter().enumerate().map(|(i, &t)| {
-                    let mut sum = 0i64;
-                    for k in 0..N {
-                        sum += i64::from(input[k][i]) * weight[k];
-                    }
-                    t - (sum >> matrix::FRACTION) as i32
-                }));
-            }
-            let target = &self.prepared[dest];
-            let Candidate {
-                sources, weights, ..
-            } = suggested;
-            match sources.len() {
-                1 => project::<1>(target, &self.prepared, sources, weights, &mut matrixed),
-                2 => project::<2>(target, &self.prepared, sources, weights, &mut matrixed),
-                3 => project::<3>(target, &self.prepared, sources, weights, &mut matrixed),
-                _ => unreachable!(),
-            }
+            let windows: Vec<&[i32]> = suggested
+                .sources
+                .iter()
+                .map(|&source| self.prepared[source].as_slice())
+                .collect();
+            products::take_off(
+                &self.prepared[dest],
+                &windows,
+                &suggested.weights,
+                &mut matrixed,
+            );
 
             // 🔴 And what it leaves has to fit the domain the decoder
             // reconstructs it in — see `domain_of`. A decoder rebuilds the
@@ -3102,10 +3026,7 @@ impl Encoder {
             // these were refused — three candidates turned away and seven
             // decided matrices dropped over its first thirty-one minutes, for
             // a stream two kilobytes smaller.
-            if matrixed
-                .iter()
-                .any(|sample| !(-domain..domain).contains(sample))
-            {
+            if !products::within(&matrixed, domain) {
                 if std::env::var_os("HZ_DOMAIN").is_some() {
                     let worst = matrixed.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
                     let count = matrixed
@@ -6567,6 +6488,145 @@ mod front_tests {
             seen.len() >= 3,
             "the trials should not all agree, or this proves little: {seen:?}"
         );
+    }
+
+    /// `Encoder::best_partners` as it was, a pass over the samples to every
+    /// four sources it ranks: its code verbatim, its comments left out.
+    fn best_partners_as_it_was(
+        strided: &[Vec<i32>],
+        energies: &[f64],
+        dest: usize,
+        available: usize,
+    ) -> Vec<usize> {
+        let target = &strided[dest];
+        if energies[dest] <= 0.0 {
+            return Vec::new();
+        }
+        let frames = target.len();
+        let mut left: Vec<f64> = target.iter().copied().map(f64::from).collect();
+        let mut chosen: Vec<usize> = Vec::new();
+        while chosen.len() < matrix::MAX_FIT_SOURCES {
+            let own = if chosen.is_empty() {
+                energies[dest]
+            } else {
+                left.iter().map(|v| v * v).sum()
+            };
+            if own <= 0.0 {
+                break;
+            }
+            let mut best = None;
+            let mut best_score = 0.0f64;
+            for (group, columns) in strided[..=available].chunks(4).enumerate() {
+                let mut dots = [-0.0; 4];
+                match columns {
+                    [a, b, c, d] if columns.iter().all(|v| v.len() == frames) => {
+                        for (i, &sample) in left.iter().enumerate() {
+                            dots[0] += sample * f64::from(a[i]);
+                            dots[1] += sample * f64::from(b[i]);
+                            dots[2] += sample * f64::from(c[i]);
+                            dots[3] += sample * f64::from(d[i]);
+                        }
+                    }
+                    _ => {
+                        for (dot, col) in dots.iter_mut().zip(columns) {
+                            *dot = left.iter().zip(col).map(|(a, b)| a * f64::from(*b)).sum();
+                        }
+                    }
+                }
+                for (j, other) in columns.iter().enumerate() {
+                    let source = group * 4 + j;
+                    let theirs = energies[source];
+                    if source == dest
+                        || chosen.contains(&source)
+                        || other.len() != frames
+                        || theirs <= 0.0
+                    {
+                        continue;
+                    }
+                    let together = dots[j];
+                    let score = together * together / (own * theirs);
+                    if score > best_score {
+                        best_score = score;
+                        best = Some(source);
+                    }
+                }
+            }
+            let Some(source) = best else { break };
+            chosen.push(source);
+            let windows: Vec<&[i32]> = chosen
+                .iter()
+                .map(|source| strided[*source].as_slice())
+                .collect();
+            let Some(weights) = matrix::best_weights(target, &windows, matrix::FRACTION) else {
+                chosen.pop();
+                break;
+            };
+            if chosen.len() == matrix::MAX_FIT_SOURCES {
+                break;
+            }
+            const _: () = assert!(matrix::MAX_FIT_SOURCES == 3);
+            let weight = i64::from(weights[0]);
+            let first = windows[0];
+            if windows.len() == 1 {
+                for ((slot, &x), &t) in left.iter_mut().zip(first).zip(target) {
+                    *slot = f64::from(t - ((weight * i64::from(x)) >> matrix::FRACTION) as i32);
+                }
+            } else {
+                let second = i64::from(weights[1]);
+                for (((slot, &x), &y), &t) in left.iter_mut().zip(first).zip(windows[1]).zip(target)
+                {
+                    let sum = weight * i64::from(x) + second * i64::from(y);
+                    *slot = f64::from(t - (sum >> matrix::FRACTION) as i32);
+                }
+            }
+        }
+        chosen
+    }
+
+    /// The partners read from products shared between the destinations are the
+    /// ones each destination's own passes picked, loud channels included.
+    #[test]
+    fn partners_are_picked_from_shared_products_as_from_their_own() {
+        let mut noise = Noise(0x7061_7274_6e65_7273);
+        let mut seen = std::collections::BTreeSet::new();
+        for case in 0..60 {
+            let channels = [2, 5, 12, 16][case % 4];
+            let len = [80, 640, 5120][case % 3];
+            // The last of these are past where a double rounds nothing.
+            let bits = [8, 16, 20, 24][case / 4 % 4];
+            let base: Vec<Vec<i32>> = (0..3)
+                .map(|_| (0..len).map(|_| noise.sample(bits, 0)).collect())
+                .collect();
+            let interval: Vec<Vec<i32>> = (0..channels)
+                .map(|channel| {
+                    let mix: [i64; 3] = std::array::from_fn(|_| noise.below(5) as i64 - 2);
+                    let own = noise.below(3) as i64;
+                    let silent = noise.below(6) == 0;
+                    (0..len)
+                        .map(|at| {
+                            let shared: i64 = (0..3).map(|k| mix[k] * i64::from(base[k][at])).sum();
+                            let alone = own * i64::from(noise.sample(bits, 0));
+                            let value = (shared + alone) / (4 + channel as i64 % 3);
+                            if silent { 0 } else { value as i32 }
+                        })
+                        .collect()
+                })
+                .collect();
+            let ranked = Ranked::new(&interval, 1);
+            let energies: Vec<f64> = interval
+                .iter()
+                .map(|channel| channel.iter().map(|&v| f64::from(v) * f64::from(v)).sum())
+                .collect();
+            for dest in 0..channels {
+                for available in [dest, channels - 1] {
+                    let shared = Encoder::best_partners(&ranked, dest, available);
+                    let own = best_partners_as_it_was(&interval, &energies, dest, available);
+                    assert_eq!(shared, own, "case {case}, {dest} of {channels}");
+                    seen.insert(shared.len());
+                }
+            }
+        }
+        assert_eq!(seen.len(), 4, "every number of partners: {seen:?}");
     }
 
     /// `Encoder::judge_matrix` as it was, reading a destination's candidates

@@ -32,6 +32,7 @@ pub mod lpc;
 pub mod matrix;
 mod model;
 mod paths;
+mod products;
 pub mod protection;
 mod rate;
 pub mod reader;
