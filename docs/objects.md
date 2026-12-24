@@ -63,7 +63,7 @@ flags are z, y, x in the order they are sent. The specification numbers them
 without saying which goes first; the content description is numbered the same
 way, and real streams have its highest, the bed, in the last bit.
 
-No command writes it yet.
+Only [`--curves`](curves.md) writes it.
 
 ## Two kinds of memory, carried differently
 

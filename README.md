@@ -155,6 +155,11 @@ presentation of a master set to convert (default 0). Two things a master set
 says have no place in ADM and are reported when they are dropped: its language,
 and its frame rate, since ADM times are absolute.
 
+`--curves` draws the objects' movements as the curves they were before a
+payload's coarse grid cut them into steps, in either direction. It is off
+unless asked for, and does nothing to an object that never was rounded; see
+[docs/curves.md](docs/curves.md).
+
 ### `encode`
 
 ```bash
@@ -198,6 +203,7 @@ elements, at the default depth and with no signing key configured:
 | `--loudness <RULE>` | `flat` | How a block's power is weighed before it steers the fold: `flat`, the plain power a meter reads; `kweighted`, through the K filter of BS.1770; or `perceptual`, what each object adds to the loudness of the scene, band by band, with what is near it masking it. Flat is what every measurement in `docs/clustering.md` was made under, and the perceptual rule did not beat it on the metric; it is there to be listened to, at about a third more encoding time. Only means anything with `--cluster` |
 | `--presentations` | off | Make the stream carry real folds: a decoder stopping after any substream is handed a 2.0, a 5.1 or a 7.1 rather than the leading elements. A full decode is unchanged and still lossless. Off by default because it cannot always be done — the cascade that builds the hierarchy amplifies what it is given and the codec's domain is twenty-four bits, so a programme mixed near full scale is written without one, and the summary says so |
 | `--drc <MODE>` | `measured` | The dynamic range word each presentation states: `measured`, a gain in decibels, or `off`. Metadata only; a decoder asked for full range ignores it and the samples are unchanged |
+| `--curves` | off | Draw the objects' movements as the curves they were before a payload's coarse grid cut them into steps, and state every position five times more finely, by the extended object element; a decoder that does not know it plays the nearest step. See [docs/curves.md](docs/curves.md) |
 | `--fast` | off | Search less hard: one second-filter design, decided at every other restart. About a quarter off the time of an encode for a fraction of a per cent of stream |
 | `--thorough` | off | Search harder: each channel's filters chosen over a whole restart interval at once, not block by block. A little over one per cent off the stream for two and a half times the processor time; the same samples decoded. |
 | `--frames <N>` | | Stop after this many frames of audio |
@@ -306,7 +312,9 @@ IAMF stream, which FFmpeg puts in MP4 with the line in
 became, the loudness and peaks on both layouts, and any sample the render
 clipped.
 
-The options, what each mode was checked against and what is not done are in
+`--curves` draws the objects' movements as the curves they were before a
+payload's grid cut them into steps ([docs/curves.md](docs/curves.md)). The
+options, what each mode was checked against and what is not done are in
 [docs/iamf.md](docs/iamf.md).
 
 To look at what was written:
@@ -331,7 +339,8 @@ the way the TrueHD presentations fold, and codes it as an AC-3 elementary
 stream at `--bitrate` (32 to 640 kb/s), stating `--dialnorm`. The summary
 reports the loudness measured on the render beside it. The encoder, how it
 compares with FFmpeg's and what it does not do yet are in
-[docs/ac3.md](docs/ac3.md).
+[docs/ac3.md](docs/ac3.md). `--curves` does what it does for `encode`, finer
+positions included with `--joc`.
 
 ### `dts`
 

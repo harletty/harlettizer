@@ -18,10 +18,12 @@ use hz_ac3::{ChannelMode, DELAY, Encoder, FRAME_SAMPLES};
 use hz_analysis::loudness::{ChannelWeight, Meter};
 use hz_core::{Error, Result};
 use hz_io::container::SampleFormat;
+use hz_meta::oamd::Precision;
+use hz_programme::cadence::{SPAN, short_ramps};
 use hz_programme::follow::Following;
 use hz_programme::progress::Progress;
 use hz_programme::source::Source;
-use hz_programme::{Part, parts_of};
+use hz_programme::{Part, curve_parts, parts_of};
 use hz_render::fold::{FoldMode, presentation_matrix};
 use hz_render::{Keyframe, Layout, Mixdown};
 use std::io::Write;
@@ -45,6 +47,10 @@ pub struct Config {
     pub eac3: bool,
     /// With `eac3` and 5.1, carry the objects by joint object coding.
     pub joc: bool,
+    /// Redraw the movements the payload's grid cut into steps — see
+    /// [`hz_programme::curve`] — and with `joc` state every position to a
+    /// fifth of a step.
+    pub curves: bool,
     pub progress: bool,
 }
 
@@ -155,7 +161,14 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
     // Every track to a source of the mixdown, as `iamf` routes them.
     let mut following = Following::new(Mixdown::new(&rendered)?);
     let (mut routed, mut placed, mut objects, mut dropped) = (0usize, 0, 0, 0);
-    for part in parts_of(path, &source)? {
+    let mut parts = parts_of(path, &source)?;
+    let mut redrawn = vec![false; parts.len()];
+    if config.curves {
+        let (done, which) = curve_parts(&mut parts, sample_rate);
+        eprintln!("note: {done}");
+        redrawn = which;
+    }
+    for (part, redrawn) in parts.into_iter().zip(redrawn) {
         match part {
             Part::Lfe { channel } => {
                 following
@@ -191,7 +204,12 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
                 }
             }
             Part::Object { channel, keyframes } => {
-                following.object(channel, &keyframes);
+                if redrawn {
+                    let short = short_ramps(&keyframes, SPAN, source.frames());
+                    following.object(channel, &short);
+                } else {
+                    following.object(channel, &keyframes);
+                }
                 elements.push(crate::joc::Element::object(channel, keyframes));
                 objects += 1;
             }
@@ -223,6 +241,11 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
             codec,
             elements,
             master_lfe,
+            if config.curves {
+                Precision::Extended
+            } else {
+                Precision::Standard
+            },
             crate::joc::downmix_type(FoldMode::default()),
             &config.out,
             threads,
@@ -715,6 +738,7 @@ mod tests {
             coupling: true,
             eac3: *eac3,
             joc: *joc,
+            curves: *joc,
             progress: false,
         };
         let ended = encode_on(config, threads).map_err(|e| e.to_string());

@@ -5,10 +5,14 @@
 //! before walking the description's tracks. That half lives here, apart from
 //! what is built from each track, so the container is decided once.
 
+use crate::cadence::{LONGEST, ramps_by_step, ramps_within};
+use crate::curve::PAYLOAD_GRID;
+use crate::part::Redrawn;
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
-use hz_io::adm::model::{AudioChannelFormat, AudioFormatExtended, Position};
+use hz_io::adm::model::{AudioChannelFormat, AudioFormatExtended, JumpPosition, Position};
+use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
 use hz_io::container::caf::CafReader;
 use hz_io::container::mono::MonoSet;
@@ -306,6 +310,90 @@ pub fn keyframes_of(
         });
     }
     out
+}
+
+/// What a description is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// One that renders it, fading an object's gains across a block as
+    /// [`crate::follow`] does: no block may take it far.
+    Renderer,
+    /// One that makes payloads of object metadata of it: no block may take
+    /// longer than one of those can say.
+    Encoder,
+}
+
+/// Draw one object's movements as the curves they were, in its description:
+/// what [`crate::curve_parts`] does to a programme that is to be encoded, for
+/// one that is to be written as a description again.
+///
+/// The long lines a curve is drawn with are cut to what `reader` makes of
+/// them; an update the curve left alone is the source's own.
+///
+/// An object with a block that does not say where it is, or that is out of
+/// order, is left alone. The programme is `frames` long.
+pub fn curve_blocks(
+    channel_format: &mut AudioChannelFormat,
+    sample_rate: u32,
+    frames: u64,
+    reader: Reader,
+    redrawn: &mut Redrawn,
+) {
+    let blocks = &channel_format.blocks;
+    let mut keyframes = keyframes_of(channel_format, sample_rate);
+    let source = keyframes.clone();
+    if source.len() != blocks.len() || !source.is_sorted_by_key(|k| k.sample_pos) {
+        redrawn.of += 1;
+        return;
+    }
+    if !redrawn.curve(&mut keyframes, sample_rate) {
+        return;
+    }
+    let keyframes = match reader {
+        Reader::Renderer => ramps_by_step(&keyframes, &PAYLOAD_GRID, frames),
+        Reader::Encoder => ramps_within(&keyframes, LONGEST, frames),
+    };
+    let end = blocks.last().and_then(|last| {
+        let start = last.rtime.map_or(0, |t| t.to_samples(sample_rate));
+        Some(start.saturating_add(last.duration?.to_samples(sample_rate)))
+    });
+    let prefix = blocks[0]
+        .id
+        .rsplit_once('_')
+        .map_or(blocks[0].id.as_str(), |(prefix, _)| prefix)
+        .to_string();
+    let drawn = keyframes
+        .iter()
+        .enumerate()
+        .map(|(index, keyframe)| {
+            // The block in force there, and the very one where the update is
+            // still the source's own.
+            let after = source.partition_point(|k| k.sample_pos <= keyframe.sample_pos);
+            let here = source.partition_point(|k| k.sample_pos < keyframe.sample_pos);
+            let own = (here..after).find(|&i| source[i] == *keyframe);
+            let mut block = blocks[own.unwrap_or(after.saturating_sub(1))].clone();
+            if own.is_none() {
+                let [x, y, z] = keyframe.position;
+                block.cartesian = Some(true);
+                block.position = Some(Position::Cartesian { x, y, z });
+                block.gain = Some(keyframe.gain);
+                block.rtime = Some(Time::at_sample(keyframe.sample_pos, sample_rate));
+                block.jump_position = Some(JumpPosition {
+                    flag: true,
+                    interpolation_length: (keyframe.ramp_samples > 0)
+                        .then(|| Time::at_sample(u64::from(keyframe.ramp_samples), sample_rate)),
+                });
+            }
+            block.id = format!("{prefix}_{:08X}", index + 1);
+            block.duration = keyframes
+                .get(index + 1)
+                .map(|next| next.sample_pos)
+                .or(end)
+                .map(|end| Time::at_sample(end.saturating_sub(keyframe.sample_pos), sample_rate));
+            block
+        })
+        .collect();
+    channel_format.blocks = drawn;
 }
 
 #[cfg(test)]

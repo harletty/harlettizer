@@ -23,13 +23,14 @@ use hz_analysis::truepeak::TruePeak;
 use hz_core::{Error, Result};
 use hz_iamf::{Codec, Element, Headphones, Loudness, PositionKind, Writer};
 use hz_io::container::SampleFormat;
+use hz_programme::cadence::{SPAN, short_ramps};
 use hz_programme::follow::Following;
 use hz_programme::mix::Mixing;
 use hz_programme::overlay;
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
-use hz_programme::{Part, parts_of};
+use hz_programme::{Part, curve_parts, parts_of};
 use hz_render::{Keyframe, Layout, Mixdown};
 use std::fs::File;
 use std::io::BufWriter;
@@ -66,6 +67,9 @@ pub struct Config {
     /// What a mix does to the elements it makes: the same options, with the
     /// same defaults, as `encode`'s.
     pub mixing: Mixing,
+    /// Redraw the movements the payload's grid cut into steps — see
+    /// [`hz_programme::curve`].
+    pub curves: bool,
 }
 
 /// Samples per channel in one temporal unit for all codecs. At 48 kHz
@@ -474,7 +478,14 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
     // path.
     let mut following = Following::new(Mixdown::new(&layout)?);
     let (mut routed, mut placed, mut objects) = (0usize, 0usize, 0usize);
-    for part in parts_of(path, &source)? {
+    let mut parts = parts_of(path, &source)?;
+    let mut redrawn = vec![false; parts.len()];
+    if config.curves {
+        let (done, which) = curve_parts(&mut parts, source.sample_rate());
+        eprintln!("note: {done}");
+        redrawn = which;
+    }
+    for (part, redrawn) in parts.into_iter().zip(redrawn) {
         match part {
             Part::Lfe { channel } => {
                 following.mixdown().speaker(channel, lfe);
@@ -503,7 +514,12 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
                 }
             }
             Part::Object { channel, keyframes } => {
-                following.object(channel, &keyframes);
+                if redrawn {
+                    let short = short_ramps(&keyframes, SPAN, source.frames());
+                    following.object(channel, &short);
+                } else {
+                    following.object(channel, &keyframes);
+                }
                 objects += 1;
             }
         }
@@ -782,6 +798,7 @@ mod tests {
             voices_to_bed: voices.filter(|&n| n > 0),
             overlaying: overlay::Options::default(),
             mixing: Mixing::default(),
+            curves: voices.is_some(),
         };
         run_on(config, threads).map_err(|e| e.to_string())
     }
@@ -929,6 +946,7 @@ mod tests {
             voices_to_bed: None,
             overlaying: overlay::Options::default(),
             mixing: Mixing::default(),
+            curves: false,
         };
         run_on(config, threads).map_err(|e| e.to_string())
     }

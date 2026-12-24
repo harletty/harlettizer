@@ -59,6 +59,7 @@ use hz_cluster::scene::Source as SceneSource;
 use hz_core::{Error, Result, speakers};
 use hz_iamf::{Animation, Element, PositionBlock, PositionKind, Subblock};
 use hz_io::container::SampleFormat;
+use hz_programme::cadence::{SPAN, short_ramps};
 use hz_programme::fold::{Folder, Member, Mix, Reader};
 use hz_programme::follow::Following;
 use hz_programme::mix::{Mixer, Mixing};
@@ -67,7 +68,7 @@ use hz_programme::path::Path;
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
-use hz_programme::{Part, parts_of};
+use hz_programme::{Part, curve_parts, parts_of};
 use hz_render::{Keyframe, Layout, Mixdown};
 use std::io::Write;
 use std::sync::Arc;
@@ -553,7 +554,14 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
             "floating-point audio; the master formats this reads are integer PCM",
         ));
     }
-    let parts = parts_of(path, &source)?;
+    let mut parts = parts_of(path, &source)?;
+    // Whose path is in long lines now, which only a path is.
+    let mut redrawn = vec![false; parts.len()];
+    if config.curves {
+        let (done, which) = curve_parts(&mut parts, source.sample_rate());
+        eprintln!("note: {done}");
+        redrawn = which;
+    }
     if parts.is_empty() {
         return Err(Error::unsupported(path, "nothing in it to carry"));
     }
@@ -563,8 +571,13 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
             "`--overlay` and `--voices-to-bed` at once; one pans the voices onto the master's \
              elements and the other gives them an element of their own",
         )),
-        (Some(sources), None) => run_overlay(&config, kind, source, parts, sources, threads),
-        (None, voices) => run_plain(&config, kind, source, parts, voices.unwrap_or(0), threads),
+        (Some(sources), None) => {
+            run_overlay(&config, kind, source, parts, &redrawn, sources, threads)
+        }
+        (None, voices) => {
+            let voices = voices.unwrap_or(0);
+            run_plain(&config, kind, source, parts, &redrawn, voices, threads)
+        }
     }
 }
 
@@ -575,6 +588,7 @@ fn run_plain(
     kind: PositionKind,
     source: Source,
     parts: Vec<Part>,
+    redrawn: &[bool],
     voices: usize,
     threads: bool,
 ) -> Result<()> {
@@ -688,7 +702,10 @@ fn run_plain(
         routes: bed.as_ref().map_or_else(Vec::new, |bed| bed.routes.clone()),
         width: bed_width,
         dialogue: match dialogue {
-            Some(layout) => Some((dialogue_first, Voices::new(&layout, &parts, &rendered)?)),
+            Some(layout) => Some((
+                dialogue_first,
+                Voices::new(&layout, &parts, &rendered, redrawn, source.frames())?,
+            )),
             None => None,
         },
     };
@@ -858,6 +875,7 @@ fn run_overlay(
     kind: PositionKind,
     source: Source,
     parts: Vec<Part>,
+    redrawn: &[bool],
     sources: usize,
     threads: bool,
 ) -> Result<()> {
@@ -1041,6 +1059,18 @@ fn run_overlay(
         said.push(bed_said(bed, &parts[..kept]));
     }
 
+    // The paths are taken from the updates as they are; what is left to do
+    // with them is to place an element by the one in force at a block's end.
+    let mut parts = parts;
+    for (part, _) in parts
+        .iter_mut()
+        .zip(redrawn)
+        .filter(|(_, redrawn)| **redrawn)
+    {
+        if let Part::Object { keyframes, .. } = part {
+            *keyframes = short_ramps(keyframes, SPAN, source.frames());
+        }
+    }
     let feed = Feed::Overlaid(Box::new(Overlay {
         live: parts
             .iter()
@@ -1117,7 +1147,13 @@ struct Voices {
 }
 
 impl Voices {
-    fn new(layout: &hz_iamf::Layout, parts: &[Part], voices: &[usize]) -> Result<Self> {
+    fn new(
+        layout: &hz_iamf::Layout,
+        parts: &[Part],
+        voices: &[usize],
+        redrawn: &[bool],
+        frames: u64,
+    ) -> Result<Self> {
         let room = Layout {
             name: layout.name,
             speakers: layout.labels.iter().map(|label| canonical(label)).collect(),
@@ -1130,7 +1166,11 @@ impl Voices {
                 let Part::Object { channel, keyframes } = &parts[part] else {
                     unreachable!("a voice is an object")
                 };
-                following.object(index, keyframes);
+                if redrawn[part] {
+                    following.object(index, &short_ramps(keyframes, SPAN, frames));
+                } else {
+                    following.object(index, keyframes);
+                }
                 *channel
             })
             .collect();
