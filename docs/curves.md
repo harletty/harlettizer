@@ -52,17 +52,33 @@ to take seconds. Only a format of paths can say that as it is, so
 path, but that `encode` states what several objects do in one access unit as
 one thing.
 
-An object nothing was redrawn of keeps its own updates, one for one, with one
-exception: an `encode` that redrew another has to state them all at the same
-moments. Its path is the same.
+With the option no output is handed a ramp it cannot state, and every ramp a
+move relies on is carried. That holds of a path redrawn on the way and of one
+that came in long lines, as a description that `convert --curves` wrote does:
+nothing is redrawn of it a second time, since it is on no grid any more, and
+its lines are restated as if they had been drawn just then.
+
+An object nothing was redrawn of, and none of whose ramps is longer than the
+2047 samples a payload can state, keeps its own updates, one for one, in a
+conversion and in a render. `encode`, and `iamf --objects --overlay` for where
+it pans its sources, restate every object, redrawn or not: they state or read
+all of them at the same moments. Either way its path is the same.
 
 | Output | How the path is said |
 |---|---|
 | `iamf --objects` | As it is: a line is a subblock. The bed render, and the voices of `--voices-to-bed`, get it in ramps of 1280 samples at most, because a render fades gains across a ramp and would otherwise fade one wall into the other |
 | `convert`, to ADM | A block for each step of the grid the object crosses, for the same reason: a renderer of ADM fades gains across a block |
-| `convert`, to a master set | Ramps of 2047 samples at most, which is what an encoder that reads the set can put in a payload |
-| `encode` | All the objects at the same moments, one ramp for them all, since that is what a payload has: each says where everything will be at the next. At most one an access unit; every 1280 samples while anything moves. With `--cluster` nothing of the objects is stated, only read a block at a time, and they get ramps of 1280 samples as a render does |
+| `convert`, to a master set | Ramps of 2047 samples at most, which is what an encoder that reads the set can put in a payload. They fall at a different moment for each object |
+| `encode` | All the objects at the same moments, one ramp for them all, since that is what a payload has: each says where everything will be at the next. At most one an access unit; every 1280 samples while anything moves. With `--cluster` nothing of the objects is stated, only read a block at a time, and they get ramps of 1280 samples as a render does. With `--overlay` the ramp is that of the sources in spare elements too |
 | `ac3 --eac3 --joc` | A payload a syncframe, where each object is at its end, as without the option |
+
+So give `--curves` again to `encode` a file or a set that was converted with
+it. Without the option `encode` writes what it always has: each payload has the
+longest ramp asked for, 2047 samples at most, and an object that was to take
+longer arrives early and waits, a staircase again.
+
+An object with a block that gives no position is left as it is by `convert`,
+long ramps and all: there is no path to restate.
 
 ### Positions finer than the grid
 

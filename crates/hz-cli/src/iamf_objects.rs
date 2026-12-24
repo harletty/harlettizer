@@ -555,12 +555,12 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
         ));
     }
     let mut parts = parts_of(path, &source)?;
-    // Whose path is in long lines now, which only a path is.
-    let mut redrawn = vec![false; parts.len()];
+    // Whose path is in long lines, which only a path is.
+    let mut restate = vec![false; parts.len()];
     if config.curves {
         let (done, which) = curve_parts(&mut parts, source.sample_rate());
         eprintln!("note: {done}");
-        redrawn = which;
+        restate = which;
     }
     if parts.is_empty() {
         return Err(Error::unsupported(path, "nothing in it to carry"));
@@ -571,12 +571,10 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
             "`--overlay` and `--voices-to-bed` at once; one pans the voices onto the master's \
              elements and the other gives them an element of their own",
         )),
-        (Some(sources), None) => {
-            run_overlay(&config, kind, source, parts, &redrawn, sources, threads)
-        }
+        (Some(sources), None) => run_overlay(&config, kind, source, parts, sources, threads),
         (None, voices) => {
             let voices = voices.unwrap_or(0);
-            run_plain(&config, kind, source, parts, &redrawn, voices, threads)
+            run_plain(&config, kind, source, parts, &restate, voices, threads)
         }
     }
 }
@@ -588,7 +586,7 @@ fn run_plain(
     kind: PositionKind,
     source: Source,
     parts: Vec<Part>,
-    redrawn: &[bool],
+    restate: &[bool],
     voices: usize,
     threads: bool,
 ) -> Result<()> {
@@ -704,7 +702,7 @@ fn run_plain(
         dialogue: match dialogue {
             Some(layout) => Some((
                 dialogue_first,
-                Voices::new(&layout, &parts, &rendered, redrawn, source.frames())?,
+                Voices::new(&layout, &parts, &rendered, restate, source.frames())?,
             )),
             None => None,
         },
@@ -875,7 +873,6 @@ fn run_overlay(
     kind: PositionKind,
     source: Source,
     parts: Vec<Part>,
-    redrawn: &[bool],
     sources: usize,
     threads: bool,
 ) -> Result<()> {
@@ -1060,13 +1057,10 @@ fn run_overlay(
     }
 
     // The paths are taken from the updates as they are; what is left to do
-    // with them is to place an element by the one in force at a block's end.
+    // with them is to place an element by the one in force at a block's end,
+    // which with `--curves` is where the element then is, whoever drew it.
     let mut parts = parts;
-    for (part, _) in parts
-        .iter_mut()
-        .zip(redrawn)
-        .filter(|(_, redrawn)| **redrawn)
-    {
+    for part in parts.iter_mut().filter(|_| config.curves) {
         if let Part::Object { keyframes, .. } = part {
             *keyframes = short_ramps(keyframes, SPAN, source.frames());
         }
@@ -1151,7 +1145,7 @@ impl Voices {
         layout: &hz_iamf::Layout,
         parts: &[Part],
         voices: &[usize],
-        redrawn: &[bool],
+        restate: &[bool],
         frames: u64,
     ) -> Result<Self> {
         let room = Layout {
@@ -1166,7 +1160,7 @@ impl Voices {
                 let Part::Object { channel, keyframes } = &parts[part] else {
                     unreachable!("a voice is an object")
                 };
-                if redrawn[part] {
+                if restate[part] {
                     following.object(index, &short_ramps(keyframes, SPAN, frames));
                 } else {
                     following.object(index, keyframes);

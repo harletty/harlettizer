@@ -114,7 +114,7 @@ enum Command {
 
         /// Draw objects' movements as the curves they were before they were
         /// rounded to the steps object metadata codes a position in: see
-        /// `docs/curves.md`. An object that never was rounded is left as it is.
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
         ///
         /// A converted file has positions of any precision, so nothing of the
         /// curve is lost on the way.
@@ -415,7 +415,7 @@ enum Command {
 
         /// Draw objects' movements as the curves they were before they were
         /// rounded to the steps object metadata codes a position in: see
-        /// `docs/curves.md`. An object that never was rounded is left as it is.
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
         ///
         /// With `--joc` the stream then states every position five times more
         /// finely, by the extended object element: a decoder that does not know
@@ -514,7 +514,7 @@ enum Command {
 
         /// Draw objects' movements as the curves they were before they were
         /// rounded to the steps object metadata codes a position in: see
-        /// `docs/curves.md`. An object that never was rounded is left as it is.
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
         #[arg(long)]
         curves: bool,
 

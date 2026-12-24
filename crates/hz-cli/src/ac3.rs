@@ -162,13 +162,13 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
     let mut following = Following::new(Mixdown::new(&rendered)?);
     let (mut routed, mut placed, mut objects, mut dropped) = (0usize, 0, 0, 0);
     let mut parts = parts_of(path, &source)?;
-    let mut redrawn = vec![false; parts.len()];
+    let mut restate = vec![false; parts.len()];
     if config.curves {
         let (done, which) = curve_parts(&mut parts, sample_rate);
         eprintln!("note: {done}");
-        redrawn = which;
+        restate = which;
     }
-    for (part, redrawn) in parts.into_iter().zip(redrawn) {
+    for (part, restate) in parts.into_iter().zip(restate) {
         match part {
             Part::Lfe { channel } => {
                 following
@@ -204,7 +204,7 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
                 }
             }
             Part::Object { channel, keyframes } => {
-                if redrawn {
+                if restate {
                     let short = short_ramps(&keyframes, SPAN, source.frames());
                     following.object(channel, &short);
                 } else {

@@ -5,7 +5,7 @@
 //! before walking the description's tracks. That half lives here, apart from
 //! what is built from each track, so the container is decided once.
 
-use crate::cadence::{LONGEST, ramps_by_step, ramps_within};
+use crate::cadence::{LONGEST, ramps_by_step, ramps_within, too_long};
 use crate::curve::PAYLOAD_GRID;
 use crate::part::Redrawn;
 use hz_core::{Error, Result};
@@ -328,10 +328,11 @@ pub enum Reader {
 /// one that is to be written as a description again.
 ///
 /// The long lines a curve is drawn with are cut to what `reader` makes of
-/// them; an update the curve left alone is the source's own.
+/// them, and so are those of an object that came with them, whose curve was
+/// drawn before; an update that is neither is the source's own.
 ///
-/// An object with a block that does not say where it is, or that is out of
-/// order, is left alone. The programme is `frames` long.
+/// The blocks are put in order. An object with one that does not say where it
+/// is is left alone. The programme is `frames` long.
 pub fn curve_blocks(
     channel_format: &mut AudioChannelFormat,
     sample_rate: u32,
@@ -339,20 +340,27 @@ pub fn curve_blocks(
     reader: Reader,
     redrawn: &mut Redrawn,
 ) {
+    // As every reader of them takes them: see [`crate::path::Path::new`].
+    channel_format
+        .blocks
+        .sort_by_key(|block| block.rtime.map_or(0, |t| t.to_samples(sample_rate)));
     let blocks = &channel_format.blocks;
     let mut keyframes = keyframes_of(channel_format, sample_rate);
     let source = keyframes.clone();
-    if source.len() != blocks.len() || !source.is_sorted_by_key(|k| k.sample_pos) {
+    if source.len() != blocks.len() {
         redrawn.of += 1;
         return;
     }
-    if !redrawn.curve(&mut keyframes, sample_rate) {
+    if !redrawn.curve(&mut keyframes, sample_rate) && !too_long(&keyframes) {
         return;
     }
     let keyframes = match reader {
         Reader::Renderer => ramps_by_step(&keyframes, &PAYLOAD_GRID, frames),
         Reader::Encoder => ramps_within(&keyframes, LONGEST, frames),
     };
+    if keyframes == source {
+        return;
+    }
     let end = blocks.last().and_then(|last| {
         let start = last.rtime.map_or(0, |t| t.to_samples(sample_rate));
         Some(start.saturating_add(last.duration?.to_samples(sample_rate)))
@@ -450,6 +458,41 @@ mod tests {
     fn an_unranked_object_matters() {
         let keyframes = keyframes_of(&channel_format(vec![block(None)]), 48_000);
         assert_eq!(keyframes[0].importance, 1.0);
+    }
+
+    /// Blocks out of order are put in order before a ramp too long is cut:
+    /// no reader is handed one it cannot state, and the path is the same.
+    #[test]
+    fn a_long_ramp_out_of_order_is_cut_too() {
+        let at = |sample: u64, x: f64, ramp: u64| AudioBlockFormat {
+            id: "AB_00031001_00000001".into(),
+            rtime: Some(Time::at_sample(sample, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            width: Some(x.abs()),
+            jump_position: Some(JumpPosition {
+                flag: true,
+                interpolation_length: (ramp > 0).then(|| Time::at_sample(ramp, 48_000)),
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let blocks = vec![at(30_000, 0.123, 9_000), at(0, -0.777, 0)];
+        let mut format = channel_format(blocks);
+        let before = crate::path::Path::new(&keyframes_of(&format, 48_000));
+        let mut redrawn = Redrawn::default();
+        curve_blocks(&mut format, 48_000, 48_000, Reader::Encoder, &mut redrawn);
+        let after = keyframes_of(&format, 48_000);
+        assert_eq!((redrawn.movements, redrawn.of), (0, 1));
+        assert_eq!(after.len(), 1 + 5);
+        assert!(after.is_sorted_by_key(|k| k.sample_pos));
+        assert!(!too_long(&after));
+        // Each part is of the block it was cut from, size and all.
+        assert_eq!(after[0].spread, 0.777);
+        assert!(after[1..].iter().all(|k| k.spread == 0.123));
+        let after = crate::path::Path::new(&after);
+        for t in (0..48_000).step_by(100) {
+            let [a, b] = [&before, &after].map(|p| p.segment(t, &mut 0).at(t).position[0]);
+            assert!((a - b).abs() < 1e-9, "{t}: {a} against {b}");
+        }
     }
 
     /// A ramp of 2³² samples and 5 more is not one of 5.

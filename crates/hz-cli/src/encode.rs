@@ -882,6 +882,8 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 let _ = free.send(vec![0i32; span * elements]);
             }
             let input = &config.input;
+            // Whether every object is stated at moments they share: [`curve`].
+            let in_step = config.curves;
             let sample_rate = f64::from(source.sample_rate());
             let parts = &parts;
             let source = &mut source;
@@ -931,6 +933,11 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                         blocks: Vec::new(),
                     };
                     let mut said: Vec<Keyframe> = Vec::new();
+                    // Which of the states a payload is made of.
+                    let watched = match &fold.shape {
+                        Shape::Overlaid(overlaid) => watched(overlaid, in_step),
+                        Shape::Clustered(_) => Vec::new(),
+                    };
                     let mut ahead: Vec<f64> = Vec::new();
 
                     // Record what the span just read does, if one was, and
@@ -1004,7 +1011,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                 // what keeps a static bed from restating
                                 // itself forty times a second.
                                 Shape::Overlaid(overlaid) => {
-                                    let kept = overlaid.elements + overlaid.slots.len();
                                     for (unit, states) in waiting.units.iter().enumerate() {
                                         // Nothing moved, and nothing is due:
                                         // no payload, and no *serialisation*
@@ -1015,17 +1021,19 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                         // units where a programme is still —
                                         // which, on a dub, is nearly all of
                                         // them.
-                                        if held(&said, states, kept) && *since_payload < REFRESH {
+                                        if held(&said, states, &watched) && *since_payload < REFRESH
+                                        {
                                             *since_payload += 1;
                                             continue;
                                         }
-                                        remember(&mut said, states, kept);
+                                        remember(&mut said, states, &watched);
                                         let one = overlay_payload(
                                             overlaid,
                                             input,
                                             parts,
                                             states,
                                             precision,
+                                            in_step,
                                             &mut stated,
                                         )?;
                                         if one != fold.last_payload || *since_payload >= REFRESH {
@@ -1891,10 +1899,13 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
 /// [`hz_programme::curve`] — and then stated as the encode can use it.
 ///
 /// A clustering reads where its objects are at the end of each block, and
-/// states nothing of theirs: the paths redrawn go in short ramps. Everything
-/// else writes the objects themselves, and a payload has one ramp for all it
-/// says: they are all stated at moments they share. Nothing redrawn, nothing
-/// restated.
+/// states nothing of theirs: they go in ramps that end there. Everything else
+/// writes the objects themselves, and a payload has one ramp for all it says:
+/// they are all stated at moments they share.
+///
+/// Whether or not anything was redrawn: a path that was redrawn before it got
+/// here is in lines as long, or in short ones that fall at a different moment
+/// for each object, and it needs both as much.
 fn curve(parts: &mut [Part], source: &Source, clustering: bool) {
     let (sample_rate, frames) = (source.sample_rate(), source.frames());
     let mut redrawn = Redrawn::default();
@@ -1904,14 +1915,15 @@ fn curve(parts: &mut [Part], source: &Source, clustering: bool) {
             bed: None,
             ..
         } = part
-            && redrawn.curve(keyframes, sample_rate)
-            && clustering
         {
-            *keyframes = cadence::short_ramps(keyframes, cadence::SPAN, frames);
+            redrawn.curve(keyframes, sample_rate);
+            if clustering {
+                *keyframes = cadence::short_ramps(keyframes, cadence::SPAN, frames);
+            }
         }
     }
     eprintln!("note: {redrawn}");
-    if clustering || redrawn.movements == 0 {
+    if clustering {
         return;
     }
     let paths: Vec<&[Keyframe]> = parts
@@ -2556,18 +2568,34 @@ fn cluster_span(
 /// something did, the bytes are compared as before and may still turn out
 /// equal. The answer is therefore exactly what it was, at a fraction of the
 /// work, and on a dub nearly every unit takes the cheap path.
-fn held(said: &[Keyframe], states: &[(usize, Keyframe)], kept: usize) -> bool {
-    let kept = kept.min(states.len());
-    said.len() == kept
+fn held(said: &[Keyframe], states: &[(usize, Keyframe)], watched: &[usize]) -> bool {
+    said.len() == watched.len()
         && said
             .iter()
-            .zip(states.iter().take(kept))
-            .all(|(before, (_, now))| before == now)
+            .zip(watched)
+            .all(|(before, &part)| *before == states[part].1)
 }
 
-fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], kept: usize) {
+fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], watched: &[usize]) {
     said.clear();
-    said.extend(states.iter().take(kept).map(|(_, state)| *state));
+    said.extend(watched.iter().map(|&part| states[part].1));
+}
+
+/// The parts whose states say whether an overlay has anything new to state.
+///
+/// `in_step`, the parts it states: the kept elements and the sources in the
+/// spare slots. Otherwise as many as it states from the first, which are not
+/// the same ones when a slot went to a source other than the first: that one
+/// is then restated late. It is how a stream without `--curves` has always
+/// been written.
+fn watched(overlaid: &Overlaid, in_step: bool) -> Vec<usize> {
+    let kept = overlaid.elements;
+    if in_step {
+        let slots = overlaid.slots.iter().map(|index| kept + index);
+        (0..kept).chain(slots).collect()
+    } else {
+        (0..kept + overlaid.slots.len()).collect()
+    }
 }
 
 /// What an overlay states for its elements at one instant.
@@ -2577,12 +2605,18 @@ fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], kept: usize)
 /// says of itself. Nothing here is derived from the fold: an overlay places no
 /// element, so its metadata is a copy and not a result — which is why this can
 /// be called once an access unit while the mix is decided once a block.
+///
+/// `in_step` when every object is stated at moments they all share, as
+/// [`curve`] states them: a source in a spare element is then on its way over
+/// the ramp the kept elements are, or they stand still, and the payload's is
+/// its as much as theirs. Otherwise the ramp is the kept elements' alone.
 fn overlay_payload(
     overlaid: &Overlaid,
     path: &std::path::Path,
     parts: &[Part],
     states: &[(usize, Keyframe)],
     precision: Precision,
+    in_step: bool,
     stated: &mut ObjectAudioMetadata,
 ) -> Result<Vec<u8>> {
     // The caller's payload, refilled: the one block it holds and that block's
@@ -2591,7 +2625,10 @@ fn overlay_payload(
     // and those are the payload's own — they travel with it to the writer —
     // so a unit in which nothing moved (which `held` decides before this is
     // reached) allocates nothing at all.
-    let ramp = ramp_of_states(states, parts, overlaid.elements);
+    let kept = &states[..overlaid.elements];
+    let slots: &[usize] = if in_step { &overlaid.slots } else { &[] };
+    let slotted = slots.iter().map(|index| &states[overlaid.elements + index]);
+    let ramp = ramp_of_states(kept.iter().chain(slotted), parts);
     stated.lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     if stated.blocks.is_empty() {
         stated.blocks.push(Block {
@@ -2619,13 +2656,11 @@ fn overlay_payload(
         .map_err(|why| Error::unsupported(path, format!("metadata: {why}")))
 }
 
-/// The ramp the master asks for over the elements it brought, which is what an
-/// overlay states: the positions are the master's, so the time a decoder is
-/// given to reach them is the master's too.
-fn ramp_of_states(states: &[(usize, Keyframe)], parts: &[Part], elements: usize) -> Ramp {
+/// The longest ramp the master asks for over the elements in `states`, which
+/// is what an overlay states: the positions are the master's, so the time a
+/// decoder is given to reach them is the master's too.
+fn ramp_of_states<'a>(states: impl Iterator<Item = &'a (usize, Keyframe)>, parts: &[Part]) -> Ramp {
     let longest = states
-        .iter()
-        .take(elements)
         .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
         .map(|(_, state)| state.ramp_samples)
         .max()
@@ -3514,6 +3549,7 @@ mod tests {
             &parts,
             &states,
             Precision::Standard,
+            false,
             &mut scratch,
         )
         .expect("a payload");
@@ -4566,6 +4602,7 @@ mod tests {
                 &parts,
                 &states,
                 Precision::Standard,
+                false,
                 &mut scratch,
             )
             .expect("a payload");

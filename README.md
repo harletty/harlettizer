@@ -157,7 +157,7 @@ and its frame rate, since ADM times are absolute.
 
 `--curves` draws the objects' movements as the curves they were before a
 payload's coarse grid cut them into steps, in either direction. It is off
-unless asked for, and does nothing to an object that never was rounded; see
+unless asked for, and an object that never was rounded keeps its path; see
 [docs/curves.md](docs/curves.md).
 
 ### `encode`

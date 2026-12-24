@@ -8,6 +8,7 @@
 //! — an element pinned at its speaker, a channel of a bed element, an object
 //! that never moves — is the writer's.
 
+use crate::cadence;
 use crate::curve::{self, Settings};
 use crate::source::{Source, keyframes_of, tracks};
 use hz_core::{Error, Result, speakers};
@@ -165,17 +166,20 @@ impl std::fmt::Display for Redrawn {
 
 /// Take the steps of the payload's grid out of every object's path — see
 /// [`crate::curve`] — which leaves an object nobody rounded as it was. Says
-/// what it did, and which parts it did it to.
+/// what it did, and which parts move in lines that may last seconds: those it
+/// did it to, and those that came with a ramp that long, as a description
+/// that was redrawn once already has them.
 ///
-/// Those move in lines that may last seconds: a writer that states objects
-/// any other way than as paths wants them, and only them, through
-/// [`crate::cadence`] next.
+/// A writer that states objects any other way than as paths wants those, and
+/// only those, through [`crate::cadence`] next.
 pub fn curve_parts(parts: &mut [Part], sample_rate: u32) -> (Redrawn, Vec<bool>) {
     let mut redrawn = Redrawn::default();
     let which = parts
         .iter_mut()
         .map(|part| match part {
-            Part::Object { keyframes, .. } => redrawn.curve(keyframes, sample_rate),
+            Part::Object { keyframes, .. } => {
+                redrawn.curve(keyframes, sample_rate) || cadence::too_long(keyframes)
+            }
             _ => false,
         })
         .collect();

@@ -71,6 +71,13 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
 /// The longest ramp a payload of object metadata states outright.
 pub const LONGEST: u32 = 2047;
 
+/// Whether any of an object's updates asks for longer than [`LONGEST`]: a
+/// path [`crate::curve`] drew does, and so does one that was drawn before it
+/// got here, in a description that spells its lines out.
+pub fn too_long(keyframes: &[Keyframe]) -> bool {
+    keyframes.iter().any(|k| k.ramp_samples > LONGEST)
+}
+
 /// The same path in ramps no longer than `longest`: what an encoder that
 /// reads a master, and has a payload to put its ramps in, can say.
 ///
