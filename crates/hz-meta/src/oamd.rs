@@ -505,7 +505,7 @@ impl ObjectAudioMetadata {
             {
                 // It has a field for each object the object element says is
                 // there, so before one it cannot be read.
-                read_extended_element(&mut reader, blocks)?;
+                read_extended_element(&mut reader, blocks, usize::from(lfe))?;
             }
 
             let read = reader.bit_position() - start;
@@ -610,14 +610,19 @@ fn read_object_element(reader: &mut BitReader<'_>, count: usize, lfe: bool) -> R
 ///
 /// It can say how an object is spread between two places as well, which is
 /// read past.
-fn read_extended_element(reader: &mut BitReader<'_>, blocks: &mut [Block]) -> Result<()> {
+fn read_extended_element(
+    reader: &mut BitReader<'_>,
+    blocks: &mut [Block],
+    beds: usize,
+) -> Result<()> {
     let count = blocks.first().map_or(0, |block| block.objects.len());
     // Both its lists hold every block of one object, then of the next, and
-    // nothing for an object that is not there or is a bed's.
+    // nothing for an object that is not active or is a bed's. An active one has
+    // its field even in a block that says nothing of where it is.
     if reader.get_bit()? {
-        for object in 0..count {
+        for object in beds..count {
             for block in blocks.iter() {
-                if block.objects[object].render.is_some() && reader.get_bit()? {
+                if block.objects[object].active && reader.get_bit()? {
                     match reader.get(2)? {
                         0 => reader.skip(2)?,
                         1 => {}
@@ -628,12 +633,10 @@ fn read_extended_element(reader: &mut BitReader<'_>, blocks: &mut [Block]) -> Re
         }
     }
     if reader.get_bit()? {
-        for object in 0..count {
+        for object in beds..count {
             for block in blocks.iter_mut() {
-                let Some(render) = &mut block.objects[object].render else {
-                    continue;
-                };
-                if !reader.get_bit()? {
+                let state = &mut block.objects[object];
+                if !state.active || !reader.get_bit()? {
                     continue;
                 }
                 let present = reader.get(3)?;
@@ -644,11 +647,15 @@ fn read_extended_element(reader: &mut BitReader<'_>, blocks: &mut [Block]) -> Re
                         0
                     })
                 };
-                render.fine = Fine {
+                let fine = Fine {
                     x: axis(1)?,
                     y: axis(2)?,
                     z: axis(4)?,
                 };
+                // With no position in this block there is nothing to add it to.
+                if let Some(render) = &mut state.render {
+                    render.fine = fine;
+                }
             }
         }
     }
@@ -890,7 +897,7 @@ impl ObjectAudioMetadata {
                     continue;
                 }
                 let axes = [fine.x, fine.y, fine.z];
-                // The highest of the three is sent first and is z's.
+                // Sent z first and x last: as a value, x is bit 0 and z bit 2.
                 w.put(
                     3,
                     (0..3).map(|axis| u32::from(axes[axis] != 0) << axis).sum(),
@@ -1776,10 +1783,51 @@ mod field_tests {
             }],
         };
         let body = payload.write_extended_element(1).unwrap().unwrap();
-        // No divergence, positions; stated; z and x present (z is index 0,
-        // sent first); +2 for x, then -1 for z.
+        // No divergence, positions; stated; z and x present (sent z first and
+        // x last: as a value, x is bit 0 and z bit 2); +2 for x, -1 for z.
         assert_eq!(body.bit_position(), 10);
         assert_eq!(body.padded(), [0b0111_0101, 0b1000_0000]);
+    }
+
+    /// An active element has its field in both lists even in a block that
+    /// says nothing of where it is: it is read, and what follows stays in place.
+    #[test]
+    fn a_field_without_a_position_is_still_read() {
+        let element = |render: Option<Render>| Object {
+            active: true,
+            gain: Gain::Unity,
+            render,
+        };
+        let block = |first: Option<Render>| Block {
+            offset: 0,
+            ramp: Ramp::None,
+            objects: vec![element(first), element(Some(Render::default()))],
+        };
+        let mut blocks = vec![block(Some(Render::default())), block(None)];
+
+        let mut w = BitWriter::with_capacity(16);
+        w.put(1, 1); // spread between two places, element by element
+        for (width, field) in [(5, 0b1_00_00), (9, 0b1_10_000000), (1, 0), (3, 0b1_01)] {
+            w.put(width, field);
+        }
+        w.put(1, 1); // positions: stated, which of z y x, then each in turn
+        for (flags, code) in [(0b001, 0), (0b001, 1), (0b010, 2), (0b100, 3)] {
+            w.put(1, 1);
+            w.put(3, flags);
+            w.put(2, code);
+        }
+
+        let body = w.padded();
+        let mut reader = BitReader::new(&body);
+        read_extended_element(&mut reader, &mut blocks, 0).unwrap();
+        assert_eq!(reader.bit_position(), w.bit_position());
+
+        let fine = |block: usize, object: usize| blocks[block].objects[object].render;
+        let fine = |block, object| fine(block, object).map(|r| (r.fine.x, r.fine.y, r.fine.z));
+        assert_eq!(fine(0, 0), Some((1, 0, 0)));
+        assert_eq!(fine(1, 0), None);
+        assert_eq!(fine(0, 1), Some((0, -1, 0)));
+        assert_eq!(fine(1, 1), Some((0, 0, -2)));
     }
 
     /// Every position a room has comes back to within half a fifth of a step
