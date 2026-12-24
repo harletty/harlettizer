@@ -4,7 +4,8 @@
 //! and most of the way there is the same road: open the master and read its
 //! frames ([`source`]), sort its tracks into the LFE, bed channels and
 //! objects ([`part`]), follow an object's updates as a path through the room
-//! ([`path`]) or as a render onto a layout ([`follow`]), mix objects into
+//! ([`path`]), with the steps of a coarse grid taken back out of it where a
+//! caller asks for that ([`curve`]), or as a render onto a layout ([`follow`]), mix objects into
 //! elements a block at a time — a fold or an overlay ([`mix`],
 //! [`overlay`]) — and code what comes out into a writer's integers
 //! ([`quantise`]), reporting how far along it is ([`progress`]).
@@ -14,6 +15,7 @@
 //! hands it whatever its format decides — the grid a position is coded on,
 //! the gain a decoder applies to an element, the domain of its integers.
 
+pub mod curve;
 pub mod fold;
 pub mod follow;
 pub mod mix;

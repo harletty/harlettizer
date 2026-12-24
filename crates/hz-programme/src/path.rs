@@ -159,6 +159,11 @@ impl Path {
         Self { segments }
     }
 
+    /// Every stretch of it, in order and end to end; the last one lasts.
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
     /// The segment holding sample `t`, searched from `hint` onwards: the
     /// callers walk forwards.
     pub fn segment(&self, t: u64, hint: &mut usize) -> &Segment {
