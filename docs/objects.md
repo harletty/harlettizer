@@ -58,10 +58,11 @@ the whole step, which is always the nearest, so whoever steps over the element
 is out by half a step and no more. A payload in which nothing states a part of
 a step has no such element, and is byte for byte what it was.
 
-Its syntax sends the highest-numbered flag of a list **last**: the presence
-flags are z, y, x in the order they are sent. The specification numbers them
-without saying which goes first; the content description is numbered the same
-way, and real streams have its highest, the bed, in the last bit.
+The presence flags are one three-bit field, sent z first and x last: as a
+value, x is bit 0 and z bit 2. The specification numbers flags without saying
+which goes first. Its content description is numbered the same way, and real
+streams send that one's highest number, the bed, last; read so, z is flag 0 and
+x flag 2, which is also the order `truehd` reads.
 
 Only [`--curves`](curves.md) writes it.
 
