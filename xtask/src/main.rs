@@ -12,6 +12,7 @@ mod cluster;
 mod container;
 mod coords;
 mod corpus;
+mod curves;
 mod drc;
 mod dts;
 mod dts_encode;
@@ -110,6 +111,48 @@ enum Command {
         /// Degrees between sampled angles.
         #[arg(long, default_value_t = 9)]
         step: usize,
+    },
+
+    /// Take the payload's grid back out of object paths, and measure what that
+    /// is worth: on movements whose truth is known, and on masters.
+    Curves {
+        /// Also measure every master set under this directory. Only its
+        /// updates are read, never its audio.
+        #[arg(long)]
+        root: Option<PathBuf>,
+
+        /// Stop after this many masters.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Masters measured at once.
+        #[arg(long, default_value_t = 4)]
+        jobs: usize,
+
+        /// Steps the redrawn path may stand off the one played.
+        #[arg(long)]
+        tolerance: Option<f64>,
+
+        /// Steps of that spent on drawing the curve with straight lines.
+        #[arg(long)]
+        chord: Option<f64>,
+
+        /// How strongly the path keeps to the middle of the tolerance.
+        #[arg(long)]
+        centring: Option<f64>,
+
+        /// The unevenness a redrawn path may keep, as a share of the played
+        /// one's.
+        #[arg(long)]
+        evenness: Option<f64>,
+
+        /// How many times the pace around it a hold has to last to be a stop.
+        #[arg(long)]
+        pause: Option<f64>,
+
+        /// The same where the movement turns back.
+        #[arg(long)]
+        pause_turning: Option<f64>,
     },
 
     /// Measure loudness and true peak, to hold next to another meter.
@@ -831,6 +874,33 @@ fn main() -> ExitCode {
         }),
         Command::Container { files } => container::run(container::Options { files }),
         Command::Coords { step } => coords::run(coords::Options { step }),
+        Command::Curves {
+            root,
+            limit,
+            jobs,
+            tolerance,
+            chord,
+            centring,
+            evenness,
+            pause,
+            pause_turning,
+        } => {
+            let settled = hz_programme::curve::Settings::default();
+            curves::run(curves::Options {
+                root,
+                limit,
+                jobs,
+                settings: hz_programme::curve::Settings {
+                    tolerance: tolerance.unwrap_or(settled.tolerance),
+                    chord: chord.unwrap_or(settled.chord),
+                    centring: centring.unwrap_or(settled.centring),
+                    evenness: evenness.unwrap_or(settled.evenness),
+                    pause: pause.unwrap_or(settled.pause),
+                    pause_turning: pause_turning.unwrap_or(settled.pause_turning),
+                    ..settled
+                },
+            })
+        }
         Command::Loudness {
             files,
             lfe,
