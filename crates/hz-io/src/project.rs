@@ -838,8 +838,9 @@ fn object_events(
             // Stated on every event, a jump as 0: an event that leaves the
             // ramp out keeps the one before it in force.
             ramp_length: block.jump_position.map(|jump| {
-                jump.interpolation_length
-                    .map_or(0, |length| length.to_samples(sample_rate) as u32)
+                jump.interpolation_length.map_or(0, |length| {
+                    u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
+                })
             }),
             ..Event::default()
         });
@@ -1154,6 +1155,26 @@ mod tests {
                 z: 0.5
             })
         );
+    }
+
+    /// A ramp of 2³² samples and 5 more is not one of 5.
+    #[test]
+    fn a_ramp_too_long_for_a_master_is_the_longest_it_can_state() {
+        let channel_format = AudioChannelFormat {
+            id: "AC_00031001".into(),
+            name: "one object".into(),
+            type_definition: TypeDefinition::Objects,
+            frequency: Default::default(),
+            blocks: vec![AudioBlockFormat {
+                jump_position: Some(JumpPosition {
+                    flag: true,
+                    interpolation_length: Some(Time::at_sample((1 << 32) + 5, 48_000)),
+                }),
+                ..Default::default()
+            }],
+        };
+        let events = object_events(10, &channel_format, 48_000, &mut Vec::new());
+        assert_eq!(events[0].ramp_length, Some(u32::MAX));
     }
 
     /// The ramp is state like the rest. A master states `rampLength` once

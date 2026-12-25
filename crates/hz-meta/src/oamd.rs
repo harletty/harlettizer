@@ -30,6 +30,12 @@
 //! *difference* in those same units. Keeping the codes rather than the metres
 //! they stand for is what makes reading and writing exact inverses: the
 //! rounding happens once, where a caller converts.
+//!
+//! An element of the payload's own, the extended object element, adds up to
+//! two fifths of a step to any of them ([`Fine`]). It follows the object
+//! element and a decoder that does not know it steps over it, and has the
+//! object to the nearest whole step. It is written only when some object
+//! states one, so a payload that needs none has none.
 
 use hz_core::bits::BitWriter;
 use hz_core::bits_read::{BitReader, Ran};
@@ -261,6 +267,8 @@ impl Gain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Render {
     pub position: Position,
+    /// What the extended object element adds to `position`.
+    pub fine: Fine,
     pub distance: Distance,
     /// Which of the room's zones the element is confined to, and whether its
     /// height is to be honoured.
@@ -278,6 +286,7 @@ impl Default for Render {
     fn default() -> Self {
         Self {
             position: Position::CENTRE,
+            fine: Fine::NONE,
             distance: Distance::Unstated,
             zones: 0,
             elevation: false,
@@ -287,6 +296,67 @@ impl Default for Render {
         }
     }
 }
+
+/// How closely a writer states positions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Precision {
+    /// To the object element's own step.
+    #[default]
+    Standard,
+    /// To a fifth of it, by the extended object element.
+    Extended,
+}
+
+impl Render {
+    /// An element at `position`, in the master format's frame, stated as
+    /// closely as `precision` says and otherwise as it is by default.
+    pub fn at(position: [f64; 3], precision: Precision) -> Self {
+        let coarse = Position::from_master(position);
+        Self {
+            position: coarse,
+            fine: match precision {
+                Precision::Standard => Fine::NONE,
+                Precision::Extended => coarse.fine(position),
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Where a decoder that reads the extended object element puts it, in the
+    /// master format's frame.
+    pub fn to_master(&self) -> [f64; 3] {
+        let across = |code: i32, fine: i8| {
+            f64::from(code * FIFTHS + i32::from(fine)) / f64::from(MAX_HORIZONTAL * FIFTHS)
+        };
+        [
+            (across(self.position.x, self.fine.x).clamp(0.0, 1.0) - 0.5) * 2.0,
+            (0.5 - across(self.position.y, self.fine.y).clamp(0.0, 1.0)) * 2.0,
+            (f64::from(self.position.z * FIFTHS + i32::from(self.fine.z))
+                / f64::from(MAX_VERTICAL * FIFTHS))
+            .clamp(-1.0, 1.0),
+        ]
+    }
+}
+
+/// The parts of a step the extended object element counts in.
+const FIFTHS: i32 = 5;
+
+/// What the extended object element adds to a position, in fifths of a step
+/// of each axis's own code, two either way at most: so that the whole step
+/// beside it is always the nearest there is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fine {
+    pub x: i8,
+    pub y: i8,
+    pub z: i8,
+}
+
+impl Fine {
+    pub const NONE: Self = Self { x: 0, y: 0, z: 0 };
+}
+
+/// What each two-bit code of the extended object element adds.
+const FINE: [i8; 4] = [1, 2, -1, -2];
 
 /// An element's position, in the codes the wire carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +394,22 @@ impl Position {
         }
     }
 
+    /// What is left of `position` once this, the nearest whole step to it,
+    /// is taken away.
+    fn fine(self, position: [f64; 3]) -> Fine {
+        let left = |value: f64, code: i32| {
+            ((value - f64::from(code)) * f64::from(FIFTHS))
+                .round()
+                .clamp(-2.0, 2.0) as i8
+        };
+        let across = |value: f64| (value.clamp(-1.0, 1.0) / 2.0 + 0.5) * MAX_HORIZONTAL as f64;
+        Fine {
+            x: left(across(position[0]), self.x),
+            y: left(across(-position[1]), self.y),
+            z: left(position[2].clamp(-1.0, 1.0) * MAX_VERTICAL as f64, self.z),
+        }
+    }
+
     fn clamped(self) -> Self {
         Self {
             x: self.x.clamp(0, MAX_HORIZONTAL),
@@ -352,10 +438,11 @@ pub enum Size {
     Box(u8, u8, u8),
 }
 
-/// The element identifier for the object element, which is the only one this
-/// reads or writes. The others describe trims, extended precision, headphone
-/// rendering and object descriptions.
+/// The element identifiers of the object element and of the extended object
+/// element, which are the ones this reads and writes. The others describe
+/// trims, headphone rendering and object descriptions.
 const ELEMENT_OBJECT: u32 = 1;
+const ELEMENT_EXTENDED: u32 = 5;
 
 impl ObjectAudioMetadata {
     /// Read a payload.
@@ -401,7 +488,7 @@ impl ObjectAudioMetadata {
             elements += reader.get(5)?;
         }
 
-        let mut blocks = None;
+        let mut blocks: Option<Vec<Block>> = None;
         for _ in 0..elements {
             let id = reader.get(4)?;
             // The declared size covers everything after itself, so an element
@@ -413,6 +500,12 @@ impl ObjectAudioMetadata {
             let _ = discard;
             if id == ELEMENT_OBJECT {
                 blocks = Some(read_object_element(&mut reader, count, lfe)?);
+            } else if id == ELEMENT_EXTENDED
+                && let Some(blocks) = &mut blocks
+            {
+                // It has a field for each object the object element says is
+                // there, so before one it cannot be read.
+                read_extended_element(&mut reader, blocks, usize::from(lfe))?;
             }
 
             let read = reader.bit_position() - start;
@@ -511,6 +604,62 @@ fn read_object_element(reader: &mut BitReader<'_>, count: usize, lfe: bool) -> R
     }
 
     Ok(blocks)
+}
+
+/// The extended object element: what it adds to the positions of `blocks`.
+///
+/// It can say how an object is spread between two places as well, which is
+/// read past.
+fn read_extended_element(
+    reader: &mut BitReader<'_>,
+    blocks: &mut [Block],
+    beds: usize,
+) -> Result<()> {
+    let count = blocks.first().map_or(0, |block| block.objects.len());
+    // Both its lists hold every block of one object, then of the next, and
+    // nothing for an object that is not active or is a bed's. An active one has
+    // its field even in a block that says nothing of where it is.
+    if reader.get_bit()? {
+        for object in beds..count {
+            for block in blocks.iter() {
+                if block.objects[object].active && reader.get_bit()? {
+                    match reader.get(2)? {
+                        0 => reader.skip(2)?,
+                        1 => {}
+                        _ => reader.skip(6)?,
+                    }
+                }
+            }
+        }
+    }
+    if reader.get_bit()? {
+        for object in beds..count {
+            for block in blocks.iter_mut() {
+                let state = &mut block.objects[object];
+                if !state.active || !reader.get_bit()? {
+                    continue;
+                }
+                let present = reader.get(3)?;
+                let mut axis = |bit: u32| -> Result<i8> {
+                    Ok(if present & bit != 0 {
+                        FINE[reader.get(2)? as usize]
+                    } else {
+                        0
+                    })
+                };
+                let fine = Fine {
+                    x: axis(1)?,
+                    y: axis(2)?,
+                    z: axis(4)?,
+                };
+                // With no position in this block there is nothing to add it to.
+                if let Some(render) = &mut state.render {
+                    render.fine = fine;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One element's state in one block.
@@ -691,11 +840,9 @@ impl ObjectAudioMetadata {
         }
 
         let body = self.write_object_element(count)?;
-        // The declared size covers the bit that precedes the body as well.
-        let content = 1 + body.bit_position();
-        let size = content.div_ceil(8);
+        let extended = self.write_extended_element(count)?;
 
-        let mut writer = BitWriter::with_capacity(size + 8);
+        let mut writer = BitWriter::with_capacity(body.bit_position() / 8 + 64);
         writer.put(2, 0); // version
         let coded = count - 1;
         if coded < 31 {
@@ -708,18 +855,63 @@ impl ObjectAudioMetadata {
         writer.put(1, 1); // every element a dynamic object
         writer.put(1, u32::from(self.lfe));
         writer.put(1, 0); // no alternate object data
-        writer.put(4, 1); // one element follows
+        writer.put(4, 1 + u32::from(extended.is_some())); // elements that follow
 
-        writer.put(4, ELEMENT_OBJECT);
-        writer.put_variable(4, 4, size as u32 - 1);
-        writer.put(1, 0); // a decoder that does not know this keeps it anyway
-        writer.put_bits(&body.padded(), body.bit_position());
-        // The element is a whole number of bytes and its body is not, so it
-        // ends in whatever it takes to reach the size declared above.
-        writer.put_zeroes(size * 8 - content);
+        // What rewrites a payload without knowing an element is told to keep
+        // the object element anyway; the extended one has a field for every
+        // object of every block beside it, and is worth nothing beside any
+        // others, so it goes.
+        put_element(&mut writer, ELEMENT_OBJECT, false, &body);
+        if let Some(extended) = &extended {
+            put_element(&mut writer, ELEMENT_EXTENDED, true, extended);
+        }
 
         writer.align_to(8);
         Ok(writer.finish())
+    }
+
+    /// The extended object element's body, or nothing when no object states
+    /// a part of a step.
+    fn write_extended_element(&self, count: usize) -> Result<Option<BitWriter>> {
+        let states = |block: &Block, object: usize| {
+            let object = &block.objects[object];
+            object.render.filter(|_| object.active).map(|r| r.fine)
+        };
+        if !(0..count).any(|object| {
+            self.blocks
+                .iter()
+                .any(|block| states(block, object).is_some_and(|fine| fine != Fine::NONE))
+        }) {
+            return Ok(None);
+        }
+        let mut w = BitWriter::with_capacity(64);
+        w.put(1, 0); // no object is spread between two places
+        w.put(1, 1);
+        for object in 0..count {
+            for block in &self.blocks {
+                let Some(fine) = states(block, object) else {
+                    continue;
+                };
+                w.put(1, u32::from(fine != Fine::NONE));
+                if fine == Fine::NONE {
+                    continue;
+                }
+                let axes = [fine.x, fine.y, fine.z];
+                // Sent z first and x last: as a value, x is bit 0 and z bit 2.
+                w.put(
+                    3,
+                    (0..3).map(|axis| u32::from(axes[axis] != 0) << axis).sum(),
+                );
+                for value in axes.into_iter().filter(|value| *value != 0) {
+                    let code = FINE
+                        .iter()
+                        .position(|step| *step == value)
+                        .ok_or_else(|| Unreadable(format!("{value} fifths of a step")))?;
+                    w.put(2, code as u32);
+                }
+            }
+        }
+        Ok(Some(w))
     }
 
     /// The object element's body: when its blocks fall, and every element's
@@ -795,6 +987,21 @@ impl ObjectAudioMetadata {
     }
 }
 
+/// One element of a payload: what it is, its size and `body`.
+fn put_element(writer: &mut BitWriter, id: u32, discard: bool, body: &BitWriter) {
+    // The declared size covers the bit that precedes the body as well.
+    let content = 1 + body.bit_position();
+    let size = content.div_ceil(8);
+    writer.put(4, id);
+    writer.put_variable(4, 4, size as u32 - 1);
+    // Whether what rewrites the payload without knowing the element drops it.
+    writer.put(1, u32::from(discard));
+    writer.put_bits(&body.padded(), body.bit_position());
+    // The element is a whole number of bytes and its body is not, so it ends
+    // in whatever it takes to reach the size declared above.
+    writer.put_zeroes(size * 8 - content);
+}
+
 /// One element's state in one block.
 #[allow(clippy::too_many_arguments)]
 fn write_object(
@@ -861,7 +1068,13 @@ fn write_object(
         let render = state
             .render
             .ok_or_else(|| Unreadable("a dynamic object with no position".into()))?;
-        let unchanged = index > 0 && *held_render == render;
+        // The parts of a step are not stated here, nor held from one block to
+        // the next.
+        let whole = |render: &Render| Render {
+            fine: Fine::NONE,
+            ..*render
+        };
+        let unchanged = index > 0 && whole(held_render) == whole(&render);
         if index > 0 {
             w.put(2, if unchanged { 2 } else { 3 });
         }
@@ -1251,6 +1464,7 @@ mod tests {
                 gain: Gain::Unity,
                 render: (index > 0).then(|| Render {
                     position: pinned_position(index),
+                    fine: Fine::NONE,
                     distance: Distance::Unstated,
                     zones: 0,
                     elevation: true,
@@ -1312,6 +1526,13 @@ mod tests {
                                     x: (object as i32 * 7 + block as i32) % 63,
                                     y: (object as i32 * 11) % 63,
                                     z: (object as i32 * 5) % 16 - 8,
+                                },
+                                // A block that moves by nothing else but
+                                // these among them.
+                                fine: Fine {
+                                    x: (object as i8 + block as i8) % 5 - 2,
+                                    y: (block as i8) % 3 - 1,
+                                    z: if object == 3 { 0 } else { 2 - block as i8 },
                                 },
                                 distance: match object % 3 {
                                     0 => Distance::Unstated,
@@ -1484,5 +1705,147 @@ mod field_tests {
         assert_eq!(Gain::from_linear(100.0).unwrap(), Gain::Decibels(15));
         assert!(Gain::from_linear(-1.0).is_err());
         assert!(Gain::from_linear(f64::NAN).is_err());
+    }
+
+    fn moving(precision: Precision) -> ObjectAudioMetadata {
+        let blocks = (0..3)
+            .map(|block| Block {
+                offset: block * 16,
+                ramp: Ramp::Short,
+                objects: (0..5)
+                    .map(|object| {
+                        // An LFE, three objects that move by less than a step
+                        // a block, and one that comes and goes.
+                        let active = object < 4 || block == 1;
+                        let along = f64::from(object) * 0.21 + f64::from(block) * 0.007;
+                        Object {
+                            active,
+                            gain: if active { Gain::Unity } else { Gain::Silent },
+                            render: (active && object > 0).then(|| {
+                                Render::at([along - 0.5, 0.9 - along, along * 0.8], precision)
+                            }),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        ObjectAudioMetadata { lfe: true, blocks }
+    }
+
+    /// Parts of a step read back as they were written, whatever else the
+    /// blocks leave out, and a payload that has none is the payload it was.
+    #[test]
+    fn parts_of_a_step_read_back() {
+        let fine = moving(Precision::Extended);
+        let states = |payload: &ObjectAudioMetadata| {
+            payload
+                .blocks
+                .iter()
+                .flat_map(|block| &block.objects)
+                .filter_map(|object| object.render)
+                .filter(|render| render.fine != Fine::NONE)
+                .count()
+        };
+        assert!(states(&fine) > 6);
+        let bytes = fine.write().unwrap();
+        assert_eq!(ObjectAudioMetadata::read(&bytes).unwrap(), fine);
+
+        // Whoever steps over the extension has the nearest whole steps.
+        let mut whole = fine.clone();
+        for object in whole.blocks.iter_mut().flat_map(|b| &mut b.objects) {
+            if let Some(render) = &mut object.render {
+                render.fine = Fine::NONE;
+            }
+        }
+        assert_eq!(whole, moving(Precision::Standard));
+        let plain = whole.write().unwrap();
+        assert!(plain.len() < bytes.len());
+        assert_eq!(ObjectAudioMetadata::read(&plain).unwrap(), whole);
+    }
+
+    /// The extended element, bit for bit from the syntax: one object, x two
+    /// fifths over and z one under.
+    #[test]
+    fn the_extended_element_is_the_bits_the_syntax_says() {
+        let payload = ObjectAudioMetadata {
+            lfe: false,
+            blocks: vec![Block {
+                offset: 0,
+                ramp: Ramp::None,
+                objects: vec![Object {
+                    active: true,
+                    gain: Gain::Unity,
+                    render: Some(Render {
+                        fine: Fine { x: 2, y: 0, z: -1 },
+                        ..Render::default()
+                    }),
+                }],
+            }],
+        };
+        let body = payload.write_extended_element(1).unwrap().unwrap();
+        // No divergence, positions; stated; z and x present (sent z first and
+        // x last: as a value, x is bit 0 and z bit 2); +2 for x, -1 for z.
+        assert_eq!(body.bit_position(), 10);
+        assert_eq!(body.padded(), [0b0111_0101, 0b1000_0000]);
+    }
+
+    /// An active element has its field in both lists even in a block that
+    /// says nothing of where it is: it is read, and what follows stays in place.
+    #[test]
+    fn a_field_without_a_position_is_still_read() {
+        let element = |render: Option<Render>| Object {
+            active: true,
+            gain: Gain::Unity,
+            render,
+        };
+        let block = |first: Option<Render>| Block {
+            offset: 0,
+            ramp: Ramp::None,
+            objects: vec![element(first), element(Some(Render::default()))],
+        };
+        let mut blocks = vec![block(Some(Render::default())), block(None)];
+
+        let mut w = BitWriter::with_capacity(16);
+        w.put(1, 1); // spread between two places, element by element
+        for (width, field) in [(5, 0b1_00_00), (9, 0b1_10_000000), (1, 0), (3, 0b1_01)] {
+            w.put(width, field);
+        }
+        w.put(1, 1); // positions: stated, which of z y x, then each in turn
+        for (flags, code) in [(0b001, 0), (0b001, 1), (0b010, 2), (0b100, 3)] {
+            w.put(1, 1);
+            w.put(3, flags);
+            w.put(2, code);
+        }
+
+        let body = w.padded();
+        let mut reader = BitReader::new(&body);
+        read_extended_element(&mut reader, &mut blocks, 0).unwrap();
+        assert_eq!(reader.bit_position(), w.bit_position());
+
+        let fine = |block: usize, object: usize| blocks[block].objects[object].render;
+        let fine = |block, object| fine(block, object).map(|r| (r.fine.x, r.fine.y, r.fine.z));
+        assert_eq!(fine(0, 0), Some((1, 0, 0)));
+        assert_eq!(fine(1, 0), None);
+        assert_eq!(fine(0, 1), Some((0, -1, 0)));
+        assert_eq!(fine(1, 1), Some((0, 0, -2)));
+    }
+
+    /// Every position a room has comes back to within half a fifth of a step
+    /// of itself, five times closer than without, and never outside the room.
+    #[test]
+    fn a_position_is_five_times_closer() {
+        let half = [1.0 / 310.0, 1.0 / 310.0, 0.5 / 75.0];
+        for n in -1000..=1000 {
+            let at = f64::from(n) / 1000.0;
+            let place = [at, -at, at];
+            let fine = Render::at(place, Precision::Extended);
+            assert_eq!(fine.position, Position::from_master(place));
+            for ((back, want), half) in fine.to_master().iter().zip(place).zip(half) {
+                assert!((back - want).abs() <= half + 1e-12, "{want}: {back}");
+                assert!(back.abs() <= 1.0);
+            }
+            let whole = Render::at(place, Precision::Standard);
+            assert_eq!(whole.fine, Fine::NONE);
+        }
     }
 }

@@ -136,7 +136,8 @@ impl Path {
             };
             to = target;
             ramp_start = t;
-            ramp_end = t + u64::from(keyframe.ramp_samples);
+            // An update can be stated for any sample, up to the last there is.
+            ramp_end = t.saturating_add(u64::from(keyframe.ramp_samples));
             last = last.max(t);
         }
         close(
@@ -156,6 +157,11 @@ impl Path {
         });
         segments.retain(|s| s.end > s.start);
         Self { segments }
+    }
+
+    /// Every stretch of it, in order and end to end; the last one lasts.
+    pub fn segments(&self) -> &[Segment] {
+        &self.segments
     }
 
     /// The segment holding sample `t`, searched from `hint` onwards: the
@@ -217,6 +223,17 @@ mod tests {
 
     fn x_at(path: &Path, t: u64) -> f64 {
         path.segment(t, &mut 0).at(t).position[0]
+    }
+
+    /// An update can be stated for any sample, and its ramp is then cut at the
+    /// last one there is.
+    #[test]
+    fn a_ramp_that_runs_past_the_last_sample_moves_nothing_before_it() {
+        for at in [u64::MAX - 100, u64::MAX] {
+            let path = Path::new(&[keyframe(0, -1.0, 1.0, 0), keyframe(at, 1.0, 1.0, 4800)]);
+            assert_eq!(x_at(&path, 1000), -1.0);
+            assert_eq!(x_at(&path, at - 1), -1.0);
+        }
     }
 
     /// The update in force is the latest one due, and nothing moves until

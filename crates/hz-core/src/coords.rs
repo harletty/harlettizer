@@ -57,8 +57,14 @@ pub fn azimuth_of(x: f64, y: f64) -> f64 {
     (-x).atan2(y).to_degrees()
 }
 
-/// Shift `y` by whole turns until it is the smallest angle not below `x`.
+/// Shift `y` by whole turns until it is the smallest angle not below `x`,
+/// which is itself within a few turns of nought.
+///
+/// `y` can be any number a file states, so all its turns but the last come off
+/// at once, and before anything is added to it: the remainder is exact, where
+/// a turn taken off 10²⁰ leaves it as it was.
 pub fn relative_angle(x: f64, mut y: f64) -> f64 {
+    y %= 360.0;
     while y - 360.0 >= x {
         y -= 360.0;
     }
@@ -73,20 +79,13 @@ pub fn relative_angle(x: f64, mut y: f64) -> f64 {
 /// The two normalisations are not interchangeable with a simple modulo: a
 /// range of (−180, 180) has to mean every angle while (−180, −180) means one
 /// angle, and only shifting `end` relative to `start` preserves that.
-pub fn inside_angle_range(mut angle: f64, start: f64, mut end: f64) -> bool {
-    while end - 360.0 > start {
-        end -= 360.0;
-    }
-    while end < start {
+pub fn inside_angle_range(angle: f64, start: f64, end: f64) -> bool {
+    let ahead = end > start;
+    let mut end = relative_angle(start, end);
+    if ahead && end == start {
         end += 360.0;
     }
-    while angle - 360.0 >= start {
-        angle -= 360.0;
-    }
-    while angle < start {
-        angle += 360.0;
-    }
-    angle <= end
+    relative_angle(start, angle) <= end
 }
 
 /// Map an azimuth within a sector onto the linear position along its wall.
@@ -313,5 +312,35 @@ mod tests {
         // …while a degenerate range contains only its own angle.
         assert!(inside_angle_range(-180.0, -180.0, -180.0));
         assert!(!inside_angle_range(0.0, -180.0, -180.0));
+    }
+
+    /// An azimuth is whatever number a file states, and past 2⁶² or so taking a
+    /// turn off it leaves it as it was. 10²⁰ is 280 past a whole number of
+    /// turns.
+    #[test]
+    fn an_azimuth_of_any_number_of_turns_is_its_angle_within_one() {
+        for (far, near) in [(1e20, -80.0), (-1e20, 80.0), (36_000_030.0, 30.0)] {
+            assert_eq!(relative_angle(-180.0, far), near);
+            assert!(inside_angle_range(far, near - 1.0, near + 1.0), "{far}");
+            assert!(!inside_angle_range(far, near + 1.0, near + 2.0), "{far}");
+            let (far, near) = (
+                polar_to_cartesian(far, 0.0, 1.0),
+                polar_to_cartesian(near, 0.0, 1.0),
+            );
+            for (a, b) in far.into_iter().zip(near) {
+                assert!(close(a, b, 1e-9), "{far:?} for {near:?}");
+            }
+        }
+        // The far end of a range is brought near its start the same way, and
+        // one that is whole turns on is still the whole circle.
+        assert!(inside_angle_range(-90.0, -180.0, 1e20));
+        assert!(!inside_angle_range(0.0, -180.0, 1e20));
+        assert!(inside_angle_range(359.0, 0.0, 720.0));
+        assert!(!inside_angle_range(359.0, 0.0, -720.0));
+        // What is no angle at all still comes back.
+        for none in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(!inside_angle_range(none, -180.0, 180.0));
+            assert!(relative_angle(-180.0, none).is_nan());
+        }
     }
 }
