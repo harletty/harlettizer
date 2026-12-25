@@ -97,7 +97,8 @@ jobs:
       # may hold.
       - name: Kernels built for AVX2 and AVX-512 (release)
         run: |
-          grep -qw avx512_vnni /proc/cpuinfo || echo "::notice::no AVX-512 on this runner: its builds are not compared"
+          { grep -qw avx512_vnni /proc/cpuinfo && grep -qw avx512_vbmi2 /proc/cpuinfo; } \
+            || echo "::notice::no AVX-512 on this runner: its builds are not compared"
           grep -qw avx2 /proc/cpuinfo || echo "::warning::no AVX2 on this runner: its builds are not compared"
           cargo test --release -p hz-analysis -p hz-core -p hz-joc -p hz-mlp -p hz-render
           tests=$(cargo test --release -p hz-analysis -p hz-core -p hz-joc -p hz-mlp -p hz-render --no-run --message-format=json \

@@ -2786,8 +2786,9 @@ of processor cycles, over ten seconds each of four programmes:
 A minute at `--thorough` went from 0.86 s to 0.81 on sixteen cores and from
 1.45 s to 1.34 on eight. It is less than a vector twice as wide suggests
 because the feedback waits for its own last result however many lanes there
-are. The first processors to have AVX-512 lack the dot products and slow down
-for it, and are left on AVX2.
+are. The first server processors with AVX-512 lower their clock for it, some of
+those with the dot products included. They are left on AVX2, told by the lack of
+a later extension, `avx512vbmi2`. Only the one processor was measured.
 
 ### Tried, and left out
 
