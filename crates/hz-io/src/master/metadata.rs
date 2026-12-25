@@ -452,8 +452,12 @@ pub fn screen_codes(screen_factor: f64, depth_factor: f64) -> Option<(u8, u8)> {
     if !screen_factor.is_finite() || screen_factor <= 0.0 {
         return None;
     }
-    let screen = ((screen_factor * 8.0).round() as i64 - 1).clamp(0, 7) as u8;
-    let depth = ((depth_factor / 0.25).round() as i64 - 1).clamp(0, 3) as u8;
+    let screen = ((screen_factor * 8.0).round() as i64)
+        .saturating_sub(1)
+        .clamp(0, 7) as u8;
+    let depth = ((depth_factor / 0.25).round() as i64)
+        .saturating_sub(1)
+        .clamp(0, 3) as u8;
     Some((screen, depth))
 }
 
@@ -473,6 +477,13 @@ impl fmt::Display for Zones {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A master can state any finite factor.
+    #[test]
+    fn a_factor_past_every_code_takes_the_nearest() {
+        assert_eq!(screen_codes(0.5, -1e20), Some((3, 0)));
+        assert_eq!(screen_codes(1e20, 1e20), Some((7, 3)));
+    }
 
     /// One bed entry and one object entry, in the exact shape real masters use.
     const SAMPLE: &str = "sampleRate: 48000\n\

@@ -215,7 +215,7 @@ pub fn survey(root: &Path, limit: Option<usize>, check_sources: bool) -> Result<
     })
 }
 
-fn collect_configs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn collect_configs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     if depth > MAX_DEPTH {
         return Ok(());
     }

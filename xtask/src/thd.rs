@@ -236,8 +236,8 @@ fn print_objects(bytes: &[u8]) {
         for object in &block.objects {
             match &object.render {
                 Some(render) => {
-                    let [x, y, z] = render.position.to_master();
-                    print!(" [{x:.2} {y:.2} {z:.2}]");
+                    let [x, y, z] = render.to_master();
+                    print!(" [{x:.4} {y:.4} {z:.4}]");
                 }
                 None => print!(" bed"),
             }

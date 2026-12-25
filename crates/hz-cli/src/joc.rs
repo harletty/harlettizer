@@ -29,7 +29,7 @@ use hz_core::bits::BitWriter;
 use hz_core::{Error, Result};
 use hz_joc::estimate::Estimator;
 use hz_meta::emdf;
-use hz_meta::oamd::{Block, Gain, Object, ObjectAudioMetadata, Position, Ramp, Render};
+use hz_meta::oamd::{Block, Gain, Object, ObjectAudioMetadata, Precision, Ramp, Render};
 use hz_meta::programme::{Information, Loudness, Preprocessing, true_peak_code};
 use hz_programme::fold::{self, Folder, Member};
 use hz_programme::mix::{Headroom, Mixing};
@@ -104,7 +104,7 @@ impl Element {
     /// Where it is at sample `t`, rendered as the master says: an object's
     /// size, and whether it snaps, which zones confine it, how it follows
     /// the screen and whether its height counts.
-    fn render(&mut self, t: u64) -> Render {
+    fn render(&mut self, t: u64, precision: Precision) -> Render {
         let (position, _) = self.state(t);
         match self {
             Self::Object {
@@ -116,24 +116,23 @@ impl Element {
                 path::advance(keyframes, next, current, t);
                 Render {
                     size: crate::encode::size_of(current.spread),
-                    ..rendered(position, current.mode)
+                    ..rendered(position, current.mode, precision)
                 }
             }
-            Self::Bed { .. } => rendered(position, Mode::default()),
+            Self::Bed { .. } => rendered(position, Mode::default(), precision),
         }
     }
 }
 
 /// An element at `position` rendering by `mode`: its height counted where
 /// the mode counts it and it has any.
-fn rendered(position: [f64; 3], mode: Mode) -> Render {
+fn rendered(position: [f64; 3], mode: Mode, precision: Precision) -> Render {
     Render {
-        position: Position::from_master(position),
         elevation: mode.elevation && position[2].abs() > f64::EPSILON,
         zones: mode.zones,
         screen: mode.screen,
         snap: mode.snap,
-        ..Render::default()
+        ..Render::at(position, precision)
     }
 }
 
@@ -158,6 +157,8 @@ struct Direct {
     /// frame's: the first [`FRAME_SAMPLES`] are on the decoded core's clock.
     signals: Vec<Vec<f32>>,
     renders: Vec<Render>,
+    /// How closely their positions are stated.
+    precision: Precision,
 }
 
 /// The master's elements folded into [`MAX_ELEMENTS`] by `hz-cluster`, a
@@ -183,6 +184,8 @@ struct Folded {
     held: Option<fold::Block<Vec<Vec<f32>>>>,
     elements: Vec<Vec<f32>>,
     renders: Vec<Render>,
+    /// How closely their positions are stated.
+    precision: Precision,
     /// Frames the coder is done with, to make the next blocks into.
     spare: Vec<Job>,
 }
@@ -519,7 +522,7 @@ impl Trace {
         let fail = |e| Error::io(Path::new("HZ_JOC_TRACE"), e);
         let line: Vec<String> = renders
             .iter()
-            .flat_map(|render| render.position.to_master())
+            .flat_map(|render| render.to_master())
             .map(|x| format!("{x}"))
             .collect();
         writeln!(self.positions, "{}", line.join(",")).map_err(fail)?;
@@ -552,14 +555,17 @@ impl Writer {
     /// A writer for the master's `elements`, its LFE carried by the core's
     /// own when `lfe`. More than [`MAX_ELEMENTS`] are folded into that many,
     /// at `config`'s sample rate and dialnorm — see [`Folded`].
+    /// `precision`: how closely the elements' positions are stated.
     /// `downmix`: the `dmixtyp` the programme information declares for the
     /// fold that made the core ([`downmix_type`]). Its encoders, and the fold,
     /// run on threads of their own when `threads` and they can be started, on
     /// the caller's otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: hz_ac3::Config,
         elements: Vec<Element>,
         lfe: bool,
+        precision: Precision,
         downmix: Option<u8>,
         out: &Path,
         threads: bool,
@@ -577,10 +583,11 @@ impl Writer {
                 elements,
                 signals: vec![vec![0.0; DELAY + FRAME_SAMPLES]; count],
                 renders: vec![Render::default(); count],
+                precision,
             }));
             (feed, count)
         } else {
-            let folded = Folded::new(&config, elements, out)?;
+            let folded = Folded::new(&config, elements, precision, out)?;
             let feed = Feed::Folded(Box::new(Folding {
                 lane: Lane::new(folded, "joc-fold", threads),
                 sent: 0,
@@ -591,7 +598,7 @@ impl Writer {
         };
         Ok(Self {
             feed,
-            coder: Coder::new(config, carried, lfe, downmix, out, threads, gpu)?,
+            coder: Coder::new(config, carried, lfe, precision, downmix, out, threads, gpu)?,
         })
     }
 
@@ -734,13 +741,18 @@ impl Direct {
                     0.0
                 };
             }
-            *render = element.render(end);
+            *render = element.render(end, self.precision);
         }
     }
 }
 
 impl Folded {
-    fn new(config: &hz_ac3::Config, elements: Vec<Element>, out: &Path) -> Result<Self> {
+    fn new(
+        config: &hz_ac3::Config,
+        elements: Vec<Element>,
+        precision: Precision,
+        out: &Path,
+    ) -> Result<Self> {
         // The bed channels are folded as any object is: pinning them would
         // keep an element each, which a 7.1.2 bed's nine would take most of
         // fifteen for, and the core already carries them where they are.
@@ -782,6 +794,7 @@ impl Folded {
             held: None,
             elements: vec![vec![0.0; 2 * FRAME_SAMPLES]; MAX_ELEMENTS],
             renders: vec![Render::default(); MAX_ELEMENTS],
+            precision,
             spare: Vec::new(),
         })
     }
@@ -844,7 +857,7 @@ impl Folded {
             .zip(self.folder.positions())
             .zip(self.folder.modes())
         {
-            *render = rendered(position, mode);
+            *render = rendered(position, mode, self.precision);
         }
         if let Some(done) = self.held.replace(block) {
             self.folder.recycle(done);
@@ -922,10 +935,12 @@ impl Stage for Folded {
 }
 
 impl Coder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: hz_ac3::Config,
         count: usize,
         lfe: bool,
+        precision: Precision,
         downmix: Option<u8>,
         out: &Path,
         threads: bool,
@@ -940,7 +955,7 @@ impl Coder {
         let (probe, real) = (encoder()?, encoder()?);
         let channels = probe.channels();
         let information = information(downmix);
-        let renders = largest(count);
+        let renders = largest(count, precision);
         // Room for the payloads the references carry, and never less than
         // the smallest one these elements can make, so that the budget can
         // always bring a payload under it. What the object metadata takes
@@ -1294,19 +1309,20 @@ fn oamd(lfe: bool, renders: &[Render], out: &Path) -> Result<Vec<u8>> {
 }
 
 /// Renders for `count` elements that make the largest object metadata
-/// they can: every field that costs bits stated — a size, a screen factor.
+/// they can: every field that costs bits stated — a size, a screen factor,
+/// and where positions are stated finely, a part of a step on every axis.
 /// A position costs the same wherever it is: a block's is a step only from
 /// the block before it in the same payload, and these carry one.
-fn largest(count: usize) -> Vec<Render> {
+fn largest(count: usize, precision: Precision) -> Vec<Render> {
     (0..count)
         .map(|_| Render {
-            position: Position::from_master([1.0, -1.0, 1.0]),
             size: hz_meta::oamd::Size::Uniform(31),
             screen: Some((7, 3)),
             snap: true,
             elevation: true,
             zones: 7,
-            ..Render::default()
+            // A fifth of a step from the middle of the room, each way.
+            ..Render::at([2.0 / 310.0, 2.0 / 310.0, 1.0 / 75.0], precision)
         })
         .collect()
 }
@@ -1499,7 +1515,17 @@ mod tests {
     ) -> std::collections::BTreeMap<u16, f64> {
         const FRAMES: usize = 33;
         let out = PathBuf::from("test.ec3");
-        let mut writer = Writer::new(config(), beds(2), true, Some(2), &out, true, None).unwrap();
+        let mut writer = Writer::new(
+            config(),
+            beds(2),
+            true,
+            Precision::Extended,
+            Some(2),
+            &out,
+            true,
+            None,
+        )
+        .unwrap();
         let mut stream = Vec::new();
         let input = vec![0f32; 2 * FRAME_SAMPLES];
         for k in 0..FRAMES {
@@ -1641,8 +1667,17 @@ mod tests {
         let mut kept = Vec::new();
         let width = elements.len();
         let out = PathBuf::from("test.ec3");
-        let mut writer =
-            Writer::new(config(), elements, true, Some(2), &out, threads, None).unwrap();
+        let mut writer = Writer::new(
+            config(),
+            elements,
+            true,
+            Precision::Extended,
+            Some(2),
+            &out,
+            threads,
+            None,
+        )
+        .unwrap();
         assert_lanes(&writer, threads);
         let mut seed = 9u32;
         let mut stream = Vec::new();
@@ -1893,6 +1928,16 @@ mod tests {
         }
         let expected: std::collections::BTreeSet<u16> = (0..FRAMES as u16).collect();
         assert_eq!(sequences, expected, "one Evolution frame each syncframe");
+
+        // Asked to, it places them between the steps, and not on them alone.
+        let (writer, stream) = encode(movers(20), FRAMES);
+        assert!(writer.folder().is_some());
+        let between = carried(&stream, writer.evolution_bytes())
+            .iter()
+            .flat_map(|(metadata, _)| &metadata.blocks[0].objects)
+            .filter_map(|object| object.render)
+            .any(|render| render.fine != hz_meta::oamd::Fine::NONE);
+        assert!(between);
     }
 
     /// A fold's block is the span a frame of objects comes out as, on the
@@ -1908,7 +1953,13 @@ mod tests {
         let Element::Bed { position, .. } = elements[LOUD] else {
             unreachable!()
         };
-        let mut folded = Folded::new(&config(), elements, Path::new("test.ec3")).unwrap();
+        let mut folded = Folded::new(
+            &config(),
+            elements,
+            Precision::Standard,
+            Path::new("test.ec3"),
+        )
+        .unwrap();
         let core = vec![vec![0f32; FRAME_SAMPLES]; 6];
         let core: Vec<&[f32]> = core.iter().map(Vec::as_slice).collect();
         let mut seed = 5u32;
@@ -1994,8 +2045,11 @@ mod tests {
             let t = ((frame as u64 + 1) * FRAME_SAMPLES as u64).saturating_sub(LATENCY as u64);
             let want = trajectory.segment(t, &mut hint).at(t).position;
             assert_eq!(
-                render.position,
-                Position::from_master(want),
+                (render.position, render.fine),
+                {
+                    let want = Render::at(want, Precision::Extended);
+                    (want.position, want.fine)
+                },
                 "frame {frame}"
             );
             assert_eq!(render.size, hz_meta::oamd::Size::Uniform(25), "size 0.8");
@@ -2131,7 +2185,17 @@ mod tests {
     ) -> Ended {
         let width = elements.len();
         let out = PathBuf::from("test.ec3");
-        let writer = Writer::new(config(), elements, true, Some(2), &out, threads, None).unwrap();
+        let writer = Writer::new(
+            config(),
+            elements,
+            true,
+            Precision::Extended,
+            Some(2),
+            &out,
+            threads,
+            None,
+        )
+        .unwrap();
         let mut writer = prepare(writer);
         assert_lanes(&writer, threads);
         let mut seed = 9u32;
@@ -2254,6 +2318,7 @@ mod tests {
                 config(),
                 elements_of(what),
                 true,
+                Precision::Extended,
                 Some(2),
                 Path::new("-"),
                 false,

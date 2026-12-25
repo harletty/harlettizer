@@ -43,12 +43,14 @@ use hz_cluster::scene::{Loudness as Weighing, Scene, Source as SceneSource};
 use hz_cluster::smooth::{SMOOTHING, Smoothing};
 use hz_cluster::{Clusterer, Weighting};
 use hz_core::{Error, Result};
-use hz_meta::oamd::{Block, Gain, Object, ObjectAudioMetadata, Position, Ramp, Render, Size};
+use hz_meta::oamd::{Block, Gain, Object, ObjectAudioMetadata, Precision, Ramp, Render, Size};
 use hz_mlp::hierarchy::Presentation;
 use hz_mlp::{Config as StreamConfig, Encoder, SampleBits};
+use hz_programme::cadence;
 use hz_programme::fold::Placer;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
+use hz_programme::part::Redrawn;
 use hz_programme::path;
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
@@ -164,6 +166,10 @@ pub struct Config {
     /// with the leading elements in place of the folds `presentations` asks
     /// for.
     pub strict_presentations: bool,
+    /// Redraw the movements the payload's grid cut into steps — see
+    /// [`hz_programme::curve`] — and state every position to a fifth of a
+    /// step.
+    pub curves: bool,
     /// Report progress on standard error — see [`Progress`].
     pub progress: bool,
     /// Passes of the search that places each element on the fold's own cost —
@@ -251,6 +257,8 @@ struct Clustered {
     /// `hz_cluster::motion`. The harness has the same ruler, and this is the
     /// one that reports on the stream that ships.
     motion: hz_cluster::motion::Motion,
+    /// How closely they are written.
+    precision: Precision,
     written: Vec<[f64; 3]>,
     /// What each element carries, for the ruler above. Refilled rather than
     /// rebuilt: it was an allocation a block.
@@ -426,6 +434,7 @@ fn blank_fold(config: &Config, sample_rate: f64, width: usize) -> Result<Fold> {
                 hz_cluster::motion::HEARING,
                 BLOCK_UNITS as f64 * unit_seconds(sample_rate as u32),
             ),
+            precision: Precision::Standard,
             written: Vec::new(),
             carried: Vec::new(),
         })),
@@ -525,7 +534,14 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     // a master wider than a plain encode would: a clustering because it folds
     // it down, an overlay because the sources ride after the elements.
     let folding = config.cluster.is_some() || config.overlay.is_some();
-    let parts = parts_of(&config.input, &source, folding)?;
+    let mut parts = parts_of(&config.input, &source, folding)?;
+    let precision = if config.curves {
+        curve(&mut parts, &source, config.cluster.is_some());
+        Precision::Extended
+    } else {
+        Precision::Standard
+    };
+    let parts = parts;
     let source_channels = source.channels();
     let lfe_channel = parts.iter().find_map(|part| match part {
         Part::Lfe { source_channel } => Some(*source_channel),
@@ -629,6 +645,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     clustered,
                     pin_beds,
                     beds,
+                    precision,
                     motion: hz_cluster::motion::Motion::new(
                         hz_cluster::motion::HEARING,
                         BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
@@ -865,6 +882,8 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 let _ = free.send(vec![0i32; span * elements]);
             }
             let input = &config.input;
+            // Whether every object is stated at moments they share: [`curve`].
+            let in_step = config.curves;
             let sample_rate = f64::from(source.sample_rate());
             let parts = &parts;
             let source = &mut source;
@@ -914,6 +933,11 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                         blocks: Vec::new(),
                     };
                     let mut said: Vec<Keyframe> = Vec::new();
+                    // Which of the states a payload is made of.
+                    let watched = match &fold.shape {
+                        Shape::Overlaid(overlaid) => watched(overlaid, in_step),
+                        Shape::Clustered(_) => Vec::new(),
+                    };
                     let mut ahead: Vec<f64> = Vec::new();
 
                     // Record what the span just read does, if one was, and
@@ -987,7 +1011,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                 // what keeps a static bed from restating
                                 // itself forty times a second.
                                 Shape::Overlaid(overlaid) => {
-                                    let kept = overlaid.elements + overlaid.slots.len();
                                     for (unit, states) in waiting.units.iter().enumerate() {
                                         // Nothing moved, and nothing is due:
                                         // no payload, and no *serialisation*
@@ -998,16 +1021,19 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                         // units where a programme is still —
                                         // which, on a dub, is nearly all of
                                         // them.
-                                        if held(&said, states, kept) && *since_payload < REFRESH {
+                                        if held(&said, states, &watched) && *since_payload < REFRESH
+                                        {
                                             *since_payload += 1;
                                             continue;
                                         }
-                                        remember(&mut said, states, kept);
+                                        remember(&mut said, states, &watched);
                                         let one = overlay_payload(
                                             overlaid,
                                             input,
                                             parts,
                                             states,
+                                            precision,
+                                            in_step,
                                             &mut stated,
                                         )?;
                                         if one != fold.last_payload || *since_payload >= REFRESH {
@@ -1420,7 +1446,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                             }
                         }
                         if moved || since_payload >= REFRESH {
-                            let bytes = match programme(live, parts).write() {
+                            let bytes = match programme(live, parts, precision).write() {
                                 Ok(bytes) => bytes,
                                 Err(why) => {
                                     let why = Error::unsupported(input, format!("metadata: {why}"));
@@ -1865,6 +1891,53 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
         parts.push(Part::Absent);
     }
     Ok(parts)
+}
+
+/// Every object's path redrawn as the movement behind it — see
+/// [`hz_programme::curve`] — and then stated as the encode can use it.
+///
+/// A clustering reads where its objects are at the end of each block, and
+/// states nothing of theirs: they go in ramps that end there. Everything else
+/// writes the objects themselves, and a payload has one ramp for all it says:
+/// they are all stated at moments they share.
+///
+/// Whether or not anything was redrawn: a path that was redrawn before it got
+/// here is in lines as long, or in short ones that fall at a different moment
+/// for each object, and it needs both as much.
+fn curve(parts: &mut [Part], source: &Source, clustering: bool) {
+    let (sample_rate, frames) = (source.sample_rate(), source.frames());
+    let mut redrawn = Redrawn::default();
+    for part in parts.iter_mut() {
+        if let Part::Object {
+            keyframes,
+            bed: None,
+            ..
+        } = part
+        {
+            redrawn.curve(keyframes, sample_rate);
+            if clustering {
+                *keyframes = cadence::short_ramps(keyframes, cadence::SPAN, frames);
+            }
+        }
+    }
+    eprintln!("note: {redrawn}");
+    if clustering {
+        return;
+    }
+    let paths: Vec<&[Keyframe]> = parts
+        .iter()
+        .map(|part| match part {
+            Part::Object { keyframes, .. } => &keyframes[..],
+            _ => &[],
+        })
+        .collect();
+    let unit = (overlay::block_samples(sample_rate) / BLOCK_UNITS) as u64;
+    let stated = cadence::in_step(&paths, unit, cadence::SPAN, frames);
+    for (part, stated) in parts.iter_mut().zip(stated) {
+        if let Part::Object { keyframes, .. } = part {
+            *keyframes = stated;
+        }
+    }
 }
 
 /// Move every element to the state the master gives it at `at`.
@@ -2426,7 +2499,7 @@ fn cluster_span(
         clustering
             .positions
             .iter()
-            .map(|at| hz_meta::oamd::Position::from_master(*at).to_master()),
+            .map(|at| Render::at(*at, clustered.precision).to_master()),
     );
     clustered.carried.clear();
     clustered
@@ -2477,7 +2550,7 @@ fn cluster_span(
     // same span, so a decoder's ramp and the mixer's are one movement.
     let ramp = Ramp::from_samples(frames as u16).unwrap_or(Ramp::Long);
     let payload = clustering
-        .to_metadata(lfe_channel.is_some(), 0, ramp)
+        .to_metadata(lfe_channel.is_some(), 0, ramp, clustered.precision)
         .write()
         .map_err(|why| Error::unsupported(path, format!("metadata: {why}")))?;
     clustered.placer.keep(clustering);
@@ -2493,18 +2566,34 @@ fn cluster_span(
 /// something did, the bytes are compared as before and may still turn out
 /// equal. The answer is therefore exactly what it was, at a fraction of the
 /// work, and on a dub nearly every unit takes the cheap path.
-fn held(said: &[Keyframe], states: &[(usize, Keyframe)], kept: usize) -> bool {
-    let kept = kept.min(states.len());
-    said.len() == kept
+fn held(said: &[Keyframe], states: &[(usize, Keyframe)], watched: &[usize]) -> bool {
+    said.len() == watched.len()
         && said
             .iter()
-            .zip(states.iter().take(kept))
-            .all(|(before, (_, now))| before == now)
+            .zip(watched)
+            .all(|(before, &part)| *before == states[part].1)
 }
 
-fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], kept: usize) {
+fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], watched: &[usize]) {
     said.clear();
-    said.extend(states.iter().take(kept).map(|(_, state)| *state));
+    said.extend(watched.iter().map(|&part| states[part].1));
+}
+
+/// The parts whose states say whether an overlay has anything new to state.
+///
+/// `in_step`, the parts it states: the kept elements and the sources in the
+/// spare slots. Otherwise as many as it states from the first, which are not
+/// the same ones when a slot went to a source other than the first: that one
+/// is then restated late. It is how a stream without `--curves` has always
+/// been written.
+fn watched(overlaid: &Overlaid, in_step: bool) -> Vec<usize> {
+    let kept = overlaid.elements;
+    if in_step {
+        let slots = overlaid.slots.iter().map(|index| kept + index);
+        (0..kept).chain(slots).collect()
+    } else {
+        (0..kept + overlaid.slots.len()).collect()
+    }
 }
 
 /// What an overlay states for its elements at one instant.
@@ -2514,11 +2603,18 @@ fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], kept: usize)
 /// says of itself. Nothing here is derived from the fold: an overlay places no
 /// element, so its metadata is a copy and not a result — which is why this can
 /// be called once an access unit while the mix is decided once a block.
+///
+/// `in_step` when every object is stated at moments they all share, as
+/// [`curve`] states them: a source in a spare element is then on its way over
+/// the ramp the kept elements are, or they stand still, and the payload's is
+/// its as much as theirs. Otherwise the ramp is the kept elements' alone.
 fn overlay_payload(
     overlaid: &Overlaid,
     path: &std::path::Path,
     parts: &[Part],
     states: &[(usize, Keyframe)],
+    precision: Precision,
+    in_step: bool,
     stated: &mut ObjectAudioMetadata,
 ) -> Result<Vec<u8>> {
     // The caller's payload, refilled: the one block it holds and that block's
@@ -2527,7 +2623,10 @@ fn overlay_payload(
     // and those are the payload's own — they travel with it to the writer —
     // so a unit in which nothing moved (which `held` decides before this is
     // reached) allocates nothing at all.
-    let ramp = ramp_of_states(states, parts, overlaid.elements);
+    let kept = &states[..overlaid.elements];
+    let slots: &[usize] = if in_step { &overlaid.slots } else { &[] };
+    let slotted = slots.iter().map(|index| &states[overlaid.elements + index]);
+    let ramp = ramp_of_states(kept.iter().chain(slotted), parts);
     stated.lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     if stated.blocks.is_empty() {
         stated.blocks.push(Block {
@@ -2540,24 +2639,26 @@ fn overlay_payload(
     block.ramp = ramp;
     block.objects.clear();
     for (part_index, state) in states.iter().take(overlaid.elements) {
-        block.objects.push(object_of(&parts[*part_index], state));
+        block
+            .objects
+            .push(object_of(&parts[*part_index], state, precision));
     }
     for index in &overlaid.slots {
         let part = overlaid.elements + index;
-        block.objects.push(object_of(&parts[part], &states[part].1));
+        block
+            .objects
+            .push(object_of(&parts[part], &states[part].1, precision));
     }
     stated
         .write()
         .map_err(|why| Error::unsupported(path, format!("metadata: {why}")))
 }
 
-/// The ramp the master asks for over the elements it brought, which is what an
-/// overlay states: the positions are the master's, so the time a decoder is
-/// given to reach them is the master's too.
-fn ramp_of_states(states: &[(usize, Keyframe)], parts: &[Part], elements: usize) -> Ramp {
+/// The longest ramp the master asks for over the elements in `states`, which
+/// is what an overlay states: the positions are the master's, so the time a
+/// decoder is given to reach them is the master's too.
+fn ramp_of_states<'a>(states: impl Iterator<Item = &'a (usize, Keyframe)>, parts: &[Part]) -> Ramp {
     let longest = states
-        .iter()
-        .take(elements)
         .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
         .map(|(_, state)| state.ramp_samples)
         .max()
@@ -2857,11 +2958,11 @@ const fn fold_step(bits: u32) -> f64 {
     (1u32 << (24 - bits)) as f64
 }
 
-fn programme(live: &[Live], parts: &[Part]) -> ObjectAudioMetadata {
+fn programme(live: &[Live], parts: &[Part], precision: Precision) -> ObjectAudioMetadata {
     let lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     let objects = live
         .iter()
-        .map(|entry| object_of(&parts[entry.part_index], &entry.state))
+        .map(|entry| object_of(&parts[entry.part_index], &entry.state, precision))
         .collect();
 
     ObjectAudioMetadata {
@@ -2884,7 +2985,7 @@ fn programme(live: &[Live], parts: &[Part]) -> ObjectAudioMetadata {
 /// is what makes its payload the master's rather than a regeneration of it —
 /// unlike `hz_cluster::Clustering::to_metadata`, which states positions the
 /// fold settled on and carries no size, snap or zone at all.
-fn object_of(part: &Part, state: &Keyframe) -> Object {
+fn object_of(part: &Part, state: &Keyframe, precision: Precision) -> Object {
     match part {
         Part::Lfe { .. } => Object {
             active: true,
@@ -2900,13 +3001,12 @@ fn object_of(part: &Part, state: &Keyframe) -> Object {
             active: true,
             gain: gain_of(state.gain),
             render: Some(Render {
-                position: Position::from_master(state.position),
                 size: size_of(state.spread),
                 elevation: state.mode.elevation && state.position[2].abs() > f64::EPSILON,
                 zones: state.mode.zones,
                 screen: state.mode.screen,
                 snap: state.mode.snap,
-                ..Render::default()
+                ..Render::at(state.position, precision)
             }),
         },
     }
@@ -3446,6 +3546,8 @@ mod tests {
             std::path::Path::new("a master"),
             &parts,
             &states,
+            Precision::Standard,
+            false,
             &mut scratch,
         )
         .expect("a payload");
@@ -3467,7 +3569,9 @@ mod tests {
                 },
             })
             .collect();
-        let plain = programme(&live, kept).write().expect("metadata");
+        let plain = programme(&live, kept, Precision::Standard)
+            .write()
+            .expect("metadata");
         assert_eq!(written, plain, "the payload is not the master's own");
     }
 
@@ -4495,6 +4599,8 @@ mod tests {
                 std::path::Path::new("a master"),
                 &parts,
                 &states,
+                Precision::Standard,
+                false,
                 &mut scratch,
             )
             .expect("a payload");
@@ -4926,7 +5032,7 @@ mod tests {
                 state: Keyframe::default(),
             })
             .collect();
-        let programme = programme(&live, &parts);
+        let programme = programme(&live, &parts, Precision::Standard);
         assert!(programme.lfe, "the first element is the low frequency one");
         assert!(
             programme.blocks[0].objects[0].render.is_none(),
@@ -5055,7 +5161,8 @@ mod thread_tests {
 
     /// How a test encodes the master: `--cluster`, `--overlay`,
     /// `--presentations`, `--frames`, whether an overlay keeps the guards it
-    /// refuses a stream by, and whether the dynamic range is measured.
+    /// refuses a stream by, whether the dynamic range is measured, and
+    /// `--curves`.
     #[derive(Clone, Copy)]
     struct Case {
         name: &'static str,
@@ -5065,6 +5172,7 @@ mod thread_tests {
         frames: Option<u64>,
         guarded: bool,
         measured: bool,
+        curves: bool,
     }
 
     const PLAIN: Case = Case {
@@ -5075,6 +5183,7 @@ mod thread_tests {
         frames: None,
         guarded: false,
         measured: false,
+        curves: false,
     };
 
     /// A clustering, one with presentations, one stopped by `--frames` part
@@ -5084,7 +5193,7 @@ mod thread_tests {
     /// units are read on a thread of their own rather than folded on one:
     /// as they are, with presentations, with the dynamic range measured
     /// where they are read, and stopped part way through a run of units.
-    fn cases() -> [Case; 9] {
+    fn cases() -> [Case; 12] {
         [
             PLAIN,
             Case {
@@ -5131,6 +5240,23 @@ mod thread_tests {
                 guarded: true,
                 ..PLAIN
             },
+            Case {
+                name: "plain-curves",
+                curves: true,
+                ..PLAIN
+            },
+            Case {
+                name: "cluster-curves",
+                cluster: Some(9),
+                curves: true,
+                ..PLAIN
+            },
+            Case {
+                name: "overlay-curves",
+                overlay: Some(2),
+                curves: true,
+                ..PLAIN
+            },
         ]
     }
 
@@ -5167,6 +5293,7 @@ mod thread_tests {
             fold_hold: hz_cluster::place::HOLDING,
             presentations: case.presentations,
             strict_presentations: false,
+            curves: case.curves,
             progress: false,
             fold_search: hz_cluster::place::PASSES,
             settings: hz_io::settings::Settings::default(),

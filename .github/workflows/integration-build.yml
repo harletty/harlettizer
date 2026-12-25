@@ -89,10 +89,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # With the link-time optimisation of release.yml.
       - name: Build (release)
         run: cargo build --release --locked -p hz-cli --features opus
         env:
           RUSTFLAGS: -D warnings
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
 
       # As in release.yml: not a test of the codec, but of the binary that is
       # published, that the Opus it was built with is there and encodes.
