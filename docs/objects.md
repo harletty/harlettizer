@@ -48,6 +48,24 @@ where it stands, and it is the *clamped* value the next block's difference
 applies to. Storing the code and clamping the code is the same operation, which
 is why it can be done on the way in.
 
+### And parts of a step
+
+The extended object element adds up to two fifths of a step to any axis of any
+element (`Fine`). It has a field for every element of every block, so it comes
+after the object element and is read with it. `Render::at` codes a position
+either way and `Render::to_master` puts the two together; `Position` is still
+the whole step, which is always the nearest, so whoever steps over the element
+is out by half a step and no more. A payload in which nothing states a part of
+a step has no such element, and is byte for byte what it was.
+
+The presence flags are one three-bit field, sent z first and x last: as a
+value, x is bit 0 and z bit 2. The specification numbers flags without saying
+which goes first. Its content description is numbered the same way, and real
+streams send that one's highest number, the bed, last; read so, z is flag 0 and
+x flag 2, which is also the order `truehd` reads.
+
+No command writes it yet.
+
 ## Two kinds of memory, carried differently
 
 A block after the first may say "unchanged" in two bits instead of restating an
