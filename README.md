@@ -123,7 +123,9 @@ For a copy other tools can rely on, on Linux or macOS:
 scripts/install-local.sh   # build main with Opus, install ~/.local/bin/harlettizer
 ```
 
-It builds with `--features opus` and puts the release binary in
+It builds with `--features opus`, and with a GPU backend too when given
+`--gpu hip` or `--gpu cuda`: without it, a copy that had one loses it, and the
+script says so before it builds. It puts the release binary in
 `$PREFIX/bin` (`PREFIX` is `~/.local` unless set), replacing the old copy only
 once the new one starts. Something that names that copy keeps working when a
 checkout's `target/` is cleaned or rebuilt. It installs `main` and nothing else
