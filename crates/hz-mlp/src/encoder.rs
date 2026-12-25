@@ -839,8 +839,8 @@ pub struct Encoder {
     fronted: Option<Front>,
     /// The threads its blocks are decided on.
     blocks: std::sync::Arc<BlockThreads>,
-    /// Intervals started before that one and not yet collected: up to
-    /// [`AHEAD`] of them on the pool, and as many as a device takes at once
+    /// Intervals started before that one and not yet collected: with it, up
+    /// to [`AHEAD`] of them on the pool, and as many as a device takes at once
     /// where there is one.
     queued: std::collections::VecDeque<Front>,
     /// How many intervals have been decided, which is what a second filter
@@ -1541,8 +1541,8 @@ impl Encoder {
     /// rest.
     ///
     /// The blocks are the longest of the four, and one interval's read nothing
-    /// another's leave, so where there is a pool [`AHEAD`] intervals have
-    /// theirs decided at once, each started as soon as it is prepared.
+    /// another's leave, so where there is a pool each interval's are started
+    /// as soon as it is prepared and collected [`AHEAD`] intervals later.
     ///
     /// The price is that [`Encoder::push`] hands back each interval `AHEAD + 2`
     /// intervals after it is complete — three without a pool — and
@@ -4096,9 +4096,7 @@ impl IntervalDecider {
         payload: &frame::Payload,
     ) {
         let units = interval.units;
-        let Second::Decided(modes) = &interval.second else {
-            unreachable!("a device's intervals are not tried here")
-        };
+        let modes = interval.second.modes();
         let mut restated = 0;
         for (ch, channel) in out.chunks_exact(units).enumerate() {
             let first = payload.first[ch];
@@ -4213,6 +4211,15 @@ enum Second {
 
 #[cfg(hz_gpu)]
 impl Second {
+    /// The choices a device's interval carries.
+    fn modes(&self) -> &[Option<usize>] {
+        match self {
+            Self::Decided(modes) => modes,
+            #[cfg(feature = "parallel")]
+            Self::Untried(_) => unreachable!("a device's intervals are not tried here"),
+        }
+    }
+
     /// The choices, for a device to put its own in.
     fn modes_mut(&mut self) -> &mut [Option<usize>] {
         match self {
@@ -4380,14 +4387,18 @@ fn decide_channel(
     }
 }
 
-/// How many intervals have their blocks decided at once, where there is a pool
-/// for it.
+/// How many intervals after it is started an interval's blocks are collected,
+/// where there is a pool to decide them on.
+///
+/// So this many are under way between two calls of [`Encoder::advance`], and
+/// one more within a call: the oldest is waited for while the interval just
+/// prepared is started.
 ///
 /// An interval alone keeps a thread a channel busy only until its shortest
 /// channel is done, and then waits for its longest. Behind it the next ones'
 /// channels take the threads it leaves. A minute of twelve elements at
-/// `--thorough` on sixteen cores took 1.32 s with two under way, 1.21 with
-/// three and 1.12 with four; past that nothing moved but the memory.
+/// `--thorough` on sixteen cores took 1.32 s with this at two, 1.21 at three
+/// and 1.12 at four; past that nothing moved but the memory.
 const AHEAD: usize = 4;
 
 /// The threads that decide blocks, and each one's search.
@@ -4425,7 +4436,7 @@ impl BlockThreads {
         false
     }
 
-    /// How many intervals are under way at once.
+    /// How many intervals after it is started one is collected.
     fn ahead(&self) -> usize {
         if self.on_a_pool() { AHEAD } else { 1 }
     }
