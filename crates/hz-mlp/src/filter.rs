@@ -68,6 +68,7 @@
 //! [`crate::encoder`].
 
 use crate::huffman;
+use crate::lanes::{self, LANES, Runs};
 use crate::lpc::{self, MAX_ORDER};
 
 /// The last samples a filter predicts from, most recent first.
@@ -153,9 +154,22 @@ impl Taps {
 
     /// Whether these are the same taps: what a decoder keeps between blocks,
     /// which a history to install is not part of.
+    #[inline]
     pub fn same_taps(&self, other: &Taps) -> bool {
+        // Every place looked at, those past the order for nothing: a slice of
+        // no fixed length is compared by a call, and this is asked of every
+        // path for every candidate.
+        let mut different = 0;
+        for (k, (a, b)) in self
+            .coefficients
+            .iter()
+            .zip(&other.coefficients)
+            .enumerate()
+        {
+            different |= if k < self.order { a ^ b } else { 0 };
+        }
         self.order == other.order
-            && self.coefficients[..self.order] == other.coefficients[..other.order]
+            && different == 0
             && self.coeff_bits == other.coeff_bits
             && self.coeff_shift == other.coeff_shift
     }
@@ -455,6 +469,7 @@ pub(crate) fn trial(history: &[i32], second: Option<usize>) -> usize {
         return TRIAL_BLOCKS * Filter::default().cost_bits();
     }
     let mut windows = [[0.0; FIT_WINDOW]; GROUP];
+    let mut runs = Runs::new();
     for index in 0..TRIAL_BLOCKS {
         let prepared = second.map(|design| {
             if index % GROUP == 0 {
@@ -476,6 +491,7 @@ pub(crate) fn trial(history: &[i32], second: Option<usize>) -> usize {
             &in_force,
             None,
             prepared,
+            &mut runs,
         );
         total = total.saturating_add(cost);
         in_force = Filter {
@@ -619,7 +635,15 @@ pub fn choose_with(
     in_force: &Filter,
 ) -> (Coding, usize) {
     choose_prepared(
-        second, context, state, samples, residuals, in_force, None, None,
+        second,
+        context,
+        state,
+        samples,
+        residuals,
+        in_force,
+        None,
+        None,
+        &mut Runs::new(),
     )
 }
 
@@ -641,6 +665,7 @@ pub(crate) fn choose_prepared(
     in_force: &Filter,
     stated: Option<(u8, u32)>,
     prepared: Option<&[f64]>,
+    runs: &mut Runs,
 ) -> (Coding, usize) {
     debug_assert_eq!(samples.len(), residuals.len());
     let speaking = if stated.is_some() {
@@ -701,97 +726,166 @@ pub(crate) fn choose_prepared(
     // whole reason a deep filter can pay for itself over a forty-sample block
     // when describing one afresh never could.
     //
-    // The two candidate buffers are the block's own length, and a block is
-    // never longer than the format's largest — so they are arrays rather than
-    // two heap allocations per channel per block.
-    let mut kept_buffer = [0i32; crate::format::MAX_BLOCK];
-    let kept = &mut kept_buffer[..samples.len()];
-    if filtering
-        && fill_residuals(in_force, &state, samples, kept) <= MAX_HUFF_LSBS
-        && let Some(entropy) = best_entropy(kept)
-        && let (codebook, huff_lsbs, bits) = keep(kept, entropy)
-        && bits < best_cost
-    {
-        best_cost = bits;
-        best = Coding {
-            filter: *in_force,
-            codebook,
-            huff_lsbs,
+    // It is run beside the others, unless it feeds back more taps than they
+    // may, and from what the decoder holds: a history it brought with it was
+    // installed when it was first written, and is not written again.
+    let mut lanes = Lanes::new(state);
+    let alone = best_cost <= speaking
+        || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0));
+    let beside = filtering && in_force.iir.order <= lanes::FEEDBACK;
+    if beside {
+        lanes.push(*in_force, state.residual, 0);
+    }
+    if !alone {
+        lanes.fit(second, context, samples, in_force, prepared, runs);
+    }
+    lanes::each_filter(
+        &lanes.filters[..lanes.len],
+        &state.signal,
+        &lanes.histories[..lanes.len],
+        samples,
+        runs,
+    );
+    let mut buffer = [0i32; crate::format::MAX_BLOCK];
+    let candidate = &mut buffer[..samples.len()];
+    if filtering {
+        let extent = if beside {
+            runs.copy(0, candidate);
+            runs.extent(0)
+        } else {
+            (fill_residuals(in_force, &state, samples, candidate) <= MAX_HUFF_LSBS)
+                .then(|| Extent::of(candidate))
         };
-        residuals.copy_from_slice(kept);
-    }
-
-    // Nothing beats a free coding, and nothing still to come costs less than
-    // speaking does. A silent fit from rest would give
-    // no orders in either search, even if the decoder has prior state.
-    if best_cost <= speaking
-        || (plain_bits == 0 && past.iter().rev().take(FIT_CONTEXT).all(|&x| x == 0))
-    {
-        return (best, best_cost);
-    }
-
-    // The fit sees what came before as well as the block itself.
-    let mut context = [0.0f64; FIT_CONTEXT + crate::format::MAX_BLOCK];
-    let carried = past.len().min(FIT_CONTEXT);
-    let total = carried + samples.len();
-    if total > context.len() {
-        fill_residuals(&best.filter, &state, samples, residuals);
-        return (best, best_cost);
-    }
-    if prepared.is_none() {
-        for (slot, sample) in context[..carried]
-            .iter_mut()
-            .zip(&past[past.len() - carried..])
+        if let Some(extent) = extent
+            && let Some(entropy) = best_entropy_of(Some(extent), candidate, usize::MAX)
+            && let (codebook, huff_lsbs, cost) = keep(candidate, entropy)
+            && cost < best_cost
         {
-            *slot = f64::from(*sample);
-        }
-        for (slot, sample) in context[carried..total].iter_mut().zip(samples) {
-            *slot = f64::from(*sample);
+            best_cost = cost;
+            best = Coding {
+                filter: *in_force,
+                codebook,
+                huff_lsbs,
+            };
+            residuals.copy_from_slice(candidate);
         }
     }
-    let mut scratch_buffer = [0i32; crate::format::MAX_BLOCK];
-    let scratch = &mut scratch_buffer[..samples.len()];
-    // Only when no second filter is in force: with one, every candidate is a
-    // pair built on it and this fit is never looked at. Computing it anyway
-    // was a Levinson-Durbin over the whole context per block, thrown away.
-    if second.is_none() {
-        let fitted = lpc::fit(&context[..total], MAX_ORDER);
-        for order in 1..=fitted.orders {
-            let Some(quantised) = lpc::quantise(&fitted.coefficients[order - 1], order) else {
-                continue;
+    for lane in usize::from(beside)..lanes.len {
+        let Some(extent) = runs.extent(lane) else {
+            continue;
+        };
+        // Only a coding under what is left of the best cost once the
+        // description is paid can win, so nothing at or above it need be
+        // priced. `description` is a share of each filter's description
+        // rather than the whole of it: see [`crate::rate`].
+        let description = speaking + lanes.described[lane];
+        let budget = best_cost.saturating_sub(description);
+        if !may_cost_less(&extent, samples.len(), budget) {
+            continue;
+        }
+        runs.copy(lane, candidate);
+        // Under the budget, so cheaper than the best.
+        if let Some((codebook, huff_lsbs, bits)) = best_entropy_of(Some(extent), candidate, budget)
+        {
+            best_cost = bits + description;
+            best = Coding {
+                filter: lanes.filters[lane],
+                codebook,
+                huff_lsbs,
             };
-            let filter = Filter {
-                fir: describe(&quantised.coefficients, order),
-                iir: Taps::default(),
-                shift: quantised.shift,
-            };
-            if fill_residuals(&filter, &state, samples, scratch) > MAX_HUFF_LSBS {
-                continue;
-            }
-            consider(
-                &filter,
-                scratch,
-                &mut best,
-                &mut best_cost,
-                residuals,
-                speaking
-                    + crate::rate::filters(
-                        filter.fir.cost_bits(),
-                        if in_force.iir.order > 0 {
-                            filter.iir.cost_bits()
-                        } else {
-                            0
-                        },
-                    ),
-            );
+            residuals.copy_from_slice(candidate);
         }
     }
 
-    // With a second filter in front, the first is fitted to what it leaves.
-    // The shift is shared, so it is capped where the second's taps still fit
-    // the coefficient field.
-    let mut filtered = [0.0f64; FIT_CONTEXT + crate::format::MAX_BLOCK];
-    if let Some(second) = second.map(|index| SECOND_FILTERS[index]) {
+    // plain copied the samples up front. Only a winning filter
+    // overwrites those residuals.
+    (best, best_cost)
+}
+
+/// The filters a block is tried with, in the order that breaks ties, each
+/// from the residual history it runs over and with what a block is charged for
+/// describing it.
+struct Lanes {
+    state: State,
+    filters: [Filter; LANES],
+    histories: [[i32; MAX_IIR_ORDER]; LANES],
+    described: [usize; LANES],
+    len: usize,
+}
+
+// The filter in force, and either every order alone or, with a second filter,
+// every order it leaves room for from two histories.
+const _: () = assert!(MAX_ORDER < LANES && 2 * (MAX_ORDER - 1) < LANES);
+
+impl Lanes {
+    fn new(state: State) -> Self {
+        Self {
+            state,
+            filters: [Filter::default(); LANES],
+            histories: [[0; MAX_IIR_ORDER]; LANES],
+            described: [0; LANES],
+            len: 0,
+        }
+    }
+
+    /// Add a filter, run from `history`.
+    fn push(&mut self, filter: Filter, history: [i32; MAX_IIR_ORDER], described: usize) {
+        self.filters[self.len] = filter;
+        self.histories[self.len] = history;
+        self.described[self.len] = described;
+        self.len += 1;
+    }
+
+    /// Add what a fit over the block and what came before it offers.
+    fn fit(
+        &mut self,
+        second: Option<usize>,
+        past: &[i32],
+        samples: &[i32],
+        in_force: &Filter,
+        prepared: Option<&[f64]>,
+        runs: &mut Runs,
+    ) {
+        let mut context = [0.0f64; FIT_CONTEXT + crate::format::MAX_BLOCK];
+        let carried = past.len().min(FIT_CONTEXT);
+        let total = carried + samples.len();
+        if prepared.is_none() {
+            let inputs = past[past.len() - carried..].iter().chain(samples);
+            for (slot, sample) in context.iter_mut().zip(inputs) {
+                *slot = f64::from(*sample);
+            }
+        }
+        // Only when no second filter is in force: with one, every candidate is
+        // a pair built on it and this fit is never looked at.
+        let Some(second) = second.map(|index| SECOND_FILTERS[index]) else {
+            let fitted = lpc::fit(&context[..total], MAX_ORDER);
+            for order in 1..=fitted.orders {
+                let Some(quantised) = lpc::quantise(&fitted.coefficients[order - 1], order) else {
+                    continue;
+                };
+                let filter = Filter {
+                    fir: describe(&quantised.coefficients, order),
+                    iir: Taps::default(),
+                    shift: quantised.shift,
+                };
+                let second = if in_force.iir.order > 0 {
+                    filter.iir.cost_bits()
+                } else {
+                    0
+                };
+                self.push(
+                    filter,
+                    self.state.residual,
+                    crate::rate::filters(filter.fir.cost_bits(), second),
+                );
+            }
+            return;
+        };
+
+        // With a second filter in front, the first is fitted to what it
+        // leaves. The shift is shared, so it is capped where the second's taps
+        // still fit the coefficient field.
+        //
         // The same design as the second filter in force is the same filter,
         // whatever shift its taps were quantised at: the residuals the decoder
         // holds are its history, and the shift is kept where it is so that
@@ -802,12 +896,13 @@ pub(crate) fn choose_prepared(
         } else {
             shift_that_fits(second)
         };
+        let mut filtered = [0.0f64; FIT_CONTEXT + crate::format::MAX_BLOCK];
         let window = prepared.unwrap_or_else(|| {
             prefilter(&context[..total], second, &mut filtered[..total]);
             &filtered[..total]
         });
         let fitted = lpc::fit(window, MAX_ORDER - second.len());
-        let (filters, warm) = pairs(&fitted, second, cap, past);
+        let (filters, warm) = pairs(&fitted, second, cap, past, runs);
         for (filter, history) in filters.into_iter().zip(&warm).take(fitted.orders) {
             if filter.fir.order == 0 {
                 continue;
@@ -822,51 +917,23 @@ pub(crate) fn choose_prepared(
             } else {
                 0
             };
-            // The decoder's history was made with the previous first
-            // filter. Also try the history this pair would have left.
-            // Reuse the in-force candidate's scratch for the second
-            // history. Price the current history first to preserve ties.
-            let installed = install(history, filter.iir.order);
-            let fresh = installed.values[..MAX_IIR_ORDER].try_into().unwrap();
-            let [current_width, fresh_width] = short_histories(
-                &filter,
-                &state.signal,
-                [state.residual, fresh],
-                samples,
-                [scratch, kept],
+            let fir = filter.fir.cost_bits();
+            self.push(
+                filter,
+                self.state.residual,
+                crate::rate::filters(fir, second),
             );
-            if current_width <= MAX_HUFF_LSBS {
-                consider(
-                    &filter,
-                    scratch,
-                    &mut best,
-                    &mut best_cost,
-                    residuals,
-                    speaking + crate::rate::filters(filter.fir.cost_bits(), second),
-                );
-            }
-            if fresh_width <= MAX_HUFF_LSBS {
-                let mut with_state = filter;
-                with_state.iir.state = Some(installed);
-                consider(
-                    &with_state,
-                    kept,
-                    &mut best,
-                    &mut best_cost,
-                    residuals,
-                    speaking
-                        + crate::rate::filters(
-                            with_state.fir.cost_bits(),
-                            with_state.iir.cost_bits(),
-                        ),
-                );
-            }
+            // The decoder's history was made with the previous first
+            // filter. Also try the history this pair would have left, as a
+            // state block can carry it.
+            let installed = install(history, filter.iir.order);
+            let history = std::array::from_fn(|back| installed.values[back]);
+            let mut with_state = filter;
+            with_state.iir.state = Some(installed);
+            let second = with_state.iir.cost_bits();
+            self.push(with_state, history, crate::rate::filters(fir, second));
         }
     }
-
-    // plain copied the samples up front. Only a winning filter
-    // overwrites those residuals.
-    (best, best_cost)
 }
 
 /// The pairs a fit offers on one second filter, their shift capped at `cap`,
@@ -877,6 +944,7 @@ pub(crate) fn pairs(
     second: &[f64],
     cap: u32,
     past: &[i32],
+    runs: &mut Runs,
 ) -> ([Filter; MAX_ORDER], [[i32; MAX_IIR_ORDER]; MAX_ORDER]) {
     // Neighbouring FIR orders often use the same shift. Only
     // that shift affects the quantisation of this fixed IIR design.
@@ -906,6 +974,7 @@ pub(crate) fn pairs(
         &filters,
         fitted.orders,
         &past[past.len().saturating_sub(WARM_UP)..],
+        runs,
     );
     (filters, warm)
 }
@@ -936,61 +1005,30 @@ pub(crate) fn same_design(taps: &Taps, shift: u32, design: &[f64]) -> bool {
 /// past where the start stops mattering.
 const WARM_UP: usize = 64;
 
-/// Last two residuals from rest for each fitted FIR order. Warm three
-/// neighbouring orders together so the CPU can advance independent
-/// feedback chains while sharing the same zero-padded input. The one-
-/// and two-tap designs never read older history. As in the fit above,
-/// unused coefficients (including rejected orders) are zero.
+/// Last residuals from rest for each fitted FIR order, all run side by side.
+/// Unused coefficients (including rejected orders) are zero.
 fn warm_histories(
     filters: &[Filter; MAX_ORDER],
     orders: usize,
     samples: &[i32],
+    runs: &mut Runs,
 ) -> [[i32; MAX_IIR_ORDER]; MAX_ORDER] {
     let mut result = [[0; MAX_IIR_ORDER]; MAX_ORDER];
-    let mut input = [0; MAX_ORDER + WARM_UP];
-    input[MAX_ORDER..MAX_ORDER + samples.len()].copy_from_slice(samples);
-    let input = &input[..MAX_ORDER + samples.len()];
-    // Each group starts at a known order, so its dot products unroll.
-    #[inline(always)]
-    fn group<const FIRST: usize>(input: &[i32], f: &[Filter], out: &mut [[i32; MAX_IIR_ORDER]]) {
-        let mut prev = [0i64; 3];
-        let mut older = [0i64; 3];
-        let mut overflow = [0u64; 3];
-        for window in input.windows(MAX_ORDER + 1) {
-            for j in 0..3 {
-                let mut sum = 0i64;
-                for k in 0..(FIRST + j) {
-                    sum +=
-                        i64::from(f[j].fir.coefficients[k]) * i64::from(window[MAX_ORDER - 1 - k]);
-                }
-                let [a, b, ..] = f[j].iir.coefficients;
-                let prediction =
-                    (sum + i64::from(b) * older[j] + i64::from(a) * prev[j]) >> f[j].shift;
-                let value = i64::from(window[MAX_ORDER]) - prediction;
-                // Narrow every feedback value to keep subsequent products
-                // bounded. Replay only the overflowing lane with saturation.
-                overflow[j] |= (value ^ (value >> 63)) as u64;
-                older[j] = prev[j];
-                prev[j] = i64::from(value as i32);
-            }
-        }
-        for j in 0..3 {
-            if overflow[j] > i32::MAX as u64 {
-                out[j] = history_after(&f[j], &input[MAX_ORDER..]).residual;
-            } else {
-                out[j][0] = prev[j] as i32;
-                out[j][1] = older[j] as i32;
-            }
-        }
+    let filters = &filters[..orders];
+    // From rest a run no longer than what it leaves is not worth a kernel.
+    let short = samples.len() < MAX_IIR_ORDER;
+    if !short {
+        let rest = [[0; MAX_IIR_ORDER]; MAX_ORDER];
+        lanes::each_filter(filters, &[0; MAX_ORDER], &rest[..orders], samples, runs);
     }
-    if orders >= 3 {
-        group::<1>(input, filters, &mut result);
-    }
-    if orders >= 6 {
-        group::<4>(input, &filters[3..], &mut result[3..]);
-    }
-    for i in (orders.min(6) / 3 * 3)..orders {
-        result[i] = history_after(&filters[i], samples).residual;
+    for (lane, (slot, filter)) in result.iter_mut().zip(filters).enumerate() {
+        // The kernel gives up on a lane that leaves the codec's range, and
+        // this run is only cut where thirty-two bits end.
+        *slot = if short || runs.extent(lane).is_none() {
+            history_after(filter, samples).residual
+        } else {
+            runs.last(lane)
+        };
     }
     result
 }
@@ -1084,38 +1122,6 @@ pub(crate) fn shift_that_fits(taps: &[f64]) -> u32 {
     shift
 }
 
-/// Cost a candidate filter's residuals and keep it if it wins.
-///
-/// `description` is what the block is charged for stating it: a share of each
-/// filter's description rather than the whole of it, because a filter is
-/// described once and kept until it stops paying — see [`crate::rate`], which
-/// holds the shares and what measured them.
-fn consider(
-    filter: &Filter,
-    candidate_residuals: &[i32],
-    best: &mut Coding,
-    best_cost: &mut usize,
-    residuals: &mut [i32],
-    description: usize,
-) {
-    // Only a coding under what is left of the best cost once the description
-    // is paid can win, so the search need not price anything at or above it.
-    let budget = best_cost.saturating_sub(description);
-    let Some((codebook, huff_lsbs, bits)) = best_entropy_within(candidate_residuals, budget) else {
-        return;
-    };
-    let cost = bits + description;
-    if cost < *best_cost {
-        *best_cost = cost;
-        *best = Coding {
-            filter: *filter,
-            codebook,
-            huff_lsbs,
-        };
-        residuals.copy_from_slice(candidate_residuals);
-    }
-}
-
 /// The cheapest way to write these residuals: which codebook, and how many
 /// low bits under it.
 ///
@@ -1158,38 +1164,50 @@ fn best_entropy(residuals: &[i32]) -> Option<(u8, u32, usize)> {
 /// wider field in this codebook can be kept, and the sweep moves on to the
 /// next. Nothing skipped could have been kept, so what is kept is the same.
 pub(crate) fn best_entropy_within(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
+    best_entropy_of(None, residuals, budget)
+}
+
+/// As [`best_entropy_within`], for a block whose extent may be known already.
+pub(crate) fn best_entropy_of(
+    extent: Option<Extent>,
+    residuals: &[i32],
+    budget: usize,
+) -> Option<(u8, u32, usize)> {
     // Keep the entire sweep in one build so the reduction and each
     // cost loop can use the same vector width, including short blocks.
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: this CPU supports AVX2.
-        return unsafe { entropy_avx2(residuals, budget) };
+        return unsafe { entropy_avx2(extent, residuals, budget) };
     }
-    entropy_inner(residuals, budget)
+    entropy_inner(extent, residuals, budget)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn entropy_avx2(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
-    entropy_inner(residuals, budget)
+fn entropy_avx2(
+    extent: Option<Extent>,
+    residuals: &[i32],
+    budget: usize,
+) -> Option<(u8, u32, usize)> {
+    entropy_inner(extent, residuals, budget)
 }
 
-#[inline(always)]
-fn entropy_inner(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
-    /// How far above the narrowest usable width to look. Beyond this the
-    /// symbols have all collapsed onto the middle of the table and the raw
-    /// bits are pure loss.
-    const SWEEP: u32 = 4;
+/// How far above the narrowest usable width to look. Beyond this the
+/// symbols have all collapsed onto the middle of the table and the raw
+/// bits are pure loss.
+const SWEEP: u32 = 4;
 
+#[inline(always)]
+fn entropy_inner(
+    extent: Option<Extent>,
+    residuals: &[i32],
+    budget: usize,
+) -> Option<(u8, u32, usize)> {
     if residuals.is_empty() {
         return None;
     }
-    // Include the first sample in the reduction so a normal block
-    // of forty samples needs no scalar tail.
-    let (lo, hi) = residuals
-        .iter()
-        .fold((i32::MAX, i32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-    let range = (i64::from(lo), i64::from(hi));
+    let extent = extent.unwrap_or_else(|| Extent::of(residuals));
     let mut best = None;
     let mut bound = budget;
     // Keep a constant book in each pricing loop. The raw book always
@@ -1197,15 +1215,19 @@ fn entropy_inner(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
     #[inline(always)]
     fn sweep<const BOOK: u8>(
         residuals: &[i32],
-        (lowest, highest): (i64, i64),
+        extent: &Extent,
         bound: &mut usize,
         best: &mut Option<(u8, u32, usize)>,
     ) {
-        let width = minimum_width(BOOK, lowest, highest);
+        let width = minimum_width(BOOK, extent.lowest.into(), extent.highest.into());
         for w in width..=(width + SWEEP).min(MAX_HUFF_LSBS) {
-            let floor = residuals.len() * (w as usize + huffman::SHORTEST[BOOK as usize]);
-            if floor >= *bound {
+            if residuals.len() * (w as usize + huffman::SHORTEST[BOOK as usize]) >= *bound {
                 break;
+            }
+            // Not a reason to stop: a narrow field takes many steps, and a
+            // wider one may take few.
+            if BOOK != huffman::NONE && extent.least(BOOK, residuals.len(), w) >= *bound {
+                continue;
             }
             let bits = huffman::cost_fitting(BOOK, w, residuals);
             if bits < *bound {
@@ -1214,11 +1236,75 @@ fn entropy_inner(residuals: &[i32], budget: usize) -> Option<(u8, u32, usize)> {
             }
         }
     }
-    sweep::<0>(residuals, range, &mut bound, &mut best);
-    sweep::<1>(residuals, range, &mut bound, &mut best);
-    sweep::<2>(residuals, range, &mut bound, &mut best);
-    sweep::<3>(residuals, range, &mut bound, &mut best);
+    sweep::<0>(residuals, &extent, &mut bound, &mut best);
+    sweep::<1>(residuals, &extent, &mut bound, &mut best);
+    sweep::<2>(residuals, &extent, &mut bound, &mut best);
+    sweep::<3>(residuals, &extent, &mut bound, &mut best);
     best
+}
+
+/// What pricing a block needs to know before it looks at a single residual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Extent {
+    pub lowest: i32,
+    pub highest: i32,
+    /// The sum of every residual's distance from the pair nought and minus
+    /// one, which is how the codebooks see them.
+    pub sum: u32,
+}
+
+impl Extent {
+    #[inline(always)]
+    fn of(residuals: &[i32]) -> Self {
+        let (lowest, highest, sum) =
+            residuals
+                .iter()
+                .fold((i32::MAX, i32::MIN, 0u32), |(lowest, highest, sum), &x| {
+                    // Wider than any filter may leave one, a residual counts
+                    // for less than it is, so that no block's sum overflows:
+                    // it only ever bounds a cost from below.
+                    let distance = ((x ^ (x >> 31)) as u32).min(1 << 24);
+                    (lowest.min(x), highest.max(x), sum.wrapping_add(distance))
+                });
+        Self {
+            lowest,
+            highest,
+            sum,
+        }
+    }
+
+    /// Fewer bits than which a codebook does not write a block of `len` at
+    /// `width` low bits.
+    ///
+    /// A residual takes a bit for each step of the field its distance spans
+    /// over what the codebook spends on none, and the steps of a block are no
+    /// fewer than its whole distance leaves after every residual has rounded
+    /// off as much as it can.
+    #[inline(always)]
+    fn least(&self, codebook: u8, len: usize, width: u32) -> usize {
+        let rounded = len as u64 * ((1u64 << width) - 1);
+        let steps = u64::from(self.sum).saturating_sub(rounded) >> width;
+        // The first book's shortest code is three bits long, and stands for
+        // two steps as well as for none.
+        let none = if codebook == 2 { 2 } else { 1 };
+        len * (width as usize + none) + steps as usize
+    }
+}
+
+/// Whether any coding could write a block of `len` residuals for less than
+/// `budget`, as far as their extent says. Never `false` where
+/// [`best_entropy_within`] would find one.
+#[inline]
+pub(crate) fn may_cost_less(extent: &Extent, len: usize, budget: usize) -> bool {
+    let (lowest, highest) = (i64::from(extent.lowest), i64::from(extent.highest));
+    let raw = minimum_width(huffman::NONE, lowest, highest);
+    if raw <= MAX_HUFF_LSBS && len * (raw as usize) < budget {
+        return true;
+    }
+    // The first book is never the one that needs the widest field, nor any
+    // field more than one wider.
+    let narrowest = minimum_width(1, lowest, highest);
+    (narrowest..=narrowest + SWEEP + 1).any(|width| extent.least(3, len, width) < budget)
 }
 
 /// The narrowest width `holds` accepts, or `None` if none up to the widest
@@ -1321,21 +1407,8 @@ pub fn plain(samples: &[i32], residuals: &mut [i32]) -> (Coding, usize) {
 /// contiguous prefix and block. The eight possible FIR lengths are
 /// fixed per trial, so the inner dot product can be unrolled.
 fn short_residuals(filter: &Filter, start: &State, samples: &[i32], out: &mut [i32]) -> u32 {
-    short_histories(filter, &start.signal, [start.residual], samples, [out])[0]
-}
-
-/// A pair is tested with both the decoder's current residual history
-/// and a freshly installed one. Its FIR products are identical and the
-/// two feedback chains are independent.
-fn short_histories<const K: usize>(
-    filter: &Filter,
-    signal: &[i32; MAX_ORDER],
-    histories: [[i32; MAX_IIR_ORDER]; K],
-    samples: &[i32],
-    out: [&mut [i32]; K],
-) -> [u32; K] {
     let mut input = [0; MAX_ORDER + crate::format::MAX_BLOCK];
-    for (dst, src) in input.iter_mut().zip(signal.iter().rev()) {
+    for (dst, src) in input.iter_mut().zip(start.signal.iter().rev()) {
         *dst = *src;
     }
     input[MAX_ORDER..MAX_ORDER + samples.len()].copy_from_slice(samples);
@@ -1348,64 +1421,52 @@ fn short_histories<const K: usize>(
         *dst = i64::from(src);
     }
     #[inline(always)]
-    fn run<const N: usize, const K: usize>(
+    fn run<const N: usize>(
         input: &[i32],
         filter: &Filter,
-        histories: [[i32; MAX_IIR_ORDER]; K],
+        residual: &[i32; MAX_IIR_ORDER],
         [a, b]: [i64; 2],
-        out: [&mut [i32]; K],
-    ) -> [u32; K] {
-        let mut prev = histories.map(|h| i64::from(h[0]));
-        let mut older = histories.map(|h| i64::from(h[1]));
-        let mut magnitude = [0u64; K];
-        for (i, window) in input.windows(MAX_ORDER + 1).enumerate() {
+        out: &mut [i32],
+    ) -> u32 {
+        let mut prev = i64::from(residual[0]);
+        let mut older = i64::from(residual[1]);
+        let mut magnitude = 0u64;
+        for (window, slot) in input.windows(MAX_ORDER + 1).zip(out) {
             let mut sum = 0i64;
             for k in 0..N {
                 sum += i64::from(filter.fir.coefficients[k]) * i64::from(window[MAX_ORDER - 1 - k]);
             }
-            for lane in 0..K {
-                // Add the newest feedback last. The older product and
-                // the FIR sum can finish while the previous sample runs.
-                let prediction = if K == 1 && filter.iir.order == 0 {
-                    sum
-                } else {
-                    sum + b * older[lane] + a * prev[lane]
-                } >> filter.shift;
-                let value = i64::from(window[MAX_ORDER]) - prediction;
-                let r = value as i32;
-                // With a single history there is no other chain to
-                // finish. Leave the unwritten suffix untouched.
-                if K == 1 && i64::from(r) != value {
-                    return [u32::MAX; K];
-                }
-                out[lane][i] = r;
-                // Keep the overflow bit even if a later residual fits.
-                // Only i32 values enter the next multiply. A failed
-                // history is discarded independently of the other one.
-                magnitude[lane] |= (value ^ (value >> 63)) as u64;
-                older[lane] = prev[lane];
-                prev[lane] = i64::from(r);
-            }
-        }
-        magnitude.map(|m| {
-            if m > i32::MAX as u64 {
-                u32::MAX
+            // Add the newest feedback last. The older product and
+            // the FIR sum can finish while the previous sample runs.
+            let prediction = if filter.iir.order == 0 {
+                sum
             } else {
-                65 - m.leading_zeros()
+                sum + b * older + a * prev
+            } >> filter.shift;
+            let value = i64::from(window[MAX_ORDER]) - prediction;
+            let r = value as i32;
+            if i64::from(r) != value {
+                return u32::MAX;
             }
-        })
+            *slot = r;
+            magnitude |= (value ^ (value >> 63)) as u64;
+            older = prev;
+            prev = value;
+        }
+        65 - magnitude.leading_zeros()
     }
     let input = &input[..MAX_ORDER + samples.len()];
+    let residual = &start.residual;
     match filter.fir.order {
-        0 => run::<0, K>(input, filter, histories, feedback, out),
-        1 => run::<1, K>(input, filter, histories, feedback, out),
-        2 => run::<2, K>(input, filter, histories, feedback, out),
-        3 => run::<3, K>(input, filter, histories, feedback, out),
-        4 => run::<4, K>(input, filter, histories, feedback, out),
-        5 => run::<5, K>(input, filter, histories, feedback, out),
-        6 => run::<6, K>(input, filter, histories, feedback, out),
-        7 => run::<7, K>(input, filter, histories, feedback, out),
-        8 => run::<8, K>(input, filter, histories, feedback, out),
+        0 => run::<0>(input, filter, residual, feedback, out),
+        1 => run::<1>(input, filter, residual, feedback, out),
+        2 => run::<2>(input, filter, residual, feedback, out),
+        3 => run::<3>(input, filter, residual, feedback, out),
+        4 => run::<4>(input, filter, residual, feedback, out),
+        5 => run::<5>(input, filter, residual, feedback, out),
+        6 => run::<6>(input, filter, residual, feedback, out),
+        7 => run::<7>(input, filter, residual, feedback, out),
+        8 => run::<8>(input, filter, residual, feedback, out),
         _ => unreachable!(),
     }
 }
@@ -1556,6 +1617,57 @@ mod tests {
         p.token = (1 << 29) | (2 << 26) | (12 << 22) | (1 << 10);
         assert_eq!(p.parameters(Some(1), retained).filter, retained);
     }
+
+    /// A filter kept runs from what the decoder holds, whatever history it
+    /// was once installed with and however many taps it feeds back.
+    #[test]
+    fn a_filter_kept_runs_from_the_history_carried() {
+        let state = State {
+            signal: std::array::from_fn(|k| 90_000 - 7_000 * k as i32),
+            residual: [40_000, -30_000, 20_000, -10_000],
+        };
+        for order in 1..=MAX_IIR_ORDER {
+            for installed in [None, Some(install(&[-70_000, 60_000, 5, 6], order))] {
+                let taps = [[230, -120, 0, 0, 0, 0, 0, 0], [90, -60, 40, 25, 0, 0, 0, 0]];
+                let mut in_force = Filter {
+                    fir: describe(&taps[0], 2),
+                    iir: describe(&taps[1], order),
+                    shift: 8,
+                };
+                in_force.iir.coefficients[order..].fill(0);
+                in_force.iir.state = installed;
+                // What the filter predicts from that history, all but a little.
+                let (mut signal, mut past) = (state.signal, state.residual);
+                let mut samples = [0; 40];
+                let mut wanted = [0; 40];
+                for (at, (sample, residual)) in samples.iter_mut().zip(&mut wanted).enumerate() {
+                    let products = |filter: &Taps, held: &[i32]| -> i64 {
+                        filter.coefficients[..filter.order]
+                            .iter()
+                            .zip(held)
+                            .map(|(&tap, &x)| i64::from(tap) * i64::from(x))
+                            .sum()
+                    };
+                    let sum = products(&in_force.fir, &signal) + products(&in_force.iir, &past);
+                    *residual = at as i32 % 3 - 1;
+                    *sample = (sum >> in_force.shift) as i32 + *residual;
+                    signal.rotate_right(1);
+                    signal[0] = *sample;
+                    past.rotate_right(1);
+                    past[0] = *residual;
+                }
+                let context: Vec<i32> = state.signal.iter().rev().copied().collect();
+                for second in [None, Some(0)] {
+                    let mut residuals = [0; 40];
+                    let (coding, _) =
+                        choose_with(second, &context, state, &samples, &mut residuals, &in_force);
+                    assert_eq!(coding.filter, in_force, "order {order}, {second:?}");
+                    assert_eq!(residuals, wanted, "order {order}, {second:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn wide_plain_samples_can_still_use_huffman() {
         for value in [1 << 23, -(1 << 23) - 1, 1 << 24] {
@@ -1601,31 +1713,6 @@ mod tests {
                         let width = ring_residuals(&filter, &state, &samples, &mut reference);
                         assert_eq!(short_residuals(&filter, &state, &samples, &mut fast), width);
                         assert_eq!(reference, fast);
-
-                        let other = State {
-                            residual: [0; MAX_IIR_ORDER],
-                            ..state
-                        };
-                        let mut second = vec![0; len];
-                        let second_width = ring_residuals(&filter, &other, &samples, &mut second);
-                        let mut a = vec![0; len];
-                        let mut b = vec![0; len];
-                        assert_eq!(
-                            short_histories(
-                                &filter,
-                                &state.signal,
-                                [state.residual, other.residual],
-                                &samples,
-                                [&mut a, &mut b]
-                            ),
-                            [width, second_width]
-                        );
-                        if width != u32::MAX {
-                            assert_eq!(a, reference);
-                        }
-                        if second_width != u32::MAX {
-                            assert_eq!(b, second);
-                        }
                     }
                 }
             }
@@ -1663,7 +1750,7 @@ mod tests {
                                 shift,
                             };
                         }
-                        let warm = warm_histories(&filters, orders, &samples);
+                        let warm = warm_histories(&filters, orders, &samples, &mut Runs::new());
                         for (filter, history) in filters[..orders].iter().zip(&warm) {
                             let expected = history_after(filter, &samples).residual;
                             overflowed |= expected[..2]
@@ -1849,7 +1936,7 @@ mod tests {
                     "budget {budget}, {block:?}"
                 );
                 assert_eq!(
-                    entropy_inner(&block, budget),
+                    entropy_inner(None, &block, budget),
                     expected,
                     "portable, budget {budget}, {block:?}"
                 );
@@ -2333,6 +2420,7 @@ mod tests {
                         &in_force,
                         Some(stated),
                         None,
+                        &mut Runs::new(),
                     );
                     if coding.filter != in_force {
                         continue;
@@ -2419,6 +2507,7 @@ mod tests {
                     &in_force,
                     Some(stated),
                     None,
+                    &mut Runs::new(),
                 );
                 let spoken = cheapest + crate::rate::SPEAKING;
                 assert_eq!(cost, silent.min(spoken), "{second:?} at {at}");
