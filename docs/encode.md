@@ -274,6 +274,9 @@ dropped. The **mix** is still decided per block — that is what the weights ram
 over — and it does not need to agree with the metadata, because an overlay's
 metadata is a copy and not a result.
 
+[`--curves`](curves.md) is the exception: the positions are then the redrawn
+path's, the kept elements' among them.
+
 ### What it costs
 
 A source whose direction no element covers at some block is spread over the

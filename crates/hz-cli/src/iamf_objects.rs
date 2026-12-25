@@ -59,6 +59,7 @@ use hz_cluster::scene::Source as SceneSource;
 use hz_core::{Error, Result, speakers};
 use hz_iamf::{Animation, Element, PositionBlock, PositionKind, Subblock};
 use hz_io::container::SampleFormat;
+use hz_programme::cadence::{SPAN, short_ramps};
 use hz_programme::fold::{Folder, Member, Mix, Reader};
 use hz_programme::follow::Following;
 use hz_programme::mix::{Mixer, Mixing};
@@ -67,7 +68,7 @@ use hz_programme::path::Path;
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
-use hz_programme::{Part, parts_of};
+use hz_programme::{Part, curve_parts, parts_of};
 use hz_render::{Keyframe, Layout, Mixdown};
 use std::io::Write;
 use std::sync::Arc;
@@ -99,11 +100,8 @@ fn path_subblocks(path: &Path, a: i64, b: i64, hint: &mut usize, out: &mut Vec<S
             (b.min(0), p, p)
         } else {
             let segment = *path.segment(t as u64, hint);
-            let end = if segment.end == u64::MAX {
-                b
-            } else {
-                b.min(segment.end as i64)
-            };
+            // One that ends past any signed sample, or never, outlasts `b`.
+            let end = i64::try_from(segment.end).map_or(b, |end| b.min(end));
             let from = segment.at(t as u64).position;
             let to = segment.at(end as u64).position;
             (end, from, to)
@@ -556,7 +554,14 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
             "floating-point audio; the master formats this reads are integer PCM",
         ));
     }
-    let parts = parts_of(path, &source)?;
+    let mut parts = parts_of(path, &source)?;
+    // Whose path is in long lines, which only a path is.
+    let mut restate = vec![false; parts.len()];
+    if config.curves {
+        let (done, which) = curve_parts(&mut parts, source.sample_rate());
+        eprintln!("note: {done}");
+        restate = which;
+    }
     if parts.is_empty() {
         return Err(Error::unsupported(path, "nothing in it to carry"));
     }
@@ -567,7 +572,10 @@ pub(crate) fn run(config: Config, threads: bool) -> Result<()> {
              elements and the other gives them an element of their own",
         )),
         (Some(sources), None) => run_overlay(&config, kind, source, parts, sources, threads),
-        (None, voices) => run_plain(&config, kind, source, parts, voices.unwrap_or(0), threads),
+        (None, voices) => {
+            let voices = voices.unwrap_or(0);
+            run_plain(&config, kind, source, parts, &restate, voices, threads)
+        }
     }
 }
 
@@ -578,6 +586,7 @@ fn run_plain(
     kind: PositionKind,
     source: Source,
     parts: Vec<Part>,
+    restate: &[bool],
     voices: usize,
     threads: bool,
 ) -> Result<()> {
@@ -691,7 +700,10 @@ fn run_plain(
         routes: bed.as_ref().map_or_else(Vec::new, |bed| bed.routes.clone()),
         width: bed_width,
         dialogue: match dialogue {
-            Some(layout) => Some((dialogue_first, Voices::new(&layout, &parts, &rendered)?)),
+            Some(layout) => Some((
+                dialogue_first,
+                Voices::new(&layout, &parts, &rendered, restate, source.frames())?,
+            )),
             None => None,
         },
     };
@@ -1044,6 +1056,15 @@ fn run_overlay(
         said.push(bed_said(bed, &parts[..kept]));
     }
 
+    // The paths are taken from the updates as they are; what is left to do
+    // with them is to place an element by the one in force at a block's end,
+    // which with `--curves` is where the element then is, whoever drew it.
+    let mut parts = parts;
+    for part in parts.iter_mut().filter(|_| config.curves) {
+        if let Part::Object { keyframes, .. } = part {
+            *keyframes = short_ramps(keyframes, SPAN, source.frames());
+        }
+    }
     let feed = Feed::Overlaid(Box::new(Overlay {
         live: parts
             .iter()
@@ -1120,7 +1141,13 @@ struct Voices {
 }
 
 impl Voices {
-    fn new(layout: &hz_iamf::Layout, parts: &[Part], voices: &[usize]) -> Result<Self> {
+    fn new(
+        layout: &hz_iamf::Layout,
+        parts: &[Part],
+        voices: &[usize],
+        restate: &[bool],
+        frames: u64,
+    ) -> Result<Self> {
         let room = Layout {
             name: layout.name,
             speakers: layout.labels.iter().map(|label| canonical(label)).collect(),
@@ -1133,7 +1160,11 @@ impl Voices {
                 let Part::Object { channel, keyframes } = &parts[part] else {
                     unreachable!("a voice is an object")
                 };
-                following.object(index, keyframes);
+                if restate[part] {
+                    following.object(index, &short_ramps(keyframes, SPAN, frames));
+                } else {
+                    following.object(index, keyframes);
+                }
                 *channel
             })
             .collect();
@@ -3624,5 +3655,17 @@ mod tests {
         let mut wide = vec![Element::Channels(hz_iamf::layout::SEVEN_ONE_FOUR)];
         wide.extend([object; 13]);
         assert_eq!(profile_name(&wide), "advanced-2");
+    }
+
+    /// An update can be stated for a sample no signed number reaches, and what
+    /// comes before it is still there.
+    #[test]
+    fn a_segment_that_ends_past_every_unit_fills_the_unit() {
+        let path = Path::new(&[keyframe(0, 0.5, 1.0, 0), keyframe(1 << 63, -0.5, 1.0, 0)]);
+        let mut out = Vec::new();
+        path_subblocks(&path, -312, 712, &mut 0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].duration, 1024);
+        assert_eq!(out[0].animation, Animation::Step([0.5, 1.0, 0.0]));
     }
 }

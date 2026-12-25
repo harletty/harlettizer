@@ -53,10 +53,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # Link-time optimisation across the crates, for the archives alone: a
+      # local or CI build stays quick. It changes no processor requirement;
+      # `target-cpu` would, and must stay out of here.
       - name: Build (release)
         run: cargo build --release --locked -p hz-cli --features opus
         env:
           RUSTFLAGS: -D warnings
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
 
       - name: No libopus to install beside it
         if: runner.os != 'Windows'

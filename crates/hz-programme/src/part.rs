@@ -8,6 +8,8 @@
 //! — an element pinned at its speaker, a channel of a bed element, an object
 //! that never moves — is the writer's.
 
+use crate::cadence;
+use crate::curve::{self, Settings};
 use crate::source::{Source, keyframes_of, tracks};
 use hz_core::{Error, Result, speakers};
 use hz_io::adm::model::TypeDefinition;
@@ -140,6 +142,62 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
     parts.extend(lfe.map(|channel| Part::Lfe { channel }));
     parts.extend(rest);
     Ok(parts)
+}
+
+/// What [`curve_parts`] did to a programme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Redrawn {
+    /// Objects with a movement redrawn, of `of` in all.
+    pub objects: usize,
+    pub of: usize,
+    /// Movements redrawn, an axis at a time.
+    pub movements: usize,
+}
+
+impl std::fmt::Display for Redrawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} movements redrawn as curves, on {} of {} objects",
+            self.movements, self.objects, self.of
+        )
+    }
+}
+
+/// Take the steps of the payload's grid out of every object's path — see
+/// [`crate::curve`] — which leaves an object nobody rounded as it was. Says
+/// what it did, and which parts move in lines that may last seconds: those it
+/// did it to, and those that came with a ramp that long, as a description
+/// that was redrawn once already has them.
+///
+/// A writer that states objects any other way than as paths wants those, and
+/// only those, through [`crate::cadence`] next.
+pub fn curve_parts(parts: &mut [Part], sample_rate: u32) -> (Redrawn, Vec<bool>) {
+    let mut redrawn = Redrawn::default();
+    let which = parts
+        .iter_mut()
+        .map(|part| match part {
+            Part::Object { keyframes, .. } => {
+                redrawn.curve(keyframes, sample_rate) || cadence::too_long(keyframes)
+            }
+            _ => false,
+        })
+        .collect();
+    (redrawn, which)
+}
+
+impl Redrawn {
+    /// Redraw one object's path, and count it. Whether anything was redrawn.
+    pub fn curve(&mut self, keyframes: &mut Vec<Keyframe>, sample_rate: u32) -> bool {
+        let curved = curve::curve(keyframes, sample_rate, &Settings::default());
+        self.of += 1;
+        if curved.movements > 0 {
+            self.objects += 1;
+            self.movements += curved.movements;
+            *keyframes = curved.keyframes;
+        }
+        curved.movements > 0
+    }
 }
 
 #[cfg(test)]

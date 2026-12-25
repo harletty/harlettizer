@@ -3,6 +3,8 @@
 mod ac3;
 mod batch;
 mod convert;
+#[cfg(test)]
+mod curves_tests;
 mod dts;
 mod encode;
 #[cfg(test)]
@@ -110,6 +112,15 @@ enum Command {
         /// The BW64 file to write, or the `.atmos` config of the set to write.
         output: PathBuf,
 
+        /// Draw objects' movements as the curves they were before they were
+        /// rounded to the steps object metadata codes a position in: see
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
+        ///
+        /// A converted file has positions of any precision, so nothing of the
+        /// curve is lost on the way.
+        #[arg(long)]
+        curves: bool,
+
         /// Which presentation of the master set to convert.
         #[arg(long, default_value_t = 0)]
         presentation: usize,
@@ -133,6 +144,17 @@ enum Command {
         /// Stop after this many frames of audio.
         #[arg(long)]
         frames: Option<u64>,
+
+        /// Draw objects' movements as the curves they were before they were
+        /// rounded to the steps object metadata codes a position in: see
+        /// `docs/curves.md`. An object that never was rounded keeps its
+        /// path.
+        ///
+        /// The stream then states every position five times more finely, by the
+        /// extended object element: a decoder that does not know it plays the
+        /// nearest step.
+        #[arg(long)]
+        curves: bool,
 
         /// Read the master's audio from one mono WAV per waveform,
         /// `<PREFIX>_<n>.wav` with n from 0 in the master's own order (its
@@ -391,6 +413,16 @@ enum Command {
         #[arg(long, requires = "eac3")]
         joc: bool,
 
+        /// Draw objects' movements as the curves they were before they were
+        /// rounded to the steps object metadata codes a position in: see
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
+        ///
+        /// With `--joc` the stream then states every position five times more
+        /// finely, by the extended object element: a decoder that does not know
+        /// it plays the nearest step.
+        #[arg(long)]
+        curves: bool,
+
         /// Report progress on standard error.
         #[arg(long)]
         progress: bool,
@@ -479,6 +511,12 @@ enum Command {
         /// Stop after this many frames of audio.
         #[arg(long)]
         frames: Option<u64>,
+
+        /// Draw objects' movements as the curves they were before they were
+        /// rounded to the steps object metadata codes a position in: see
+        /// `docs/curves.md`. An object that never was rounded keeps its path.
+        #[arg(long)]
+        curves: bool,
 
         /// Read the master's audio from one mono WAV per waveform; see
         /// `encode --mono-prefix`.
@@ -874,12 +912,14 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
     let result = match cli.command {
         Command::EncodeBatch { no_reuse } => return batch::serve(cli.config, no_reuse),
         Command::Convert {
+            curves,
             input,
             output,
             presentation,
-        } => convert::run(&input, &output, presentation),
+        } => convert::run(&input, &output, presentation, curves),
         Command::Encode {
             acceleration,
+            curves,
             input,
             out,
             frames,
@@ -928,6 +968,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             let settings = hz_io::settings::Settings::load(cli.config.as_deref());
             drc.and_then(|drc| {
                 session.run(encode::Config {
+                    curves,
                     gpu: acceleration.request(),
                     input,
                     out,
@@ -956,6 +997,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
         }
         Command::Ac3 {
             acceleration,
+            curves,
             input,
             out,
             frames,
@@ -978,6 +1020,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             };
             layout.and_then(|layout| {
                 ac3::run(ac3::Config {
+                    curves,
                     gpu: acceleration.request(),
                     input,
                     out,
@@ -1044,6 +1087,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             })
         }
         Command::Iamf {
+            curves,
             input,
             out,
             frames,
@@ -1116,6 +1160,7 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             let mixing = mixing.mixing(&input);
             codec.and_then(|codec| {
                 iamf::run(iamf::Config {
+                    curves,
                     opus_batch: iamf::batch(opus_batch),
                     input,
                     out,
