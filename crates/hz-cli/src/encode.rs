@@ -1207,7 +1207,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 // One span written, a unit at a time: whether the writer
                 // wants the next one.
                 let mut write = |produced: Result<Produced>| -> Result<bool> {
-                    #[cfg(hz_gpu)]
                     if produced.is_err() {
                         stream
                             .write_all(&encoder.stop_on_input_error())
@@ -1501,7 +1500,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     let run = match run {
                         Ok(run) => run,
                         Err(Stopped::Read(why)) => {
-                            #[cfg(hz_gpu)]
                             stream
                                 .write_all(&encoder.stop_on_input_error())
                                 .map_err(|e| Error::io(&config.out, e))?;
@@ -5145,12 +5143,12 @@ mod thread_tests {
     /// 48 kHz.
     const SPAN: usize = BLOCK_UNITS * 40;
 
-    /// Twenty-six spans and a short one: enough for the fold's look-ahead
+    /// Thirty-eight spans and a short one: enough for the fold's look-ahead
     /// to fill and drain, for the last unit to be a tail — twenty-five
     /// units and ten samples — and for a read that fails part way to leave
-    /// a stream: the encoder hands an interval of four spans back three
+    /// a stream: the encoder hands an interval of four spans back six
     /// intervals after it is complete.
-    const SAMPLES: usize = 26 * SPAN + 1010;
+    const SAMPLES: usize = 38 * SPAN + 1010;
 
     /// The master's objects: with its 7.1 bed, thirteen with a position and
     /// fourteen elements, more than any of the folds below keep.

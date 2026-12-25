@@ -799,6 +799,10 @@ pub struct Encoder {
     /// interval, decided at its start on the interval it is about to meet — an
     /// index into the designs, or none. See [`crate::filter::pick_second`].
     second_mode: Vec<Option<usize>>,
+    /// What the last interval's choice of them is being tried on, where it is
+    /// left to the interval's own jobs and `second_mode` does not have it.
+    #[cfg(feature = "parallel")]
+    untried: Option<std::sync::Arc<Vec<Vec<i32>>>>,
     /// How hard that decision searches, for the intervals completed from here
     /// on: one already complete keeps what it was completed under, see
     /// [`Deferred`].
@@ -830,10 +834,13 @@ pub struct Encoder {
     /// buffers. Out of the encoder while it works on one interval beside the
     /// preparing of the next — see [`IntervalDecider`].
     back: Option<IntervalDecider>,
-    /// The interval that is prepared and not yet decided block by block.
+    /// The interval prepared last, its blocks being decided if they are here.
     fronted: Option<Front>,
-    /// With HIP, allow a bounded number of extra intervals between submission and consumption.
-    #[cfg(hz_gpu)]
+    /// The threads its blocks are decided on.
+    blocks: std::sync::Arc<BlockThreads>,
+    /// Intervals started before that one and not yet collected: with it, up
+    /// to [`AHEAD`] of them on the pool, and as many as a device takes at once
+    /// where there is one.
     queued: std::collections::VecDeque<Front>,
     /// How many intervals have been decided, which is what a second filter
     /// decided every other restart counts.
@@ -1002,6 +1009,25 @@ impl Encoder {
     fn on(config: Config, threads: fn(usize) -> Threads) -> Result<Self, Unsupported> {
         let coded = config.resolve()?;
         let threads = std::sync::Arc::new(threads(config.channels));
+        // A pool of its own, of a thread a channel: a channel's blocks
+        // are decided one after another, so each walks its interval
+        // on one thread and a thread fewer than the channels is a
+        // second round for the ones left over. Sharing the encoder's,
+        // the blocks took threads the preparing of the next interval
+        // was waiting for: five minutes of an overlay at twelve
+        // channels took 11.3 s so, and on a pool of its own 13.5 s at
+        // three threads, 11.5 at four, 10.1 at six, 10.2 at eight and
+        // 10.7 at sixteen — which is why it was two threads for every
+        // three channels while the preparing was heavier than it is.
+        // Once the preparing stopped waking the encoder's pool for
+        // every small pass, a thread a channel took a thirty-second
+        // programme at twelve elements from 0.72 s to 0.69, and from
+        // 0.54 s to 0.49 at `--fast`, where the blocks are the longer
+        // half; a 5.1 fixture from 0.87 s to 0.61.
+        let blocks = std::sync::Arc::new(BlockThreads {
+            threads: Threads::exactly(config.channels),
+            searches: std::sync::Mutex::default(),
+        });
         Ok(Self {
             coded,
             sample_rate: config.sample_rate,
@@ -1012,6 +1038,8 @@ impl Encoder {
                 .collect(),
             output_shift: vec![0; config.channels],
             second_mode: vec![None; config.channels],
+            #[cfg(feature = "parallel")]
+            untried: None,
             effort: Effort::default(),
             #[cfg(hz_gpu)]
             unsettled: None,
@@ -1095,38 +1123,16 @@ impl Encoder {
             decided: None,
             back: Some(IntervalDecider {
                 channels: config.channels,
-                coded,
-                // A pool of its own, of a thread a channel: a channel's blocks
-                // are decided one after another, so each walks its interval
-                // on one thread and a thread fewer than the channels is a
-                // second round for the ones left over. Sharing the encoder's,
-                // the blocks took threads the preparing of the next interval
-                // was waiting for: five minutes of an overlay at twelve
-                // channels took 11.3 s so, and on a pool of its own 13.5 s at
-                // three threads, 11.5 at four, 10.1 at six, 10.2 at eight and
-                // 10.7 at sixteen — which is why it was two threads for every
-                // three channels while the preparing was heavier than it is.
-                // Once the preparing stopped waking the encoder's pool for
-                // every small pass, a thread a channel took a thirty-second
-                // programme at twelve elements from 0.72 s to 0.69, and from
-                // 0.54 s to 0.49 at `--fast`, where the blocks are the longer
-                // half; a 5.1 fixture from 0.87 s to 0.61.
-                threads: std::sync::Arc::new(Threads::exactly(config.channels)),
+                blocks: std::sync::Arc::clone(&blocks),
                 interval_decided: vec![Vec::new(); config.channels],
                 interval_planes: vec![Vec::new(); config.channels],
                 interval_restart: vec![Decided::default(); config.channels],
-                past_residuals: vec![Vec::new(); config.channels],
-                searches: (0..config.channels).map(|_| Default::default()).collect(),
-                effort: Effort::default(),
-                prepared: Vec::new(),
-                past: Vec::new(),
-                second_mode: Vec::new(),
                 stats: Stats::default(),
             }),
+            blocks,
             #[cfg(hz_gpu)]
             gpu: None,
             fronted: None,
-            #[cfg(hz_gpu)]
             queued: Default::default(),
             intervals_decided: 0,
             evolution: Vec::new(),
@@ -1413,13 +1419,13 @@ impl Encoder {
     /// The encoder holds an interval before it writes one, because the
     /// decisions that stand for an interval — the matrices, the second filter
     /// each channel carries — are better made on the interval they will be
-    /// applied to than on the one before it. And it works on four intervals
-    /// at once — one's folds, the one before it prepared, the one before that
-    /// decided block by block, the one before that written — see
+    /// applied to than on the one before it. And it works on several intervals
+    /// at once — one's folds, the one before it prepared, those before that
+    /// decided block by block, the one before them written — see
     /// [`Encoder::advance`]. So all but one push in [`RESTART_INTERVAL`] hands
-    /// back nothing and the last hands back the lot *of the interval three
-    /// before*; the first interval's bytes come with the fourth's last push,
-    /// and [`Encoder::finish`] hands back what is left. A
+    /// back nothing and the last hands back the lot *of an interval some way
+    /// before*: three without the `parallel` feature and six with it.
+    /// [`Encoder::finish`] hands back what is left. A
     /// caller appends what it is given either way, which is what every caller
     /// already did; what it reads of [`Encoder::stats`] is what has been
     /// written, which is everything once it has finished.
@@ -1469,7 +1475,7 @@ impl Encoder {
     /// An empty tail writes nothing: a stream whose length is a whole number
     /// of units is already finished, and a unit that is entirely padding
     /// decodes to no samples and makes a decoder say so. What it hands back
-    /// is everything not yet handed back — the interval [`Encoder::push`] was
+    /// is everything not yet handed back — the intervals [`Encoder::push`] was
     /// holding back, and the last one.
     ///
     /// # Panics
@@ -1519,7 +1525,7 @@ impl Encoder {
     /// is prepared, the one before that is decided block by block and the
     /// one before that is written, and hand that one back.
     ///
-    /// # Why three intervals late
+    /// # Why intervals are late
     ///
     /// Working out an interval's folds is a search over its own samples and
     /// nothing else, and with folds it was a quarter of an encode, on one
@@ -1529,13 +1535,20 @@ impl Encoder {
     /// deciding an interval's blocks keeps a thread a channel busy and no
     /// more, while preparing the next reads only the samples before it. So
     /// the four run side by side, each on its own interval: the writing with
-    /// the [`Writer`] and the blocks with the [`IntervalDecider`] taken out of
-    /// the encoder, the preparing with the rest. The price is that
-    /// [`Encoder::push`] hands back each interval three intervals after it is
-    /// complete, and [`Encoder::finish`] hands back the last four. The stream is byte for byte the same: every interval is worked
-    /// out and decided from the same samples, the same request and the same
-    /// decisions before it, and written with the dynamic range the caller had
-    /// asked for when it was complete.
+    /// the [`Writer`] and the collecting of the blocks with the
+    /// [`IntervalDecider`] taken out of the encoder, the preparing with the
+    /// rest.
+    ///
+    /// The blocks are the longest of the four, and one interval's read nothing
+    /// another's leave, so where there is a pool each interval's are started
+    /// as soon as it is prepared and collected [`AHEAD`] intervals later.
+    ///
+    /// The price is that [`Encoder::push`] hands back each interval `AHEAD + 2`
+    /// intervals after it is complete — three without a pool — and
+    /// [`Encoder::finish`] the ones left. The stream is byte for byte the
+    /// same: every interval is worked out and decided from the same samples,
+    /// the same request and the same decisions before it, and written with the
+    /// dynamic range the caller had asked for when it was complete.
     fn advance(&mut self) -> Vec<u8> {
         let held = std::mem::take(&mut self.pending);
         if held.is_empty() {
@@ -1555,9 +1568,9 @@ impl Encoder {
         let dynamic_range = self.dynamic_range;
         let effort = self.effort;
         let planned = self.deferred.take();
+        self.queued.extend(self.fronted.take());
         #[cfg(hz_gpu)]
-        let fronted = if let Some(gpu) = &self.gpu {
-            self.queued.extend(self.fronted.take());
+        let enough = if let Some(gpu) = &self.gpu {
             let lead = gpu.lead();
             let depth = self.queued.len();
             // The producer can get ahead up to the configured ceiling.
@@ -1569,25 +1582,26 @@ impl Encoder {
                     .front()
                     .and_then(|f| f.gpu.as_ref())
                     .is_none_or(|task| task.ready(depth - 1));
-            if early || depth > lead {
-                self.queued.pop_front()
-            } else {
-                None
-            }
+            early || depth > lead
         } else {
-            self.fronted.take()
+            self.queued.len() >= self.blocks.ahead()
         };
         #[cfg(not(hz_gpu))]
-        let fronted = self.fronted.take();
+        let enough = self.queued.len() >= self.blocks.ahead();
+        let fronted = if enough {
+            self.queued.pop_front()
+        } else {
+            None
+        };
         let decided = self.decided.take();
         let mut writer = self.writer.take().expect("the writer is in the encoder");
         let mut back = self
             .back
             .take()
             .expect("the block decider is in the encoder");
-        // Four intervals at once: this one's folds worked out, the one before
-        // it prepared, the one before that decided block by block, and the one
-        // before that written. None reads what another changes — see
+        // At once: this interval's folds worked out, the one before it
+        // prepared, the oldest under way waited for until its blocks are
+        // decided, and the one before that written. None reads what another changes — see
         // [`Planning`], [`IntervalDecider`] and [`Writer`].
         // The device handles the block search. Reuse the matrix pool for
         // planning and consuming its results while the caller prepares
@@ -1702,9 +1716,9 @@ impl Encoder {
     }
 
     /// On a failed read, emit only the complete intervals that would
-    /// already have been delivered with the standard three-interval lag.
+    /// have been delivered with a lag of three intervals, however many more
+    /// are under way here.
     /// This terminates the stream. Do not follow with push or finish.
-    #[cfg(hz_gpu)]
     pub fn stop_on_input_error(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         if self.queued.is_empty() {
@@ -1741,7 +1755,6 @@ impl Encoder {
             }
             self.gpu.as_ref().unwrap().flush();
         }
-        #[cfg(hz_gpu)]
         while let Some(front) = self.queued.pop_front() {
             let record = self.decide_blocks(front);
             let written = self.writer_mut().write(record);
@@ -1851,9 +1864,8 @@ impl Encoder {
             }
             encoder.prepare(&held, taken_in)
         });
-        self.timed_phase(5, |encoder| {
-            encoder.decide_second_filters(held.len(), effort)
-        });
+        #[cfg_attr(not(hz_gpu), allow(unused_mut))]
+        let mut second = self.timed_phase(5, |encoder| encoder.second_filters(held.len(), effort));
         self.intervals_decided += 1;
         let channels = self.channels;
         let width = self.coded.frame_size;
@@ -1877,7 +1889,7 @@ impl Encoder {
         }
         // The buffers the preparing filled go with the interval; the next one
         // starts from empty ones of the same shape, which it sizes itself.
-        let record = Record {
+        let mut record = Record {
             held,
             dynamic_range,
             prepared: std::mem::replace(&mut self.prepared, vec![Vec::new(); channels]),
@@ -1911,15 +1923,29 @@ impl Encoder {
         #[cfg(hz_gpu)]
         {
             self.unsettled = gpu.as_ref().and_then(gpu::Pending::full_search);
+            // Which may have settled the choice itself.
+            if self.gpu.is_some() {
+                second = Second::Decided(self.second_mode.clone());
+            }
         }
-        let second_mode = self.second_mode.clone();
+        let interval = Interval {
+            units: record.held.len(),
+            width,
+            prepared: std::mem::take(&mut record.prepared),
+            past: before,
+            second,
+            effort,
+        };
+        let blocks = if self.starts_blocks() {
+            Blocks::Started(self.blocks.start(interval))
+        } else {
+            Blocks::Waiting(interval)
+        };
         Front {
             #[cfg(hz_gpu)]
             gpu,
             record,
-            past: before,
-            second_mode,
-            effort,
+            blocks,
         }
     }
 
@@ -2464,9 +2490,6 @@ impl Encoder {
         if self.since_restart != 0 {
             return;
         }
-        let width = self.coded.frame_size;
-        let block = filter::TRIAL_SIZE;
-        let ahead = (units * width).min(filter::TRIAL_BLOCKS * block);
         let restart = self.intervals_decided;
 
         #[cfg(hz_gpu)]
@@ -2477,23 +2500,7 @@ impl Encoder {
         {
             return;
         }
-        // The fit needs a context before the first block it judges, and that
-        // is the previous interval's tail — the only thing about this
-        // decision that still looks backwards, and the same context every
-        // filter choice in the interval will start from.
-        let histories: Vec<Vec<i32>> = self
-            .past
-            .iter()
-            .zip(&self.prepared)
-            .map(|(past, prepared)| {
-                let behind = past.window();
-                let carried = behind.len().min(filter::FIT_CONTEXT);
-                let mut trial = Vec::with_capacity(carried + ahead);
-                trial.extend_from_slice(&behind[behind.len() - carried..]);
-                trial.extend_from_slice(&prepared[..ahead]);
-                trial
-            })
-            .collect();
+        let histories = self.trial_histories(units);
         let plans: Vec<Result<&'static [usize], Option<usize>>> = histories
             .iter()
             .zip(&self.second_mode)
@@ -2556,6 +2563,76 @@ impl Encoder {
                 }
             };
         }
+    }
+
+    /// What each channel's trials of an interval of `units` code: its first
+    /// blocks, and the context before them.
+    fn trial_histories(&self, units: usize) -> Vec<Vec<i32>> {
+        let width = self.coded.frame_size;
+        let block = filter::TRIAL_SIZE;
+        let ahead = (units * width).min(filter::TRIAL_BLOCKS * block);
+        // The fit needs a context before the first block it judges, and that
+        // is the previous interval's tail — the only thing about this
+        // decision that still looks backwards, and the same context every
+        // filter choice in the interval will start from.
+        self.past
+            .iter()
+            .zip(&self.prepared)
+            .map(|(past, prepared)| {
+                let behind = past.window();
+                let carried = behind.len().min(filter::FIT_CONTEXT);
+                let mut trial = Vec::with_capacity(carried + ahead);
+                trial.extend_from_slice(&behind[behind.len() - carried..]);
+                trial.extend_from_slice(&prepared[..ahead]);
+                trial
+            })
+            .collect()
+    }
+
+    /// The second filters of the interval about to be started — chosen, or
+    /// left for its own jobs to choose.
+    ///
+    /// A choice that tries every design reads the interval's samples and no
+    /// choice before it, so a channel's trials go in front of its blocks, on
+    /// the same thread, and nobody waits for them here. At [`Effort::Fast`] a
+    /// restart in two keeps the choice before it, so those are made in order.
+    fn second_filters(&mut self, units: usize, effort: Effort) -> Second {
+        #[cfg(feature = "parallel")]
+        {
+            let untried = self.untried.take();
+            if self.since_restart == 0 && self.starts_blocks() {
+                if effort != Effort::Fast {
+                    let histories = self.trial_histories(units);
+                    let every = |history: &Vec<i32>| {
+                        filter::second_trials(history.len(), None, effort, 0).is_ok()
+                    };
+                    if histories.iter().all(every) {
+                        let histories = std::sync::Arc::new(histories);
+                        self.untried = Some(std::sync::Arc::clone(&histories));
+                        return Second::Untried(histories);
+                    }
+                } else if let Some(histories) = untried {
+                    // A change of effort: what this one may keep is still on
+                    // its way through the interval before. Tried again rather
+                    // than waited for, since it happens once.
+                    let channels: Vec<usize> = (0..self.channels).collect();
+                    self.second_mode = self.threads.map(&channels, |&channel| {
+                        filter::pick_second_here(&histories[channel])
+                    });
+                }
+            }
+        }
+        self.decide_second_filters(units, effort);
+        Second::Decided(self.second_mode.clone())
+    }
+
+    /// Whether an interval's blocks are started as soon as it is prepared.
+    fn starts_blocks(&self) -> bool {
+        #[cfg(hz_gpu)]
+        if self.gpu.is_some() {
+            return false;
+        }
+        self.blocks.on_a_pool()
     }
 
     /// What `channel`'s trial in `mode` cost, from the list they were run as.
@@ -4005,9 +4082,15 @@ struct Front {
     #[cfg(hz_gpu)]
     gpu: Option<gpu::Pending>,
     record: Record,
-    past: Vec<History>,
-    second_mode: Vec<Option<usize>>,
-    effort: Effort,
+    blocks: Blocks,
+}
+
+/// Where an interval's blocks are.
+#[derive(Debug)]
+enum Blocks {
+    /// With a device, or for whoever takes the interval to decide.
+    Waiting(Interval),
+    Started(Started),
 }
 
 /// What decides each block of an interval, channel by channel.
@@ -4021,28 +4104,14 @@ struct Front {
 #[derive(Debug)]
 struct IntervalDecider {
     channels: usize,
-    coded: Coded,
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    threads: std::sync::Arc<Threads>,
+    blocks: std::sync::Arc<BlockThreads>,
     /// The whole interval's per-channel decisions, made in one pass before any
-    /// of it is written — see [`Encoder::decide_interval`]. Indexed
-    /// `[channel][unit]`, with the restarting unit's first block apart.
+    /// of it is written — see [`decide_channel`]. Indexed `[channel][unit]`,
+    /// with the restarting unit's first block apart.
     interval_decided: Vec<Vec<Decided>>,
     /// And its residuals, `[channel]` by unit, laid out like `prepared`.
     interval_planes: Vec<Vec<i32>>,
     interval_restart: Vec<Decided>,
-    /// The last residuals each channel was coded with, most recent last. A
-    /// decoder carries them as the second filter's state, so this encoder has
-    /// to as well — and they are the residuals of whatever filter was actually
-    /// chosen, not of any candidate.
-    past_residuals: Vec<Vec<i32>>,
-    prepared: Vec<Vec<i32>>,
-    past: Vec<History>,
-    second_mode: Vec<Option<usize>>,
-    /// How the interval being decided was asked to be searched, and each
-    /// channel's search over the whole of it: see [`crate::paths`].
-    effort: Effort,
-    searches: Vec<crate::paths::Search>,
     /// What deciding the blocks counts; see [`Encoder::stats`].
     stats: Stats,
 }
@@ -4055,31 +4124,38 @@ impl IntervalDecider {
             #[cfg(hz_gpu)]
             gpu,
             mut record,
-            past,
-            second_mode,
-            effort,
+            blocks,
         } = front;
-        let units = record.held.len();
-        self.prepared = std::mem::take(&mut record.prepared);
-        self.past = past;
-        self.second_mode = second_mode;
-        self.effort = effort;
-        #[cfg(hz_gpu)]
-        let packed = gpu.and_then(|x| x.collect(&mut self.second_mode, &self.threads));
-        #[cfg(hz_gpu)]
-        if let Some((out, payload)) = packed {
-            if payload.verify {
-                self.decide_interval(units);
+        let interval = match blocks {
+            Blocks::Started(started) => {
+                let (interval, blocks) = started.finish();
+                self.take(blocks);
+                interval
             }
-            self.accept_packed(units, &out, &payload);
-            record.packed = Some(payload);
-        } else {
-            self.decide_interval(units);
-        }
-        #[cfg(not(hz_gpu))]
-        self.decide_interval(units);
+            Blocks::Waiting(interval) => {
+                #[cfg(hz_gpu)]
+                let interval = {
+                    let mut interval = interval;
+                    let packed = gpu
+                        .and_then(|x| x.collect(interval.second.modes_mut(), &self.blocks.threads));
+                    if let Some((out, payload)) = packed {
+                        if payload.verify {
+                            self.decide_interval(&interval);
+                        }
+                        self.accept_packed(&interval, &out, &payload);
+                        record.packed = Some(payload);
+                    } else {
+                        self.decide_interval(&interval);
+                    }
+                    interval
+                };
+                #[cfg(not(hz_gpu))]
+                self.decide_interval(&interval);
+                interval
+            }
+        };
         let channels = self.channels;
-        record.prepared = std::mem::take(&mut self.prepared);
+        record.prepared = interval.prepared;
         record.interval_decided =
             std::mem::replace(&mut self.interval_decided, vec![Vec::new(); channels]);
         record.interval_planes =
@@ -4092,7 +4168,14 @@ impl IntervalDecider {
     // side information crosses this stage in the packed path. The next
     // interval starts from its own prepared PCM history.
     #[cfg(hz_gpu)]
-    fn accept_packed(&mut self, units: usize, out: &[filter::Pick], payload: &frame::Payload) {
+    fn accept_packed(
+        &mut self,
+        interval: &Interval,
+        out: &[filter::Pick],
+        payload: &frame::Payload,
+    ) {
+        let units = interval.units;
+        let modes = interval.second.modes();
         let mut restated = 0;
         for (ch, channel) in out.chunks_exact(units).enumerate() {
             let first = payload.first[ch];
@@ -4119,7 +4202,7 @@ impl IntervalDecider {
                 decisions.reserve(units);
             }
             for (i, p) in channel.iter().enumerate() {
-                let coding = p.parameters(self.second_mode[ch], held.in_force());
+                let coding = p.parameters(modes[ch], held.in_force());
                 let d = Decided {
                     coding,
                     write_fir: held.restates_fir(&coding.filter),
@@ -4165,185 +4248,350 @@ impl IntervalDecider {
     /// the block before it left. The writer states the same codings again as
     /// it emits them, which is where the model this walk mirrors actually
     /// moves.
-    fn decide_interval(&mut self, units: usize) {
-        let width = self.coded.frame_size;
-        for (channel, plane) in self.interval_planes.iter_mut().enumerate() {
-            plane.clear();
-            plane.resize(units * width, 0);
-            self.interval_decided[channel].clear();
-            self.interval_decided[channel].resize(units, Decided::default());
+    fn decide_interval(&mut self, interval: &Interval) {
+        let blocks = self.blocks.run(interval);
+        self.take(blocks);
+    }
+
+    /// Take what every channel's walk left.
+    fn take(&mut self, blocks: Vec<ChannelBlocks>) {
+        for (channel, blocks) in blocks.into_iter().enumerate() {
+            self.interval_decided[channel] = blocks.decided;
+            self.interval_planes[channel] = blocks.planes;
+            self.interval_restart[channel] = blocks.restart;
+            self.stats.filters_restated += blocks.restated;
         }
+    }
+}
 
-        let prepared = &self.prepared;
-        let past = &self.past;
-        let past_residuals = &self.past_residuals;
-        let modes = &self.second_mode;
-        let split_at = RESTART_BLOCK;
-        let thorough = self.effort == Effort::Thorough;
+/// An interval on its way through [`decide_channel`]: everything its channels
+/// read and none of them changes.
+#[derive(Debug)]
+struct Interval {
+    units: usize,
+    /// Samples a unit.
+    width: usize,
+    prepared: Vec<Vec<i32>>,
+    /// The past before the interval, each channel's.
+    past: Vec<History>,
+    second: Second,
+    effort: Effort,
+}
 
-        let body = |channel: usize,
-                    search: &mut crate::paths::Search,
-                    planes: &mut Vec<i32>,
-                    decided: &mut Vec<Decided>,
-                    restart_slot: &mut Decided,
-                    restated: &mut u64| {
-            // The three things that cross units, this channel's own.
-            let mut history = past[channel].clone();
-            let mut residuals = past_residuals[channel].clone();
-            // What the decoder holds for this channel when the interval
-            // starts, which is nothing: every interval opens with a restart
-            // header, and a restart header throws away what it held.
-            let mut held = crate::model::Held::default();
-            let mut fits = filter::FitWindows::new();
-            let mut runs = crate::lanes::Runs::new();
-            // Where the interval is searched whole, its codings are known
-            // before the walk, which then only runs them.
-            let planned = thorough.then(|| {
-                search.plan(
-                    modes[channel],
-                    history.window(),
-                    &prepared[channel][..units * width],
-                    width,
-                    split_at,
-                )
-            });
+/// Each channel's second filter through an interval.
+#[derive(Debug)]
+enum Second {
+    Decided(Vec<Option<usize>>),
+    /// To be tried on these, each channel's, before its blocks are decided:
+    /// see [`Encoder::decide_second_filters`].
+    #[cfg(feature = "parallel")]
+    Untried(std::sync::Arc<Vec<Vec<i32>>>),
+}
 
-            for index in 0..units {
-                let samples = &prepared[channel][index * width..(index + 1) * width];
-                let plane = &mut planes[index * width..(index + 1) * width];
-                let restart = index == 0;
-                let split = if restart { split_at } else { 0 };
-
-                if restart {
-                    // A restart header throws away what the decoder was
-                    // holding for this channel.
-                    held = crate::model::Held::default();
-                    let (coding, _) = filter::plain(&samples[..split], &mut plane[..split]);
-                    let write_iir = held.restates_iir(&coding.filter);
-                    *restart_slot = Decided {
-                        // Stated unconditionally: see `decide_restart_block`.
-                        write_fir: true,
-                        write_iir,
-                        write_params: true,
-                        coding,
-                    };
-                    *restated += 1;
-                    held.state(&coding);
-                }
-
-                let state = if restart {
-                    filter::state_from(&samples[..split], &plane[..split])
-                } else {
-                    filter::state_from(history.window(), &residuals)
-                };
-                let coding = if let Some(planned) = planned {
-                    let coding = planned[index];
-                    let needed = filter::residuals_from(
-                        &coding.filter,
-                        state,
-                        &samples[split..],
-                        &mut plane[split..],
-                    );
-                    debug_assert!(filter::usable(&coding.filter, needed));
-                    coding
-                } else {
-                    let window = if restart {
-                        None
-                    } else {
-                        fits.take(
-                            modes[channel],
-                            history.window(),
-                            &prepared[channel][index * width..units * width],
-                            width,
-                        )
-                    };
-                    filter::choose_prepared(
-                        modes[channel],
-                        history.window(),
-                        state,
-                        &samples[split..],
-                        &mut plane[split..],
-                        &if restart {
-                            crate::filter::Filter::default()
-                        } else {
-                            held.in_force()
-                        },
-                        Some((held.codebook, held.huff_lsbs)),
-                        window,
-                        &mut runs,
-                    )
-                    .0
-                };
-                let write_fir = held.restates_fir(&coding.filter);
-                let write_iir = held.restates_iir(&coding.filter);
-                decided[index] = Decided {
-                    write_fir,
-                    write_iir,
-                    write_params: write_fir || write_iir || held.restates(&coding),
-                    coding,
-                };
-                if write_fir {
-                    *restated += 1;
-                }
-                held.state(&coding);
-
-                // What the decoder will carry: the matrixed samples, and the
-                // residuals that were actually written.
-                history.push(samples);
-                residuals.clear();
-                residuals.extend_from_slice(&plane[plane.len().saturating_sub(MAX_IIR_ORDER)..]);
-            }
-            (history, residuals)
-        };
-
-        let mut restated = vec![0u64; self.channels];
-        let searches = &mut self.searches;
-        let carried: Vec<(History, Vec<i32>)> = {
+#[cfg(hz_gpu)]
+impl Second {
+    /// The choices a device's interval carries.
+    fn modes(&self) -> &[Option<usize>] {
+        match self {
+            Self::Decided(modes) => modes,
             #[cfg(feature = "parallel")]
-            if let Some(pool) = &self.threads.0 {
-                use rayon::prelude::*;
-                let planes = &mut self.interval_planes;
-                let decided = &mut self.interval_decided;
-                let restarts = &mut self.interval_restart;
-                pool.install(|| {
-                    planes
-                        .par_iter_mut()
-                        .zip(decided.par_iter_mut())
-                        .zip(restarts.par_iter_mut())
-                        .zip(restated.par_iter_mut())
-                        .zip(searches.par_iter_mut())
-                        .enumerate()
-                        .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
-                        .collect()
-                })
-            } else {
-                self.interval_planes
-                    .iter_mut()
-                    .zip(self.interval_decided.iter_mut())
-                    .zip(self.interval_restart.iter_mut())
-                    .zip(restated.iter_mut())
-                    .zip(searches.iter_mut())
-                    .enumerate()
-                    .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
-                    .collect()
-            }
-            #[cfg(not(feature = "parallel"))]
-            self.interval_planes
-                .iter_mut()
-                .zip(self.interval_decided.iter_mut())
-                .zip(self.interval_restart.iter_mut())
-                .zip(restated.iter_mut())
-                .zip(searches.iter_mut())
-                .enumerate()
-                .map(|(channel, ((((p, d), r), n), s))| body(channel, s, p, d, r, n))
-                .collect()
-        };
-
-        for (channel, (history, residuals)) in carried.into_iter().enumerate() {
-            self.past[channel] = history;
-            self.past_residuals[channel] = residuals;
+            Self::Untried(_) => unreachable!("a device's intervals are not tried here"),
         }
-        self.stats.filters_restated += restated.iter().sum::<u64>();
+    }
+
+    /// The choices, for a device to put its own in.
+    fn modes_mut(&mut self) -> &mut [Option<usize>] {
+        match self {
+            Self::Decided(modes) => modes,
+            #[cfg(feature = "parallel")]
+            Self::Untried(_) => unreachable!("a device's intervals are not tried here"),
+        }
+    }
+}
+
+/// What deciding a channel's interval left.
+#[derive(Debug, Default)]
+struct ChannelBlocks {
+    decided: Vec<Decided>,
+    /// Its residuals, laid out like `prepared`.
+    planes: Vec<i32>,
+    /// The restarting unit's first block, apart.
+    restart: Decided,
+    restated: u64,
+}
+
+/// Decide one channel's blocks through a whole interval, one after another.
+///
+/// # What it reads
+///
+/// The interval's samples, the samples before them, and nothing any other
+/// interval's deciding left: an interval opens with a restart header, which
+/// empties what a decoder holds, residuals included. So two intervals can be
+/// decided at once, or in either order.
+fn decide_channel(
+    interval: &Interval,
+    channel: usize,
+    search: &mut crate::paths::Search,
+) -> ChannelBlocks {
+    let Interval {
+        units,
+        width,
+        effort,
+        ..
+    } = interval;
+    let (units, width) = (*units, *width);
+    let prepared = &interval.prepared[channel];
+    let past = &interval.past[channel];
+    let mode = match &interval.second {
+        Second::Decided(modes) => modes[channel],
+        #[cfg(feature = "parallel")]
+        Second::Untried(histories) => filter::pick_second_here(&histories[channel]),
+    };
+    let split_at = RESTART_BLOCK;
+    let mut decided = vec![Decided::default(); units];
+    let mut planes = vec![0; units * width];
+    let mut restart_slot = Decided::default();
+    let mut restated = 0;
+    // The three things that cross units, this channel's own.
+    let mut history = past.clone();
+    let mut residuals = Vec::new();
+    // What the decoder holds for this channel when the interval
+    // starts, which is nothing: every interval opens with a restart
+    // header, and a restart header throws away what it held.
+    let mut held = crate::model::Held::default();
+    let mut fits = filter::FitWindows::new();
+    let mut runs = crate::lanes::Runs::new();
+    // Where the interval is searched whole, its codings are known
+    // before the walk, which then only runs them.
+    let planned = (*effort == Effort::Thorough).then(|| {
+        search.plan(
+            mode,
+            history.window(),
+            &prepared[..units * width],
+            width,
+            split_at,
+        )
+    });
+
+    for index in 0..units {
+        let samples = &prepared[index * width..(index + 1) * width];
+        let plane = &mut planes[index * width..(index + 1) * width];
+        let restart = index == 0;
+        let split = if restart { split_at } else { 0 };
+
+        if restart {
+            // A restart header throws away what the decoder was
+            // holding for this channel.
+            held = crate::model::Held::default();
+            let (coding, _) = filter::plain(&samples[..split], &mut plane[..split]);
+            let write_iir = held.restates_iir(&coding.filter);
+            restart_slot = Decided {
+                // Stated unconditionally: see `decide_restart_block`.
+                write_fir: true,
+                write_iir,
+                write_params: true,
+                coding,
+            };
+            restated += 1;
+            held.state(&coding);
+        }
+
+        let state = if restart {
+            filter::state_from(&samples[..split], &plane[..split])
+        } else {
+            filter::state_from(history.window(), &residuals)
+        };
+        let coding = if let Some(planned) = planned {
+            let coding = planned[index];
+            let needed = filter::residuals_from(
+                &coding.filter,
+                state,
+                &samples[split..],
+                &mut plane[split..],
+            );
+            debug_assert!(filter::usable(&coding.filter, needed));
+            coding
+        } else {
+            let window = if restart {
+                None
+            } else {
+                fits.take(
+                    mode,
+                    history.window(),
+                    &prepared[index * width..units * width],
+                    width,
+                )
+            };
+            filter::choose_prepared(
+                mode,
+                history.window(),
+                state,
+                &samples[split..],
+                &mut plane[split..],
+                &if restart {
+                    crate::filter::Filter::default()
+                } else {
+                    held.in_force()
+                },
+                Some((held.codebook, held.huff_lsbs)),
+                window,
+                &mut runs,
+            )
+            .0
+        };
+        let write_fir = held.restates_fir(&coding.filter);
+        let write_iir = held.restates_iir(&coding.filter);
+        decided[index] = Decided {
+            write_fir,
+            write_iir,
+            write_params: write_fir || write_iir || held.restates(&coding),
+            coding,
+        };
+        if write_fir {
+            restated += 1;
+        }
+        held.state(&coding);
+
+        // What the decoder will carry: the matrixed samples, and the
+        // residuals that were actually written.
+        history.push(samples);
+        residuals.clear();
+        residuals.extend_from_slice(&plane[plane.len().saturating_sub(MAX_IIR_ORDER)..]);
+    }
+    ChannelBlocks {
+        decided,
+        planes,
+        restart: restart_slot,
+        restated,
+    }
+}
+
+/// How many intervals after it is started an interval's blocks are collected,
+/// where there is a pool to decide them on.
+///
+/// So this many are under way between two calls of [`Encoder::advance`], and
+/// one more within a call: the oldest is waited for while the interval just
+/// prepared is started.
+///
+/// An interval alone keeps a thread a channel busy only until its shortest
+/// channel is done, and then waits for its longest. Behind it the next ones'
+/// channels take the threads it leaves. A minute of twelve elements at
+/// `--thorough` on sixteen cores took 1.32 s with this at two, 1.21 at three
+/// and 1.12 at four; past that nothing moved but the memory.
+const AHEAD: usize = 4;
+
+/// The threads that decide blocks, and each one's search.
+///
+/// Apart from the encoder's pool: a channel's blocks are decided one after
+/// another, so each walks its interval on one thread, and sharing the
+/// encoder's they took threads the preparing of the next interval was waiting
+/// for.
+#[derive(Debug)]
+struct BlockThreads {
+    threads: Threads,
+    /// The memory of searches nobody is running: see [`crate::paths`].
+    searches: std::sync::Mutex<Vec<crate::paths::Search>>,
+}
+
+impl BlockThreads {
+    /// [`decide_channel`], with a search nobody else has.
+    fn decide(&self, interval: &Interval, channel: usize) -> ChannelBlocks {
+        let idle = || {
+            self.searches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut search = idle().pop().unwrap_or_default();
+        let blocks = decide_channel(interval, channel, &mut search);
+        idle().push(search);
+        blocks
+    }
+
+    /// Whether there is a pool to decide blocks on.
+    fn on_a_pool(&self) -> bool {
+        #[cfg(feature = "parallel")]
+        return self.threads.0.is_some();
+        #[cfg(not(feature = "parallel"))]
+        false
+    }
+
+    /// How many intervals after it is started one is collected.
+    fn ahead(&self) -> usize {
+        if self.on_a_pool() { AHEAD } else { 1 }
+    }
+
+    /// Start deciding an interval, a job to a channel, behind the ones
+    /// already started.
+    #[cfg(feature = "parallel")]
+    fn start(self: &std::sync::Arc<Self>, interval: Interval) -> Started {
+        let pool = self.threads.0.as_ref().expect("a pool to start them on");
+        let channels = interval.prepared.len();
+        let interval = std::sync::Arc::new(interval);
+        let (send, results) = std::sync::mpsc::channel();
+        for channel in 0..channels {
+            let (this, send) = (std::sync::Arc::clone(self), send.clone());
+            let theirs = std::sync::Arc::clone(&interval);
+            pool.spawn_fifo(move || {
+                // A panic goes to whoever waits for the result.
+                let blocks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.decide(&theirs, channel)
+                }));
+                // Before the result is sent, so that whoever has them all
+                // has the interval to itself.
+                drop(theirs);
+                // Nobody is waiting if the encoder was dropped.
+                let _ = send.send((channel, blocks));
+            });
+        }
+        Started {
+            interval,
+            results: std::sync::Mutex::new(results),
+        }
+    }
+
+    /// Never asked for: see [`BlockThreads::on_a_pool`].
+    #[cfg(not(feature = "parallel"))]
+    fn start(self: &std::sync::Arc<Self>, _interval: Interval) -> Started {
+        unreachable!("no pool to start an interval on")
+    }
+
+    /// Decide an interval here and now.
+    fn run(&self, interval: &Interval) -> Vec<ChannelBlocks> {
+        let channels: Vec<usize> = (0..interval.prepared.len()).collect();
+        self.threads
+            .map(&channels, |&channel| self.decide(interval, channel))
+    }
+}
+
+/// An interval whose blocks are being decided.
+#[derive(Debug)]
+struct Started {
+    interval: std::sync::Arc<Interval>,
+    /// A channel and its blocks, in whatever order they are finished; behind
+    /// a lock only so that an encoder can still be shared between threads.
+    #[allow(clippy::type_complexity)]
+    results:
+        std::sync::Mutex<std::sync::mpsc::Receiver<(usize, std::thread::Result<ChannelBlocks>)>>,
+}
+
+impl Started {
+    /// Wait for every channel.
+    fn finish(self) -> (Interval, Vec<ChannelBlocks>) {
+        let channels = self.interval.prepared.len();
+        let mut blocks: Vec<ChannelBlocks> = Vec::new();
+        blocks.resize_with(channels, ChannelBlocks::default);
+        let results = self
+            .results
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for _ in 0..channels {
+            let (channel, decided) = results.recv().expect("every channel sends its blocks");
+            blocks[channel] =
+                decided.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
+        }
+        let interval = std::sync::Arc::into_inner(self.interval)
+            .expect("a job lets go of the interval before it sends");
+        (interval, blocks)
     }
 }
 
@@ -6033,8 +6281,12 @@ mod front_tests {
                 effort: encoder.effort,
             });
             let record = front.record;
+            let interval = match front.blocks {
+                Blocks::Waiting(interval) => interval,
+                Blocks::Started(started) => started.finish().0,
+            };
             (
-                record.prepared,
+                interval.prepared,
                 record.prepared_shifts,
                 record.prepared_checks,
                 record.max_shift,
@@ -6069,6 +6321,120 @@ mod front_tests {
             !planning.taken_in.ready,
             "folds wanted: the preparing takes it in"
         );
+    }
+
+    /// A programme of `units` whole units and a short one: tones that move,
+    /// under noise, so that filters of every kind are worth having.
+    fn programme(channels: usize, units: usize, frame: usize) -> Vec<i32> {
+        let mut noise = Noise(0x7069_7065_6c69_6e65);
+        (0..units * frame + frame / 2)
+            .flat_map(|at| {
+                let t = at as f64 / 48_000.0;
+                let hiss: Vec<f64> = (0..channels)
+                    .map(|_| f64::from(noise.sample(12, 0)))
+                    .collect();
+                (0..channels).map(move |channel| {
+                    let pitch = 180.0 * (channel + 1) as f64 + 40.0 * (t * 2.0).sin();
+                    let loud = if (at / (31 * frame)) % 5 == channel % 5 {
+                        0.0
+                    } else {
+                        2_000_000.0
+                    };
+                    (loud * (std::f64::consts::TAU * pitch * t).sin()
+                        + hiss[channel] * (1 + channel % 3) as f64) as i32
+                })
+            })
+            .collect()
+    }
+
+    /// What an encoder makes of a programme when its effort is what `efforts`
+    /// says from each interval on.
+    fn encoded(mut encoder: Encoder, samples: &[i32], efforts: &[Effort]) -> (Vec<u8>, Stats) {
+        let units = samples.chunks_exact(encoder.coded.frame_size * encoder.channels);
+        let tail = units.remainder();
+        let mut out = Vec::new();
+        for (index, unit) in units.enumerate() {
+            encoder.set_effort(efforts[index / 128 % efforts.len()]);
+            out.extend_from_slice(&encoder.push(unit));
+        }
+        out.extend_from_slice(&encoder.finish(tail));
+        (out, encoder.stats())
+    }
+
+    /// An encoder that decides each interval's blocks when it is collected.
+    fn in_order(channels: usize) -> Encoder {
+        #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+        let mut encoder = encoder(channels, SampleBits::TwentyFour);
+        #[cfg(feature = "parallel")]
+        {
+            let blocks = std::sync::Arc::new(BlockThreads {
+                threads: Threads(None),
+                searches: std::sync::Mutex::default(),
+            });
+            encoder.back.as_mut().unwrap().blocks = std::sync::Arc::clone(&blocks);
+            encoder.blocks = blocks;
+        }
+        encoder
+    }
+
+    /// With several intervals' blocks decided at once the stream is the one
+    /// their deciding in turn makes: at every effort, where the effort moves
+    /// from one interval to the next, and at every length from less than an
+    /// interval to more than are ever under way.
+    #[test]
+    fn intervals_decided_at_once_make_the_stream_they_make_in_turn() {
+        use Effort::{Fast, Full, Thorough};
+        let channels = 2;
+        let frame = encoder(channels, SampleBits::TwentyFour).coded.frame_size;
+        let whole = programme(channels, 9 * 128, frame);
+        let unit = channels * frame;
+        for (units, efforts) in [
+            (9 * 128, &[Fast][..]),
+            (9 * 128, &[Full]),
+            (9 * 128, &[Thorough]),
+            (9 * 128, &[Full, Fast, Fast, Thorough, Fast, Thorough, Full]),
+            (3, &[Thorough]),
+            (128, &[Thorough, Fast]),
+            (2 * 128 + 5, &[Full, Fast]),
+            (4 * 128 + 60, &[Thorough, Fast]),
+        ] {
+            let samples = &whole[..units * unit + unit / 2];
+            let at_once = encoded(encoder(channels, SampleBits::TwentyFour), samples, efforts);
+            let in_turn = encoded(in_order(channels), samples, efforts);
+            let what = format!("{units} units, {efforts:?}");
+            assert!(!in_turn.0.is_empty(), "{what}");
+            assert!(at_once.0 == in_turn.0, "{what}: the streams differ");
+            assert_eq!(
+                format!("{:?}", at_once.1),
+                format!("{:?}", in_turn.1),
+                "{what}"
+            );
+        }
+    }
+
+    /// A read that fails leaves the intervals a lag of three would have
+    /// delivered, whatever is under way; and an encoder dropped with
+    /// intervals under way waits for nobody.
+    #[test]
+    fn a_failed_read_leaves_what_a_lag_of_three_would_have_delivered() {
+        let channels = 2;
+        let frame = encoder(channels, SampleBits::TwentyFour).coded.frame_size;
+        let unit = frame * channels;
+        let samples = programme(channels, 9 * 128, frame);
+        for intervals in 0..9 {
+            let stopped = |mut encoder: Encoder| {
+                let mut out = Vec::new();
+                for unit in samples[..intervals * 128 * unit].chunks(unit) {
+                    out.extend_from_slice(&encoder.push(unit));
+                }
+                out.extend_from_slice(&encoder.stop_on_input_error());
+                out
+            };
+            let at_once = stopped(encoder(channels, SampleBits::TwentyFour));
+            let in_turn = stopped(in_order(channels));
+            assert_eq!(in_turn.is_empty(), intervals < 4, "{intervals}");
+            assert!(at_once == in_turn, "{intervals} intervals");
+        }
     }
 
     #[test]
