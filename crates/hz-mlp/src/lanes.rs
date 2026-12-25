@@ -7,9 +7,10 @@
 //! and they never look at each other.
 //!
 //! Each kernel is written once, as loops over [`LANES`] independent lanes, and
-//! built twice: for the target's baseline and for AVX2. It is integer
-//! arithmetic throughout, so the two builds cannot differ but by a bug, and
-//! the tests hold both to [`filter::residuals_from`](crate::filter).
+//! built twice: for the target's baseline and for AVX2. Where thirty-two bits
+//! hold a run there are two more, written out for AVX2 and for AVX-512. It is
+//! integer arithmetic throughout, so no build can differ from another but by a
+//! bug, and the tests hold each to [`filter::residuals_from`](crate::filter).
 
 use crate::filter::{Extent, Filter, MAX_IIR_ORDER};
 use crate::format::MAX_BLOCK;
@@ -103,6 +104,10 @@ pub(crate) fn one_filter(
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         if narrow::holds(std::slice::from_ref(filter), signal, histories, samples) {
+            if crate::wide_vectors() {
+                // SAFETY: `wide_vectors` checked for every feature.
+                return unsafe { wide::one_filter(filter, signal, histories, samples, out) };
+            }
             // SAFETY: this CPU supports AVX2.
             return unsafe { narrow::one_filter(filter, signal, histories, samples, out) };
         }
@@ -163,6 +168,10 @@ pub(crate) fn each_filter(
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         if narrow::holds(filters, signal, histories, samples) {
+            if crate::wide_vectors() {
+                // SAFETY: `wide_vectors` checked for every feature.
+                return unsafe { wide::each_filter(filters, signal, histories, samples, out) };
+            }
             // SAFETY: this CPU supports AVX2.
             return unsafe { narrow::each_filter(filters, signal, histories, samples, out) };
         }
@@ -351,10 +360,10 @@ mod narrow {
     use std::arch::x86_64::*;
 
     /// How much of a sample is its low half.
-    const LOW: u32 = 8;
+    pub(super) const LOW: u32 = 8;
     /// Lanes to a vector.
     const EIGHT: usize = 8;
-    const PAIRS: usize = MAX_ORDER / 2;
+    pub(super) const PAIRS: usize = MAX_ORDER / 2;
 
     /// Whether every run stays inside thirty-two bits until its residuals
     /// leave the codec's range, from which on it is refused whatever it does.
@@ -409,6 +418,92 @@ mod narrow {
         (near & 0xffff) | (far << 16)
     }
 
+    /// What `N` lanes from `first` on start from.
+    pub(super) struct Start<const N: usize> {
+        /// Each lane's feedback taps, a pair.
+        pub(super) taps: [i32; N],
+        /// How far a prediction is shifted once the low half is off.
+        pub(super) shifts: [i32; N],
+        /// The last two residuals, their halves in pairs.
+        pub(super) high: [i32; N],
+        pub(super) low: [i32; N],
+    }
+
+    impl<const N: usize> Start<N> {
+        pub(super) fn new(
+            histories: &[[i32; MAX_IIR_ORDER]],
+            first: usize,
+            filter: impl Fn(usize) -> Option<Filter>,
+        ) -> Self {
+            let mut start = Self {
+                taps: [0; N],
+                shifts: [0; N],
+                high: [0; N],
+                low: [0; N],
+            };
+            for lane in 0..N {
+                if let Some(filter) = filter(first + lane) {
+                    let iir = &filter.iir;
+                    start.taps[lane] = pair(
+                        tap(&iir.coefficients, iir.order, 0),
+                        tap(&iir.coefficients, iir.order, 1),
+                    );
+                    start.shifts[lane] = filter.shift.saturating_sub(LOW) as i32;
+                }
+                if let Some(history) = histories.get(first + lane) {
+                    start.high[lane] = pair(history[0] >> LOW, history[1] >> LOW);
+                    start.low[lane] = pair(history[0] & 0xff, history[1] & 0xff);
+                }
+            }
+            start
+        }
+    }
+
+    /// Each sample's halves beside those of the one before it, so that a pair
+    /// of taps finds its pair of samples wherever it looks.
+    pub(super) fn halves(
+        signal: &[i32; MAX_ORDER],
+        samples: &[i32],
+    ) -> [[i32; MAX_ORDER + MAX_BLOCK]; 2] {
+        let input = timeline(signal, samples);
+        let mut halves = [[0; MAX_ORDER + MAX_BLOCK]; 2];
+        let [high, low] = &mut halves;
+        for at in 1..MAX_ORDER + samples.len() {
+            high[at] = pair(input[at] >> LOW, input[at - 1] >> LOW);
+            low[at] = pair(input[at] & 0xff, input[at - 1] & 0xff);
+        }
+        halves
+    }
+
+    /// The `k`th pair of each lane's first taps, from the first of `filters`.
+    pub(super) fn pairs<const N: usize>(filters: &[Filter], k: usize) -> [i32; N] {
+        let mut pairs = [0; N];
+        for (slot, filter) in pairs.iter_mut().zip(filters) {
+            let fir = &filter.fir;
+            *slot = pair(
+                tap(&fir.coefficients, fir.order, 2 * k),
+                tap(&fir.coefficients, fir.order, 2 * k + 1),
+            );
+        }
+        pairs
+    }
+
+    /// Note what lanes from `first` on left. The first residual out of range
+    /// is exact, so the extremes have it.
+    pub(super) fn note<const N: usize>(
+        first: usize,
+        [lowest, highest, sums]: [[i32; N]; 3],
+        out: &mut Runs,
+    ) {
+        for lane in 0..N {
+            out.lowest[first + lane] = lowest[lane];
+            out.highest[first + lane] = highest[lane];
+            out.sums[first + lane] = sums[lane] as u32;
+            out.beyond[first + lane] = (i64::from(lowest[lane]) + HALF_RANGE) as u64
+                | (i64::from(highest[lane]) + HALF_RANGE) as u64;
+        }
+    }
+
     #[target_feature(enable = "avx2")]
     fn load(values: &[i32; EIGHT]) -> __m256i {
         // SAFETY: the array is thirty-two bytes, and the load asks for no
@@ -423,13 +518,10 @@ mod narrow {
         unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), value) }
     }
 
-    /// Eight lanes of the recursion.
+    /// Eight lanes of the recursion, as [`Start`] has them.
     struct Lanes {
-        /// Each lane's feedback taps, a pair.
         taps: __m256i,
-        /// How far a prediction is shifted once the low half is off.
         shifts: __m256i,
-        /// The last two residuals, their halves in pairs.
         high: __m256i,
         low: __m256i,
         lowest: __m256i,
@@ -444,29 +536,12 @@ mod narrow {
             first: usize,
             filter: impl Fn(usize) -> Option<Filter>,
         ) -> Self {
-            let mut taps = [0; EIGHT];
-            let mut shifts = [0; EIGHT];
-            let mut high = [0; EIGHT];
-            let mut low = [0; EIGHT];
-            for lane in 0..EIGHT {
-                if let Some(filter) = filter(first + lane) {
-                    let iir = &filter.iir;
-                    taps[lane] = pair(
-                        tap(&iir.coefficients, iir.order, 0),
-                        tap(&iir.coefficients, iir.order, 1),
-                    );
-                    shifts[lane] = filter.shift.saturating_sub(LOW) as i32;
-                }
-                if let Some(history) = histories.get(first + lane) {
-                    high[lane] = pair(history[0] >> LOW, history[1] >> LOW);
-                    low[lane] = pair(history[0] & 0xff, history[1] & 0xff);
-                }
-            }
+            let start = Start::new(histories, first, filter);
             Self {
-                taps: load(&taps),
-                shifts: load(&shifts),
-                high: load(&high),
-                low: load(&low),
+                taps: load(&start.taps),
+                shifts: load(&start.shifts),
+                high: load(&start.high),
+                low: load(&start.low),
                 lowest: _mm256_set1_epi32(i32::MAX),
                 highest: _mm256_set1_epi32(i32::MIN),
                 sum: _mm256_setzero_si256(),
@@ -499,18 +574,14 @@ mod narrow {
 
         #[target_feature(enable = "avx2")]
         fn finish(self, first: usize, out: &mut Runs) {
-            let lanes = first..first + EIGHT;
-            store(self.lowest, &mut out.lowest[lanes.clone()]);
-            store(self.highest, &mut out.highest[lanes.clone()]);
-            let mut sums = [0; EIGHT];
-            store(self.sum, &mut sums);
-            for (lane, sum) in lanes.zip(sums) {
-                out.sums[lane] = sum as u32;
-                // The first residual out of range is exact, so the extremes
-                // have it.
-                out.beyond[lane] = (i64::from(out.lowest[lane]) + HALF_RANGE) as u64
-                    | (i64::from(out.highest[lane]) + HALF_RANGE) as u64;
+            let mut left = [[0; EIGHT]; 3];
+            for (value, left) in [self.lowest, self.highest, self.sum]
+                .into_iter()
+                .zip(&mut left)
+            {
+                store(value, left);
             }
+            note(first, left, out);
         }
     }
 
@@ -558,15 +629,7 @@ mod narrow {
         samples: &[i32],
         out: &mut Runs,
     ) {
-        // Each sample's halves beside those of the one before it, so that a
-        // pair of taps finds its pair of samples wherever it looks.
-        let input = timeline(signal, samples);
-        let mut high = [0i32; MAX_ORDER + MAX_BLOCK];
-        let mut low = [0i32; MAX_ORDER + MAX_BLOCK];
-        for at in 1..MAX_ORDER + samples.len() {
-            high[at] = pair(input[at] >> LOW, input[at - 1] >> LOW);
-            low[at] = pair(input[at] & 0xff, input[at - 1] & 0xff);
-        }
+        let [high, low] = halves(signal, samples);
         let deepest = filters.iter().map(|filter| filter.fir.order).max();
         match deepest.unwrap_or(0).div_ceil(2) {
             0 => run::<0>(filters, &high, &low, histories, samples, out),
@@ -590,15 +653,7 @@ mod narrow {
         for first in (0..filters.len()).step_by(EIGHT) {
             let mut taps = [_mm256_setzero_si256(); P];
             for (k, taps) in taps.iter_mut().enumerate() {
-                let mut pairs = [0; EIGHT];
-                for (slot, filter) in pairs.iter_mut().zip(&filters[first..]) {
-                    let fir = &filter.fir;
-                    *slot = pair(
-                        tap(&fir.coefficients, fir.order, 2 * k),
-                        tap(&fir.coefficients, fir.order, 2 * k + 1),
-                    );
-                }
-                *taps = load(&pairs);
+                *taps = load(&pairs(&filters[first..], k));
             }
             let mut lanes = Lanes::new(histories, first, |lane| filters.get(lane).copied());
             for (at, (&sample, row)) in samples.iter().zip(&mut out.residuals).enumerate() {
@@ -615,6 +670,167 @@ mod narrow {
             }
             lanes.finish(first, out);
         }
+        out.len = samples.len();
+    }
+}
+
+/// [`narrow`], sixteen lanes to a vector of AVX-512: every run at once.
+///
+/// `vpdpwssd` adds the products `vpmaddwd` takes to a sum in one step.
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use super::narrow::{LOW, PAIRS, Start, halves, note, pairs};
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f")]
+    fn load(values: &[i32; LANES]) -> __m512i {
+        // SAFETY: the array is sixty-four bytes, and the load asks for no
+        // alignment.
+        unsafe { _mm512_loadu_si512(values.as_ptr().cast()) }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    fn store(value: __m512i, out: &mut [i32; LANES]) {
+        // SAFETY: as for the load.
+        unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), value) }
+    }
+
+    /// Sixteen lanes of the recursion, as [`Start`] has them.
+    struct Lanes {
+        taps: __m512i,
+        shifts: __m512i,
+        high: __m512i,
+        low: __m512i,
+        lowest: __m512i,
+        highest: __m512i,
+        sum: __m512i,
+    }
+
+    impl Lanes {
+        #[target_feature(enable = "avx512f")]
+        fn new(
+            histories: &[[i32; MAX_IIR_ORDER]],
+            filter: impl Fn(usize) -> Option<Filter>,
+        ) -> Self {
+            let start = Start::new(histories, 0, filter);
+            Self {
+                taps: load(&start.taps),
+                shifts: load(&start.shifts),
+                high: load(&start.high),
+                low: load(&start.low),
+                lowest: _mm512_set1_epi32(i32::MAX),
+                highest: _mm512_set1_epi32(i32::MIN),
+                sum: _mm512_setzero_si512(),
+            }
+        }
+
+        /// The residuals of one sample, given the halves of what the first
+        /// filters make of the samples before it.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+        fn step(&mut self, sample: __m512i, high: __m512i, low: __m512i) -> __m512i {
+            let high = _mm512_dpwssd_epi32(high, self.taps, self.high);
+            let low = _mm512_dpwssd_epi32(low, self.taps, self.low);
+            let whole = _mm512_add_epi32(high, _mm512_srai_epi32::<LOW>(low));
+            let residual = _mm512_sub_epi32(sample, _mm512_srav_epi32(whole, self.shifts));
+            self.high = _mm512_mask_blend_epi16(
+                0x5555_5555,
+                _mm512_slli_epi32::<16>(self.high),
+                _mm512_srai_epi32::<LOW>(residual),
+            );
+            self.low = _mm512_or_si512(
+                _mm512_slli_epi32::<16>(self.low),
+                _mm512_and_si512(residual, _mm512_set1_epi32(0xff)),
+            );
+            self.lowest = _mm512_min_epi32(self.lowest, residual);
+            self.highest = _mm512_max_epi32(self.highest, residual);
+            let distance = _mm512_xor_si512(residual, _mm512_srai_epi32::<31>(residual));
+            self.sum = _mm512_add_epi32(self.sum, distance);
+            residual
+        }
+
+        #[target_feature(enable = "avx512f")]
+        fn finish(self, out: &mut Runs) {
+            let mut left = [[0; LANES]; 3];
+            for (value, left) in [self.lowest, self.highest, self.sum]
+                .into_iter()
+                .zip(&mut left)
+            {
+                store(value, left);
+            }
+            note(0, left, out);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+    pub(super) fn one_filter(
+        filter: &Filter,
+        signal: &[i32; MAX_ORDER],
+        histories: &[[i32; MAX_IIR_ORDER]],
+        samples: &[i32],
+        out: &mut Runs,
+    ) {
+        let mut sums = [0i64; MAX_BLOCK];
+        products(
+            filter,
+            &timeline(signal, samples),
+            &mut sums[..samples.len()],
+        );
+        let mut lanes = Lanes::new(histories, |_| Some(*filter));
+        for ((&sample, &sum), row) in samples.iter().zip(&sums).zip(&mut out.residuals) {
+            let high = _mm512_set1_epi32((sum >> LOW) as i32);
+            let low = _mm512_set1_epi32((sum & 0xff) as i32);
+            store(lanes.step(_mm512_set1_epi32(sample), high, low), row);
+        }
+        lanes.finish(out);
+        out.len = samples.len();
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+    pub(super) fn each_filter(
+        filters: &[Filter],
+        signal: &[i32; MAX_ORDER],
+        histories: &[[i32; MAX_IIR_ORDER]],
+        samples: &[i32],
+        out: &mut Runs,
+    ) {
+        let halves = halves(signal, samples);
+        let deepest = filters.iter().map(|filter| filter.fir.order).max();
+        match deepest.unwrap_or(0).div_ceil(2) {
+            0 => run::<0>(filters, &halves, histories, samples, out),
+            1 => run::<1>(filters, &halves, histories, samples, out),
+            2 => run::<2>(filters, &halves, histories, samples, out),
+            3 => run::<3>(filters, &halves, histories, samples, out),
+            _ => run::<PAIRS>(filters, &halves, histories, samples, out),
+        }
+    }
+
+    /// [`each_filter`], with no more than `P` pairs of taps to a filter.
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")]
+    fn run<const P: usize>(
+        filters: &[Filter],
+        halves: &[[i32; MAX_ORDER + MAX_BLOCK]; 2],
+        histories: &[[i32; MAX_IIR_ORDER]],
+        samples: &[i32],
+        out: &mut Runs,
+    ) {
+        let mut taps = [_mm512_setzero_si512(); P];
+        for (k, taps) in taps.iter_mut().enumerate() {
+            *taps = load(&pairs(filters, k));
+        }
+        let mut lanes = Lanes::new(histories, |lane| filters.get(lane).copied());
+        for (at, (&sample, row)) in samples.iter().zip(&mut out.residuals).enumerate() {
+            let mut sums = [_mm512_setzero_si512(); 2];
+            for (k, taps) in taps.iter().enumerate() {
+                let newest = MAX_ORDER + at - 1 - 2 * k;
+                for (sum, half) in sums.iter_mut().zip(halves) {
+                    *sum = _mm512_dpwssd_epi32(*sum, *taps, _mm512_set1_epi32(half[newest]));
+                }
+            }
+            store(lanes.step(_mm512_set1_epi32(sample), sums[0], sums[1]), row);
+        }
+        lanes.finish(out);
         out.len = samples.len();
     }
 }
@@ -670,6 +886,31 @@ mod tests {
                 |a, b, c, d, e| unsafe { one_filter_avx2(a, b, c, d, e) },
                 // SAFETY: as above.
                 |a, b, c, d, e| unsafe { each_filter_avx2(a, b, c, d, e) },
+            ));
+        }
+        builds
+    }
+
+    /// The kernels in thirty-two bits this CPU takes.
+    #[cfg(target_arch = "x86_64")]
+    fn narrow_builds() -> Vec<(&'static str, One, Each)> {
+        let mut builds: Vec<(&'static str, One, Each)> = Vec::new();
+        if std::is_x86_feature_detected!("avx2") {
+            builds.push((
+                "narrow, AVX2",
+                // SAFETY: the CPU feature was just checked.
+                |a, b, c, d, e| unsafe { narrow::one_filter(a, b, c, d, e) },
+                // SAFETY: as above.
+                |a, b, c, d, e| unsafe { narrow::each_filter(a, b, c, d, e) },
+            ));
+        }
+        if crate::wide_vectors() {
+            builds.push((
+                "narrow, AVX-512",
+                // SAFETY: the CPU features were just checked.
+                |a, b, c, d, e| unsafe { wide::one_filter(a, b, c, d, e) },
+                // SAFETY: as above.
+                |a, b, c, d, e| unsafe { wide::each_filter(a, b, c, d, e) },
             ));
         }
         builds
@@ -731,27 +972,21 @@ mod tests {
                 })
                 .collect();
             #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
+            for (name, one, each) in narrow_builds() {
                 if narrow::holds(&filters, &signal, &histories, &samples) {
-                    // SAFETY: the CPU feature was just checked.
-                    unsafe {
-                        narrow::each_filter(&filters, &signal, &histories, &samples, &mut runs)
-                    };
+                    each(&filters, &signal, &histories, &samples, &mut runs);
                     for (lane, (filter, &residual)) in filters.iter().zip(&histories).enumerate() {
                         let state = State { signal, residual };
-                        check("each, narrow", &runs, lane, filter, state, &samples);
+                        check(name, &runs, lane, filter, state, &samples);
                         narrow_refused += usize::from(runs.extent(lane).is_none());
                     }
                 }
                 if narrow::holds(&filters[..1], &signal, &histories, &samples) {
                     narrow_runs += 1;
-                    // SAFETY: as above.
-                    unsafe {
-                        narrow::one_filter(&filters[0], &signal, &histories, &samples, &mut runs)
-                    };
+                    one(&filters[0], &signal, &histories, &samples, &mut runs);
                     for (lane, &residual) in histories.iter().enumerate() {
                         let state = State { signal, residual };
-                        check("one, narrow", &runs, lane, &filters[0], state, &samples);
+                        check(name, &runs, lane, &filters[0], state, &samples);
                     }
                 }
             }

@@ -1188,10 +1188,25 @@ pub(crate) fn best_entropy_of(
     // Keep the entire sweep in one build so the reduction and each
     // cost loop can use the same vector width, including short blocks.
     #[cfg(target_arch = "x86_64")]
+    if crate::wide_vectors() {
+        // SAFETY: `wide_vectors` checked for every feature.
+        return unsafe { entropy_avx512(extent, residuals, budget) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: this CPU supports AVX2.
         return unsafe { entropy_avx2(extent, residuals, budget) };
     }
+    entropy_inner(extent, residuals, budget)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn entropy_avx512(
+    extent: Option<Extent>,
+    residuals: &[i32],
+    budget: usize,
+) -> Option<(u8, u32, usize)> {
     entropy_inner(extent, residuals, budget)
 }
 
@@ -1936,24 +1951,26 @@ mod tests {
     /// and under a budget keeps it only when it is under the budget.
     #[test]
     fn the_bounded_search_keeps_what_the_full_one_kept() {
-        for block in blocks() {
-            let full = best_entropy_unbounded(&block);
-            assert_eq!(best_entropy(&block), full, "{block:?}");
-            let cost = full.map_or(0, |(_, _, bits)| bits);
-            for budget in [0, cost.saturating_sub(1), cost, cost + 1, usize::MAX] {
-                let expected = full.filter(|(_, _, bits)| *bits < budget);
-                assert_eq!(
-                    best_entropy_within(&block, budget),
-                    expected,
-                    "budget {budget}, {block:?}"
-                );
-                assert_eq!(
-                    entropy_inner(None, &block, budget),
-                    expected,
-                    "portable, budget {budget}, {block:?}"
-                );
+        crate::builds::each(|| {
+            for block in blocks() {
+                let full = best_entropy_unbounded(&block);
+                assert_eq!(best_entropy(&block), full, "{block:?}");
+                let cost = full.map_or(0, |(_, _, bits)| bits);
+                for budget in [0, cost.saturating_sub(1), cost, cost + 1, usize::MAX] {
+                    let expected = full.filter(|(_, _, bits)| *bits < budget);
+                    assert_eq!(
+                        best_entropy_within(&block, budget),
+                        expected,
+                        "budget {budget}, {block:?}"
+                    );
+                    assert_eq!(
+                        entropy_inner(None, &block, budget),
+                        expected,
+                        "portable, budget {budget}, {block:?}"
+                    );
+                }
             }
-        }
+        });
     }
 
     /// The first block of a restarting unit must not predict, because a
