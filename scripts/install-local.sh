@@ -6,8 +6,10 @@
 #
 #   scripts/install-local.sh               build main and install it
 #   scripts/install-local.sh --any-branch  install the current branch anyway
+#   scripts/install-local.sh --gpu hip     with a GPU backend, hip or cuda
 #
-# Builds native Opus in release.
+# Builds native Opus in release. The GPU backends read their own settings from
+# the environment (ROCM_PATH, HZ_ARCH, CUDA_PATH...): see docs/gpu.md.
 # python3 reads Cargo's build messages, to find where it put the program.
 #
 # Installs into $PREFIX (default ~/.local):
@@ -24,12 +26,22 @@ case "$PREFIX" in
 esac
 
 any_branch=0
-case "${1:-}" in
-  "") ;;
-  --any-branch) any_branch=1 ;;
-  -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
-  *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
-esac
+gpu=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --any-branch) any_branch=1 ;;
+    --gpu)
+      case "${2:-}" in
+        hip|cuda) gpu="$2"; shift ;;
+        *) echo "--gpu takes hip or cuda (see --help)" >&2; exit 2 ;;
+      esac
+      ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+features="opus${gpu:+,$gpu}"
 
 cd "$REPO"
 branch="$(git symbolic-ref --short -q HEAD || echo '(detached HEAD)')"
@@ -47,6 +59,20 @@ if [ "$any_branch" = 0 ]; then
 fi
 version="$(git describe --always --dirty)"
 
+bin="$PREFIX/bin/harlettizer"
+# Said before the build, while there is still time to stop it.
+if [ -z "$gpu" ] && [ -x "$bin" ] && command -v ldd >/dev/null; then
+  case "$(ldd "$bin" 2>/dev/null || true)" in
+    *libamdhip64*) had=hip ;;
+    *libcudart*) had=cuda ;;
+    *) had="" ;;
+  esac
+  if [ -n "$had" ]; then
+    echo "note: the installed copy has the $had GPU backend and this one will not;" \
+      "pass --gpu $had to keep it." >&2
+  fi
+fi
+
 # The program is where Cargo says it put it: a target-dir or a build target in
 # a Cargo configuration moves it out of target/release. Its messages are JSON,
 # read by a JSON parser, since that directory may be named with any character
@@ -55,7 +81,7 @@ command -v python3 >/dev/null || {
   echo "python3 is needed to read Cargo's build messages" >&2
   exit 1
 }
-messages="$(cargo build --release --locked -p hz-cli --features opus \
+messages="$(cargo build --release --locked -p hz-cli --features "$features" \
   --message-format=json-render-diagnostics)"
 built=""
 IFS= read -r -d '' built < <(
@@ -76,7 +102,6 @@ if [ -z "$built" ] || [ ! -f "$built" ]; then
   exit 1
 fi
 
-bin="$PREFIX/bin/harlettizer"
 install -d "$PREFIX/bin"
 # Copied beside the old one and renamed over it: a run in progress keeps its
 # file. Run once first, so a copy that cannot start never replaces one that can.
@@ -88,7 +113,7 @@ if ! "$bin.new" --version >/dev/null; then
 fi
 mv -f "$bin.new" "$bin"
 
-echo "installed harlettizer $version ($branch) as $bin, built in $(dirname "$built")"
+echo "installed harlettizer $version ($branch, $features) as $bin, built in $(dirname "$built")"
 found="$(command -v harlettizer || true)"
 if [ "$found" != "$bin" ]; then
   echo "note: harlettizer on PATH is ${found:-nothing}, not $bin;" \
