@@ -62,7 +62,7 @@ pub mod smooth;
 
 use fit::Reference;
 use hz_core::Result;
-use hz_meta::oamd::{Block, Gain, Object as Element, ObjectAudioMetadata, Position, Ramp, Render};
+use hz_meta::oamd::{Block, Gain, Object as Element, ObjectAudioMetadata, Precision, Ramp, Render};
 use hz_render::{Mode, PointPanner};
 
 /// One object in the scene at one moment.
@@ -179,7 +179,15 @@ impl Clustering {
     /// decided per access unit ramps over the whole of one, which is what
     /// stops an element's position stepping — see [`crate::mix`] for the same
     /// argument about its weights.
-    pub fn to_metadata(&self, lfe: bool, offset: u32, ramp: Ramp) -> ObjectAudioMetadata {
+    ///
+    /// `precision` is how closely the positions are stated.
+    pub fn to_metadata(
+        &self,
+        lfe: bool,
+        offset: u32,
+        ramp: Ramp,
+        precision: Precision,
+    ) -> ObjectAudioMetadata {
         let carried: Vec<bool> = (0..self.elements())
             .map(|element| {
                 self.weights
@@ -219,12 +227,11 @@ impl Clustering {
                         active: true,
                         gain: Gain::Unity,
                         render: Some(Render {
-                            position: Position::from_master(*position),
                             elevation: mode.elevation && position[2].abs() > f64::EPSILON,
                             zones: mode.zones,
                             screen: mode.screen,
                             snap: mode.snap,
-                            ..Render::default()
+                            ..Render::at(*position, precision)
                         }),
                     }
                 }),
@@ -3324,7 +3331,7 @@ mod tests {
         let objects = ring(6);
         // More elements than objects, so some are certain to be parked.
         let clustering = cluster(&objects, 10, Weighting::Fitted, None).unwrap();
-        let payload = clustering.to_metadata(false, 0, Ramp::None);
+        let payload = clustering.to_metadata(false, 0, Ramp::None, Precision::Standard);
         assert_eq!(payload.blocks.len(), 1);
         assert!(!payload.lfe);
 
@@ -3367,7 +3374,7 @@ mod tests {
     fn the_low_frequency_element_states_no_position() {
         let objects = ring(6);
         let clustering = cluster(&objects, 8, Weighting::Fitted, None).unwrap();
-        let payload = clustering.to_metadata(true, 0, Ramp::None);
+        let payload = clustering.to_metadata(true, 0, Ramp::None, Precision::Standard);
         assert!(payload.lfe);
         assert!(payload.blocks[0].objects[0].render.is_none());
         assert!(payload.blocks[0].objects[0].active);
@@ -3619,7 +3626,7 @@ mod class_tests {
             "one element for one quiet object"
         );
 
-        let metadata = clustering.to_metadata(false, 0, Ramp::Long);
+        let metadata = clustering.to_metadata(false, 0, Ramp::Long, Precision::Standard);
         let written = &metadata.blocks[0].objects[element];
         let render = written
             .render

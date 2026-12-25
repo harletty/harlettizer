@@ -1,0 +1,652 @@
+//! `--curves`, from a master rounded to the payload's grid to the positions a
+//! decoder of what was written is given.
+
+use crate::fixtures;
+use hz_meta::oamd::{Fine, ObjectAudioMetadata, Position};
+use hz_programme::path::Path as Trajectory;
+use hz_programme::source::Source;
+use hz_programme::{Part, cadence, curve_parts, parts_of};
+use hz_render::Keyframe;
+use std::path::{Path, PathBuf};
+
+/// Four seconds: some twenty steps of the slower object's.
+const SAMPLES: usize = 150 * BLOCK;
+
+/// The samples a renderer states a position every, and ramps to it over.
+const BLOCK: usize = 1280;
+
+const OBJECTS: usize = 2;
+
+/// Where the objects were mixed: one crossing the room and climbing at one
+/// pace, the other going a quarter of the way round it.
+fn mixed(object: usize, sample: f64) -> [f64; 3] {
+    let along = sample / SAMPLES as f64;
+    if object == 0 {
+        [1.4 * along - 0.7, 0.3, 0.9 * along]
+    } else {
+        let turn = along * std::f64::consts::FRAC_PI_2;
+        [0.9 * turn.sin(), 0.9 * turn.cos(), 0.0]
+    }
+}
+
+/// A master of two objects whose positions were read back from a payload:
+/// each the nearest whole step to where it was mixed, stated when it changes.
+fn rounded(dir: &Path) -> PathBuf {
+    stated(dir, &[on_the_grid(0), on_the_grid(1)])
+}
+
+/// One of the two objects, as a payload states it.
+fn on_the_grid(object: usize) -> Vec<Keyframe> {
+    let mut out: Vec<Keyframe> = Vec::new();
+    for block in 0..=SAMPLES / BLOCK {
+        let position = Position::from_master(mixed(object, (block * BLOCK) as f64)).to_master();
+        if out.last().is_none_or(|last| last.position != position) {
+            out.push(Keyframe {
+                sample_pos: (block.saturating_sub(1) * BLOCK) as u64,
+                position,
+                ramp_samples: if block == 0 { 0 } else { BLOCK as u32 },
+                ..Keyframe::default()
+            });
+        }
+    }
+    out
+}
+
+/// A master of an object for each of these lists of updates.
+fn stated(dir: &Path, objects: &[Vec<Keyframe>]) -> PathBuf {
+    let path = fixtures::master_of_objects(dir, SAMPLES, objects.len());
+    let mut events = String::from(
+        "sampleRate: 48000\nevents:\n  - ID: 3\n    samplePos: 0\n    active: true\n    \
+         importance: 1.0\n    gain: 0\n    rampLength: 0\n",
+    );
+    for (object, keyframes) in objects.iter().enumerate() {
+        for k in keyframes {
+            let [x, y, z] = k.position;
+            events.push_str(&format!(
+                "  - ID: {}\n    samplePos: {}\n    active: true\n    pos: [{x}, {y}, {z}]\n    \
+                 snap: false\n    elevation: true\n    zones: all\n    size: 0.0\n    \
+                 importance: 1.0\n    gain: 0\n    rampLength: {}\n",
+                4 + object,
+                k.sample_pos,
+                k.ramp_samples,
+            ));
+        }
+    }
+    std::fs::write(dir.join("m.atmos.metadata"), events).unwrap();
+    path
+}
+
+/// How far, in steps of the payload's grid, `at` is from where the objects
+/// were mixed: the mean over the programme's middle, past what its ends do.
+fn off(mut at: impl FnMut(usize, u64) -> [f64; 3]) -> f64 {
+    let (mut sum, mut count) = (0.0, 0);
+    for sample in (SAMPLES as u64 / 8..SAMPLES as u64 * 7 / 8).step_by(240) {
+        for object in 0..OBJECTS {
+            let (want, at) = (mixed(object, sample as f64), at(object, sample));
+            let steps = [31.0, 31.0, 15.0];
+            sum += (0..3)
+                .map(|axis| (want[axis] - at[axis]).abs() * steps[axis])
+                .fold(0.0, f64::max);
+            count += 1;
+        }
+    }
+    sum / f64::from(count)
+}
+
+/// Where a decoder has each object of a TrueHD stream over its programme,
+/// `whole` when it steps over the extended element.
+fn played(stream: &[u8], whole: bool) -> Vec<Vec<[f64; 3]>> {
+    played_from(stream, whole, 1)
+}
+
+/// The same of the [`OBJECTS`] elements from `first` on.
+fn played_from(stream: &[u8], whole: bool, first: usize) -> Vec<Vec<[f64; 3]>> {
+    let mut out = vec![Vec::with_capacity(SAMPLES); OBJECTS];
+    let mut from = [[0.0; 3]; OBJECTS];
+    let (mut to, mut start, mut ramp) = (from, 0u64, 0u64);
+    let (mut at, mut unit, mut substreams, mut evolution) = (0, 0u64, 0, false);
+    let place = |from: [f64; 3], to: [f64; 3], start: u64, ramp: u64, t: u64| {
+        if t >= start + ramp {
+            return to;
+        }
+        let along = (t - start) as f64 / ramp as f64;
+        std::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * along)
+    };
+    while at < stream.len() {
+        let read = hz_mlp::reader::access_unit(&stream[at..], substreams, evolution).unwrap();
+        if let Some(sync) = &read.major_sync {
+            substreams = sync.substreams;
+            evolution = sync.flags & (1 << 12) != 0;
+        }
+        at += read.bytes;
+        let payload = read
+            .evolution
+            .iter()
+            .flat_map(|extra| &extra.payloads)
+            .find(|payload| payload.id == 11);
+        let stated = payload.map(|payload| {
+            (
+                u64::from(payload.sample_offset.unwrap_or(0)),
+                ObjectAudioMetadata::read(&payload.bytes).unwrap(),
+            )
+        });
+        for n in 0..40 {
+            let t = unit * 40 + n;
+            if let Some((offset, metadata)) = &stated
+                && *offset == n
+            {
+                let block = &metadata.blocks[0];
+                for object in 0..OBJECTS {
+                    let render = block.objects[first + object].render.unwrap();
+                    from[object] = place(from[object], to[object], start, ramp, t);
+                    to[object] = if whole {
+                        render.position.to_master()
+                    } else {
+                        render.to_master()
+                    };
+                }
+                (start, ramp) = (t, u64::from(block.ramp.samples()));
+            }
+            for object in 0..OBJECTS {
+                out[object].push(place(from[object], to[object], start, ramp, t));
+            }
+        }
+        unit += 1;
+    }
+    out
+}
+
+/// The updates of every object of a master or an ADM file.
+fn updates(path: &Path) -> Vec<Vec<Keyframe>> {
+    objects(parts_of(path, &Source::open(path, None).unwrap()).unwrap())
+}
+
+/// The same once `--curves` has redrawn them.
+fn redrawn(path: &Path) -> Vec<Vec<Keyframe>> {
+    let mut parts = parts_of(path, &Source::open(path, None).unwrap()).unwrap();
+    curve_parts(&mut parts, 48_000);
+    objects(parts)
+}
+
+fn objects(parts: Vec<Part>) -> Vec<Vec<Keyframe>> {
+    parts
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Object { keyframes, .. } => Some(keyframes),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The furthest, in steps of the payload's grid, that what is played is from
+/// these paths.
+fn furthest(paths: &[Vec<Keyframe>], played: &[Vec<[f64; 3]>]) -> f64 {
+    assert_eq!(paths.len(), played.len());
+    let mut furthest = 0.0f64;
+    for (path, played) in paths.iter().zip(played) {
+        let path = Trajectory::new(path);
+        let mut hint = 0;
+        for (t, at) in played.iter().enumerate() {
+            let want = path.segment(t as u64, &mut hint).at(t as u64).position;
+            for axis in 0..3 {
+                let steps = (want[axis] - at[axis]).abs() * [31.0, 31.0, 15.0][axis];
+                furthest = furthest.max(steps);
+            }
+        }
+    }
+    furthest
+}
+
+/// The furthest two sets of updates put an object apart, in the same steps.
+fn apart(a: &[Vec<Keyframe>], b: &[Vec<Keyframe>]) -> f64 {
+    let played: Vec<Vec<[f64; 3]>> = b
+        .iter()
+        .map(|keyframes| {
+            let path = Trajectory::new(keyframes);
+            let mut hint = 0;
+            (0..SAMPLES as u64)
+                .map(|t| path.segment(t, &mut hint).at(t).position)
+                .collect()
+        })
+        .collect();
+    furthest(a, &played)
+}
+
+fn longest(updates: &[Vec<Keyframe>]) -> u32 {
+    let ramps = updates.iter().flatten().map(|k| k.ramp_samples);
+    ramps.max().unwrap()
+}
+
+fn run(arguments: &[&str]) {
+    use clap::Parser;
+    let cli = crate::Cli::try_parse_from(std::iter::once(&"harlettizer").chain(arguments)).unwrap();
+    let ended = crate::execute(cli, &mut crate::encode::Session::default());
+    let success = std::process::ExitCode::SUCCESS;
+    assert_eq!(format!("{ended:?}"), format!("{success:?}"));
+}
+
+/// A stream of a rounded master has its objects a part of a step out. With
+/// `--curves` a decoder has them on the path that was redrawn, to a tenth of
+/// a step, which is closer to where they were mixed; and one that steps over
+/// the extended element has them no further out than they were.
+#[test]
+fn a_truehd_stream_has_the_movement_back() {
+    let dir = fixtures::scratch("curves", "truehd");
+    let input = rounded(&dir);
+    // No settings but these: not the ones of whoever runs the tests.
+    let settings = dir.join("settings.yaml");
+    std::fs::write(&settings, "").unwrap();
+    let stream = |name: &str, options: &[&str]| {
+        let out = dir.join(name);
+        let mut arguments = vec!["--config", settings.to_str().unwrap()];
+        arguments.extend(["encode", input.to_str().unwrap(), "--fast", "--out"]);
+        arguments.push(out.to_str().unwrap());
+        arguments.extend(options);
+        run(&arguments);
+        std::fs::read(out).unwrap()
+    };
+    let as_it_was = played(&stream("plain.thd", &[]), false);
+    let bytes = stream("curves.thd", &["--curves"]);
+    let (fine, whole) = (played(&bytes, false), played(&bytes, true));
+
+    // What the encode set out to say, and how far what is played is from it:
+    // half a fifth of a step, and the little an object moves in a unit.
+    let paths = redrawn(&input);
+    let (fine_out, whole_out) = (furthest(&paths, &fine), furthest(&paths, &whole));
+    let [before, fine, whole] =
+        [&as_it_was, &fine, &whole].map(|played| off(|object, t| played[object][t as usize]));
+    println!(
+        "steps out: {before:.3}, with curves {fine:.3}, in whole steps {whole:.3}; \
+         from the path {fine_out:.3} and {whole_out:.3}"
+    );
+    assert!(fine_out < 0.12, "{fine_out}");
+    assert!(whole_out < 0.52, "{whole_out}");
+    assert!(
+        before > 0.25 && fine < before / 1.5,
+        "{fine} against {before}"
+    );
+    assert!(whole < before * 1.1, "{whole} against {before}");
+}
+
+/// The curve is there whichever way the master is converted, and at the same
+/// places: in an ADM file in blocks that go no further than a step, in a
+/// master set in ramps a payload can state, whether the curve was drawn on
+/// the way or was there already.
+#[test]
+fn a_converted_master_has_the_movement_back() {
+    let dir = fixtures::scratch("curves", "convert");
+    let input = rounded(&dir);
+    let adm = dir.join("curved.wav");
+    let plain = dir.join("plain.wav");
+    let back = dir.join("back.atmos");
+    let from_adm = dir.join("from-adm.atmos");
+    let run = |from: &Path, to: &Path, curves: bool| {
+        let mut arguments = vec!["convert", from.to_str().unwrap(), to.to_str().unwrap()];
+        arguments.extend(curves.then_some("--curves"));
+        run(&arguments);
+    };
+    run(&input, &adm, true);
+    run(&input, &plain, false);
+    run(&adm, &back, true);
+    run(&plain, &from_adm, true);
+
+    let distance = |updates: &[Vec<Keyframe>]| {
+        let paths: Vec<Trajectory> = updates.iter().map(|k| Trajectory::new(k)).collect();
+        off(|object, t| paths[object].segment(t, &mut 0).at(t).position)
+    };
+    let curved = updates(&adm);
+    let before = distance(&updates(&input));
+    let after = distance(&curved);
+    println!("steps out: {before:.3}, with curves {after:.3}");
+    assert!(
+        before > 0.25 && after < before / 1.6,
+        "{after} against {before}"
+    );
+    for keyframes in &curved {
+        for pair in keyframes.windows(2) {
+            for (axis, steps) in [31.0, 31.0, 15.0].into_iter().enumerate() {
+                let far = (pair[1].position[axis] - pair[0].position[axis]).abs() * steps;
+                assert!(far < 1.001, "{far} steps in one block");
+            }
+        }
+    }
+    assert_eq!(updates(&plain), updates(&input));
+
+    // The ADM file is on no grid, so nothing is redrawn of it: its longest
+    // blocks are cut, and its path is what it was.
+    assert!(longest(&curved) > cadence::LONGEST);
+    let again = updates(&back);
+    assert!(longest(&again) <= cadence::LONGEST, "{}", longest(&again));
+    let moved = apart(&curved, &again);
+    assert!(moved < 1e-6, "{moved}");
+    let master = updates(&from_adm);
+    assert!(longest(&master) <= cadence::LONGEST);
+    assert!((distance(&master) - after).abs() < 1e-9);
+}
+
+/// What `harlettizer <command> <master> --out <out> <options>` writes, with
+/// no settings but its own: not the ones of whoever runs the tests.
+fn written(dir: &Path, input: &Path, command: &str, options: &str) -> Vec<u8> {
+    let settings = dir.join("settings.yaml");
+    std::fs::write(&settings, "").unwrap();
+    let out = dir.join("out");
+    let mut arguments = vec!["--config", settings.to_str().unwrap(), command];
+    arguments.extend([input.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    arguments.extend(options.split_whitespace());
+    run(&arguments);
+    std::fs::read(out).unwrap()
+}
+
+/// The guards of an overlay, declined.
+const UNGUARDED: &str = "--overlay-drift 0 --overlay-spread 0 --overlay-wobble 0 \
+                         --overlay-level 0 --overlay-cost 0";
+
+/// The object metadata of a TrueHD stream, payload by payload.
+fn payloads(stream: &[u8]) -> Vec<ObjectAudioMetadata> {
+    let (mut at, mut substreams, mut evolution) = (0, 0, false);
+    let mut out = Vec::new();
+    while at < stream.len() {
+        let read = hz_mlp::reader::access_unit(&stream[at..], substreams, evolution).unwrap();
+        if let Some(sync) = &read.major_sync {
+            substreams = sync.substreams;
+            evolution = sync.flags & (1 << 12) != 0;
+        }
+        at += read.bytes;
+        let extra = read.evolution.iter().flat_map(|extra| &extra.payloads);
+        out.extend(
+            extra
+                .filter(|payload| payload.id == 11)
+                .map(|payload| ObjectAudioMetadata::read(&payload.bytes).unwrap()),
+        );
+    }
+    out
+}
+
+/// Whatever elements a stream carries — the master's, a clustering's, the
+/// ones an overlay keeps — they are placed between the steps with `--curves`,
+/// and on them without.
+#[test]
+fn every_kind_of_element_is_placed_between_the_steps() {
+    let dir = fixtures::scratch("curves", "elements");
+    let mut objects = vec![on_the_grid(0), on_the_grid(1)];
+    // Enough of them to fold, and a still one to pan onto the others.
+    objects.extend((0..11).map(|k| {
+        vec![Keyframe {
+            position: [k as f64 * 5.0 / 31.0 - 1.0, 1.0, 0.0],
+            ..Keyframe::default()
+        }]
+    }));
+    let input = stated(&dir, &objects);
+    for how in ["", "--cluster 12", &format!("--overlay 1 {UNGUARDED}")] {
+        for (curves, expected) in [("", false), ("--curves", true)] {
+            let stream = written(&dir, &input, "encode", &format!("--fast {how} {curves}"));
+            let fine = payloads(&stream)
+                .iter()
+                .flat_map(|payload| &payload.blocks)
+                .flat_map(|block| &block.objects)
+                .filter_map(|object| object.render)
+                .filter(|render| render.fine != Fine::NONE)
+                .count();
+            assert_eq!(fine > 20, expected, "{how} {curves}: {fine}");
+            assert!(expected || fine == 0, "{how} {curves}: {fine}");
+        }
+    }
+
+    // And a source that moves over still ones, in an element of its own.
+    let mut last = objects.split_off(2);
+    last.push(objects.swap_remove(0));
+    let input = stated(&dir, &last);
+    let how = format!("--fast --curves --overlay 1 --overlay-spare {UNGUARDED}");
+    let stream = written(&dir, &input, "encode", &how);
+    let fine = payloads(&stream)
+        .iter()
+        .filter_map(|payload| payload.blocks[0].objects.last()?.render)
+        .filter(|render| render.fine != Fine::NONE)
+        .count();
+    assert!(fine > 20, "{fine}");
+}
+
+/// A description that was redrawn once already is on no grid, and nothing is
+/// redrawn of it: its lines are too long to state all the same, or, as a
+/// master set has them, are cut at a different moment for each object. A
+/// stream encoded from either with `--curves` plays the path it has.
+#[test]
+fn a_stream_of_a_curved_description_has_its_path() {
+    let dir = fixtures::scratch("curves", "curved-first");
+    let input = rounded(&dir);
+    let (adm, set) = (dir.join("curved.wav"), dir.join("curved.atmos"));
+    for to in [&adm, &set] {
+        let from = if to == &adm { &input } else { &adm };
+        let paths = [from, to].map(|path| path.to_str().unwrap());
+        run(&["convert", paths[0], paths[1], "--curves"]);
+    }
+    assert!(longest(&updates(&adm)) > cadence::LONGEST);
+    for from in [&adm, &set] {
+        let paths = updates(from);
+        let stream = written(&dir, from, "encode", "--fast --curves");
+        let out = furthest(&paths, &played(&stream, false));
+        assert!(out < 0.12, "{}: {out}", from.display());
+    }
+}
+
+/// A source in a spare element moves over the ramps the path was given, though
+/// nothing among the kept ones moves, and though it is not the first of the
+/// sources; and one of the kept that jumps in the middle of its movement
+/// jumps, whether the source's path was redrawn or is its own.
+#[test]
+fn a_source_in_a_spare_element_has_its_ramps() {
+    let dir = fixtures::scratch("curves", "spare");
+    let still = |x: f64, y: f64| {
+        vec![Keyframe {
+            position: [x, y, 0.0],
+            ..Keyframe::default()
+        }]
+    };
+    // Off the grid, in ramps a payload can state.
+    let own: Vec<Keyframe> = (0..40)
+        .map(|k| Keyframe {
+            sample_pos: k * 4_000,
+            position: [0.02 * k as f64 + 0.0123, 1.0, 0.0],
+            ramp_samples: if k == 0 { 0 } else { 1_500 },
+            ..Keyframe::default()
+        })
+        .collect();
+    for (name, source) in [("redrawn", on_the_grid(1)), ("own", own)] {
+        for jumps in [false, true] {
+            // Fourteen elements kept beside the low frequency one, which
+            // leaves one spare; and the source behind is the one panned.
+            let mut objects: Vec<_> = (0..14)
+                .map(|k| still(k as f64 * 4.0 / 31.0 - 1.0, 1.0))
+                .collect();
+            if jumps {
+                objects[13].push(Keyframe {
+                    sample_pos: 98_580,
+                    ..still(-1.0, 0.0)[0]
+                });
+            }
+            objects.extend([still(1.0, -1.0), source.clone()]);
+            let input = stated(&dir, &objects);
+            let how = format!("--fast --curves --overlay 2 --overlay-spare {UNGUARDED}");
+            let stream = written(&dir, &input, "encode", &how);
+            let ramps = payloads(&stream);
+            let ramped = ramps
+                .iter()
+                .filter(|payload| payload.blocks[0].ramp.samples() > 0)
+                .count();
+            assert!(ramped > 20, "{name}, jumps {jumps}: {ramped}");
+
+            let mut paths = redrawn(&input);
+            paths.remove(14);
+            // The last kept, on the grid's own steps, and the slot's.
+            let played = played_from(&stream, false, 14);
+            let out = furthest(&paths[13..], &played);
+            assert!(out < 0.2, "{name}, jumps {jumps}: {out}");
+        }
+    }
+}
+
+/// A clustering reads where an object is sent as a block ends, so one that
+/// came in ramps that reach past it, however long, is folded as one that came
+/// in short ones.
+#[test]
+fn a_clustering_has_a_curved_path_in_short_ramps() {
+    let dir = fixtures::scratch("curves", "cluster-long");
+    let end = SAMPLES as u64;
+    let long = vec![
+        Keyframe {
+            position: [-0.777, 0.3, 0.0],
+            ..Keyframe::default()
+        },
+        Keyframe {
+            sample_pos: 1_000,
+            position: [0.777, 0.3, 0.0],
+            ramp_samples: 150_000,
+            ..Keyframe::default()
+        },
+    ];
+    // As a master set that was converted with the option has it.
+    let within = cadence::ramps_within(&long, cadence::LONGEST, end);
+    let short = cadence::short_ramps(&long, cadence::SPAN, end);
+    let cut = cadence::short_ramps(&within, cadence::SPAN, end);
+    let [long, short, within, cut] = [
+        ("long", long),
+        ("short", short),
+        ("within", within),
+        ("cut", cut),
+    ]
+    .map(|(name, moving)| {
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut objects = vec![moving];
+        objects.extend((0..12).map(|k| {
+            vec![Keyframe {
+                position: [k as f64 * 5.0 / 31.0 - 1.0, 1.0, 0.0],
+                ..Keyframe::default()
+            }]
+        }));
+        let input = stated(&dir, &objects);
+        written(&dir, &input, "encode", "--fast --cluster 12 --curves")
+    });
+    assert!(long == short);
+    assert!(within == cut);
+}
+
+/// Converting restates a ramp too long whoever drew it, and leaves an object
+/// with none as it is.
+#[test]
+fn a_converted_long_ramp_is_cut_though_nothing_was_redrawn() {
+    let dir = fixtures::scratch("curves", "convert-long");
+    let sweep = |ramp_samples: u32| -> Vec<Keyframe> {
+        (0..9)
+            .map(|k| Keyframe {
+                sample_pos: k * 20_000,
+                position: [0.123 * k as f64 - 0.7, 0.3, 0.0],
+                ramp_samples,
+                ..Keyframe::default()
+            })
+            .collect()
+    };
+    let input = stated(&dir, &[sweep(15_000), sweep(cadence::LONGEST)]);
+    let before = updates(&input);
+    let [plain, adm, set] = ["plain.wav", "curved.wav", "curved.atmos"].map(|n| dir.join(n));
+    for (from, to, curves) in [
+        (&input, &plain, None),
+        (&input, &adm, Some("--curves")),
+        (&plain, &set, Some("--curves")),
+    ] {
+        let mut arguments = vec!["convert", from.to_str().unwrap(), to.to_str().unwrap()];
+        arguments.extend(curves);
+        run(&arguments);
+    }
+    assert_eq!(updates(&plain), before);
+    let (adm, set) = (updates(&adm), updates(&set));
+    // 0.123 of the way is four steps of the grid.
+    assert_eq!(adm[0].len(), 1 + 8 * 4);
+    assert!(longest(&set) <= cadence::LONGEST);
+    for after in [&adm, &set] {
+        assert!(apart(&before, after) < 1e-6);
+        assert_eq!(after[1], before[1]);
+    }
+}
+
+/// A render fades gains across a ramp, so it is given the redrawn path in
+/// short ones: what it makes is what it makes of a master that says so
+/// itself. So is a path that came with ramps as long. And an object with
+/// neither is rendered from its own updates, to the byte, but by an overlay,
+/// which reads where it is sent as a block ends.
+#[test]
+fn a_render_has_the_path_in_short_ramps() {
+    let dir = fixtures::scratch("curves", "render");
+    let short = dir.join("short");
+    let free = dir.join("free");
+    let long = dir.join("long");
+    for dir in [&short, &free, &long] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    // One that stays where it is, for the element an overlay keeps and the
+    // one that is not a voice: its own path is not in question.
+    let still = vec![Keyframe {
+        position: [0.0, 1.0, 0.0],
+        ..Keyframe::default()
+    }];
+    let input = stated(&dir, &[still.clone(), on_the_grid(0)]);
+    let mut parts = parts_of(&input, &Source::open(&input, None).unwrap()).unwrap();
+    let (_, which) = curve_parts(&mut parts, 48_000);
+    assert_eq!(which, [false, false, true]);
+    let Part::Object { keyframes, .. } = &parts[2] else {
+        panic!("an object")
+    };
+    assert!(keyframes.iter().any(|k| k.ramp_samples > 10_000));
+    let ramps = cadence::short_ramps(keyframes, cadence::SPAN, SAMPLES as u64);
+    // But for what is past the end, which nobody hears.
+    let mut heard = ramps.iter().filter(|k| k.sample_pos < SAMPLES as u64);
+    assert!(heard.all(|k| k.ramp_samples <= 1280));
+    let as_short = stated(&short, &[still.clone(), ramps]);
+    // Off the grid, in ramps short enough to be left alone though they cross
+    // where they would be cut, and in ramps that are not.
+    let sweep = |k: u64, ramp_samples: u32| Keyframe {
+        sample_pos: k * 20_000,
+        position: [0.123 * k as f64 - 0.7, 0.3, 0.0],
+        ramp_samples,
+        ..Keyframe::default()
+    };
+    let sweeps = |ramp| (0..9).map(|k| sweep(k, ramp)).collect::<Vec<_>>();
+    let as_free = stated(&free, &[still.clone(), sweeps(cadence::LONGEST)]);
+    let free_cut = free.join("cut");
+    std::fs::create_dir_all(&free_cut).unwrap();
+    let cut = cadence::short_ramps(&sweeps(cadence::LONGEST), cadence::SPAN, SAMPLES as u64);
+    let as_free_cut = stated(&free_cut, &[still.clone(), cut]);
+    let as_long = stated(&long, &[still.clone(), sweeps(15_000)]);
+    let cut = cadence::short_ramps(&sweeps(15_000), cadence::SPAN, SAMPLES as u64);
+    let short_too = long.join("short");
+    std::fs::create_dir_all(&short_too).unwrap();
+    let as_cut = stated(&short_too, &[still, cut]);
+
+    let overlay = format!("--codec lpcm --objects --overlay 1 {UNGUARDED}");
+    for (command, options) in [
+        ("ac3", ""),
+        ("iamf", "--codec lpcm"),
+        ("iamf", "--codec lpcm --objects --voices-to-bed 1"),
+        ("iamf", &overlay),
+    ] {
+        let curves = format!("{options} --curves");
+        assert!(
+            written(&dir, &input, command, &curves) == written(&short, &as_short, command, options),
+            "{command} {options}"
+        );
+        let own = if options == overlay {
+            &as_free_cut
+        } else {
+            &as_free
+        };
+        assert!(
+            written(&free, &as_free, command, &curves) == written(&free, own, command, options),
+            "{command} {options}: not redrawn"
+        );
+        assert!(
+            written(&long, &as_long, command, &curves)
+                == written(&short_too, &as_cut, command, options),
+            "{command} {options}: long as it came"
+        );
+    }
+}
