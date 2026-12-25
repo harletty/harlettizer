@@ -58,8 +58,9 @@ five minutes to 11.8 s, with the autocorrelation's lanes; deciding the blocks
 beside the preparing, on a pool of their own, took them to 10.1 s. `finish` takes a
 last, possibly short, unit and hands back everything not yet handed back. A
 caller appends what it is given either way, and reads the statistics once it
-has finished. The blocks being the longest of the four, up to four intervals
-have theirs decided at once where there is a pool. Latency: 896 units, or 512
+has finished. The blocks being the longest of the four, where there is a pool
+an interval's are collected four intervals after they are started, so up to
+five intervals have theirs under way at once. Latency: 896 units, or 512
 without one.
 
 ## What is written, and what is left unsaid
@@ -195,8 +196,8 @@ channel-second** at full effort. `hz-cli` and `xtask` build `hz-mlp` with its
 `parallel` feature. The encoder has a pool of its own, two threads a channel,
 never fewer than a channel's five second-filter trials and never more than the
 machine has, and the channel search another, a thread a channel. On that one
-four intervals are under way at once, each channel's second-filter trials in
-front of its blocks: an interval opens with a restart header, so nothing it is
+four intervals are under way, and a fifth while the oldest is collected, each
+channel's second-filter trials in front of its blocks: an interval opens with a restart header, so nothing it is
 decided by comes from the deciding of another. `HZ_TIME`'s `interval` is what
 collecting them waited for.
 
