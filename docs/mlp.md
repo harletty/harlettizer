@@ -2711,3 +2711,71 @@ matrices, and the trials 0.40 s — which is the search itself, 44 blocks a
 channel in five modes, and as fast as the machine runs it. Carrying folds,
 building them — 0.68 s on the thread that works the plan out — is now as long
 as the preparing and the trials beside it, and is what to look at next there.
+
+## The search side by side, and intervals in flight
+
+`--thorough` took two and a half times the processor time of the default, and
+nearly all of it was one filter run after another over the same forty samples.
+Four steps, the stream byte for byte the same after each. A minute of twelve
+elements, 24 bits at 48 kHz, best of three on a Ryzen 9 9950X that was also
+doing other work, the process held to the cores named:
+
+| | `--thorough`, 16 cores | 8 cores | default, 16 cores | 8 cores |
+|---|---|---|---|---|
+| before | 2.13 s | 2.81 s | 0.84 s | 1.20 s |
+| a block's candidates in lanes | 2.15 s | 2.81 s | 0.82 s | 1.15 s |
+| the paths in lanes | 1.35 s | 1.99 s | 0.83 s | 1.13 s |
+| four intervals in flight | 0.91 s | 1.67 s | 0.67 s | 1.04 s |
+| a matrix's sums shared | **0.87 s** | **1.47 s** | **0.59 s** | **0.93 s** |
+
+On four cores `--thorough` went from 5.36 s to 2.63, and on one from 16.4 s to
+10.1. In processor cycles, over four programmes, it is 39 % less, the default
+15 % and `--fast` 12 %.
+
+**Filters in lanes.** The second filter feeds back, so a run of it cannot be
+vectorised; sixteen runs that never look at each other can. The shift of a
+prediction is never under eight, so a sample splits into a high part and a low
+byte and the prediction comes out exact from two sums of sixteen-bit products,
+which is one instruction for two taps. Whether the sums stay in thirty-two
+bits is worked out before the run, from the widest sample and the taps, and a
+run that might not is made in sixty-four.
+
+**The paths in lanes.** The sixteen paths meet a candidate from sixteen
+histories, over the same samples, so its first filter's products are the
+same for all of them. The list of the best keeps each candidate's arrival, as
+the device's does, so the ties fall the same whatever order they are met in.
+And the sum of the residuals' distances bounds what a block can cost from
+below: it refuses 63 % of the entropy pricings before they start, where the
+two extremes alone refused 29 %.
+
+**Intervals in flight.** An interval opens with a restart header, which throws
+away all that a decoder holds, so deciding its blocks reads nothing the
+deciding of another left. Four are decided at once, and the second-filter
+trials went in front of each channel's walk. That is
+[what did not pay above](#what-did-not-pay): with one interval at a time a
+channel waited for its trials, and with four another interval's channels have
+the thread meanwhile. The price is that the encoder hands an interval back six
+intervals after it is complete, not three.
+
+**A matrix's sums shared.** What picks a matrix and fits it are sums of
+products, taken in the samples' order because a double rounds. But they are
+sums of integers, and until one reaches 2^53 nothing rounds and the order is
+free. So every product of two channels is summed once an interval rather than
+once a destination, and a fit over the interval, over its quarters, and with
+fewer sources all come out of one pass. Channels too loud for that take their
+sums in order as before.
+
+With the search on a device this last step is the one that counts, since the
+matrices are what the CPU is left with: five minutes at `--thorough` on an RX
+9070 XT went from 1.23 s to 1.08, and from 4.8 s of processor time to 3.4.
+
+### Tried, and left out
+
+**AVX-512**, the same lanes in one vector rather than two: 2 % of the cycles,
+for a toolchain newer than this workspace asks for.
+
+**Whole-program optimisation** took 4 % off the cycles and a build for the
+machine's own processor 7 %. Neither is a change to the encoder.
+
+**Every codebook's cost in one pass**, a width at a time, rather than a pass a
+codebook: slower, since most pricings stop inside the first.

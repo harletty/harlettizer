@@ -104,7 +104,7 @@ jobs:
           objdump -d --no-show-raw-insn $tests > "$RUNNER_TEMP/kernels.s"
           for kernel in loudest_avx2 upper_avx2 against_avx2 trade_plain_avx2 \
             four_lanes_avx2 render_avx2 entropy_avx2 each_filter_avx2 \
-            narrow11each_filter; do
+            narrow11each_filter moments_avx2; do
             grep -q "$kernel" "$RUNNER_TEMP/kernels.s" \
               || { echo "::error::$kernel is not in the test binaries"; exit 1; }
           done

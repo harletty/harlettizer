@@ -584,16 +584,17 @@ seconds each of twenty-three slices of real programmes:
 
 | | full | `--thorough` | least and most | processor time |
 |---|---|---|---|---|
-| elements as they come | 137 093 890 B | **−1.41 %** | −0.53, −3.29 % | × 2.54 |
-| `--presentations` | 149 987 298 B | **−1.20 %** | −0.35, −2.11 % | × 2.39 |
-| `--cluster 12` | 138 215 980 B | **−1.35 %** | −0.53, −2.27 % | × 2.42 |
+| elements as they come | 137 093 890 B | **−1.41 %** | −0.53, −3.29 % | × 1.84 |
+| `--presentations` | 149 987 298 B | **−1.20 %** | −0.35, −2.11 % | × 1.78 |
+| `--cluster 12` | 138 215 980 B | **−1.35 %** | −0.53, −2.27 % | × 1.77 |
 
 No slice came out larger. The gain was 2.0 to 2.6 % on another set before the
 default search learnt to keep the coding in force, which is
 [a part of what this one did](mlp.md#pricing-the-coding-already-in-force-which-is-what-was-missing).
-The time is one thread's; with five the wall
-clock went up between two and two and a half times. Next to it, `--fast` on the
-first row is +0.26 % for × 0.58.
+The time is in processor cycles, measured since on ten seconds each of four
+programmes; it was two and a half times before
+[the search ran its filters side by side](mlp.md#the-search-side-by-side-and-intervals-in-flight).
+Next to it, `--fast` on the first row is +0.26 % for × 0.56.
 
 It is off by default for the time. `--gpu` takes it as well, and writes the
 stream the CPU writes, byte for byte.
