@@ -850,6 +850,7 @@ mod tests {
                         ..Default::default()
                     },
                     mixing: Mixing::default(),
+                    curves: false,
                 };
                 run_on(config, false)
             };
