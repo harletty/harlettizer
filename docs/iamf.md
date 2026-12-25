@@ -799,6 +799,7 @@ mixing, coding and measuring, about as many.
 | `--headphones <MODE>` | `stereo` | What a decoder playing to headphones does: `stereo`, the loudspeaker fold, or `binaural`, its own binaural renderer |
 | `--frames <N>` | | Stop after this many frames of audio |
 | `--mono-prefix <PREFIX>` | | As for `encode` |
+| `--curves` | off | Draw the objects' movements as the curves they were before a payload's grid cut them into steps: see [curves.md](curves.md) |
 | `--objects` | off | Carry the objects as IAMF v2.0 objects rather than rendering a bed |
 | `--positions <CODING>` | `cart16` | With `--objects`: `cart16`, `cart8` or `polar` |
 | `--elements <N>` | what the bed and dialogue elements leave of 28 | With `--objects`: the most object elements; more objects than that are folded into them |

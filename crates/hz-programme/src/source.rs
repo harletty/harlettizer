@@ -5,10 +5,14 @@
 //! before walking the description's tracks. That half lives here, apart from
 //! what is built from each track, so the container is decided once.
 
+use crate::cadence::{LONGEST, ramps_by_step, ramps_within, too_long};
+use crate::curve::PAYLOAD_GRID;
+use crate::part::Redrawn;
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
-use hz_io::adm::model::{AudioChannelFormat, AudioFormatExtended, Position};
+use hz_io::adm::model::{AudioChannelFormat, AudioFormatExtended, JumpPosition, Position};
+use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
 use hz_io::container::caf::CafReader;
 use hz_io::container::mono::MonoSet;
@@ -308,6 +312,98 @@ pub fn keyframes_of(
     out
 }
 
+/// What a description is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// One that renders it, fading an object's gains across a block as
+    /// [`crate::follow`] does: no block may take it far.
+    Renderer,
+    /// One that makes payloads of object metadata of it: no block may take
+    /// longer than one of those can say.
+    Encoder,
+}
+
+/// Draw one object's movements as the curves they were, in its description:
+/// what [`crate::curve_parts`] does to a programme that is to be encoded, for
+/// one that is to be written as a description again.
+///
+/// The long lines a curve is drawn with are cut to what `reader` makes of
+/// them, and so are those of an object that came with them, whose curve was
+/// drawn before; an update that is neither is the source's own.
+///
+/// The blocks are put in order. An object with one that does not say where it
+/// is is left alone. The programme is `frames` long.
+pub fn curve_blocks(
+    channel_format: &mut AudioChannelFormat,
+    sample_rate: u32,
+    frames: u64,
+    reader: Reader,
+    redrawn: &mut Redrawn,
+) {
+    // As every reader of them takes them: see [`crate::path::Path::new`].
+    channel_format
+        .blocks
+        .sort_by_key(|block| block.rtime.map_or(0, |t| t.to_samples(sample_rate)));
+    let blocks = &channel_format.blocks;
+    let mut keyframes = keyframes_of(channel_format, sample_rate);
+    let source = keyframes.clone();
+    if source.len() != blocks.len() {
+        redrawn.of += 1;
+        return;
+    }
+    if !redrawn.curve(&mut keyframes, sample_rate) && !too_long(&keyframes) {
+        return;
+    }
+    let keyframes = match reader {
+        Reader::Renderer => ramps_by_step(&keyframes, &PAYLOAD_GRID, frames),
+        Reader::Encoder => ramps_within(&keyframes, LONGEST, frames),
+    };
+    if keyframes == source {
+        return;
+    }
+    let end = blocks.last().and_then(|last| {
+        let start = last.rtime.map_or(0, |t| t.to_samples(sample_rate));
+        Some(start.saturating_add(last.duration?.to_samples(sample_rate)))
+    });
+    let prefix = blocks[0]
+        .id
+        .rsplit_once('_')
+        .map_or(blocks[0].id.as_str(), |(prefix, _)| prefix)
+        .to_string();
+    let drawn = keyframes
+        .iter()
+        .enumerate()
+        .map(|(index, keyframe)| {
+            // The block in force there, and the very one where the update is
+            // still the source's own.
+            let after = source.partition_point(|k| k.sample_pos <= keyframe.sample_pos);
+            let here = source.partition_point(|k| k.sample_pos < keyframe.sample_pos);
+            let own = (here..after).find(|&i| source[i] == *keyframe);
+            let mut block = blocks[own.unwrap_or(after.saturating_sub(1))].clone();
+            if own.is_none() {
+                let [x, y, z] = keyframe.position;
+                block.cartesian = Some(true);
+                block.position = Some(Position::Cartesian { x, y, z });
+                block.gain = Some(keyframe.gain);
+                block.rtime = Some(Time::at_sample(keyframe.sample_pos, sample_rate));
+                block.jump_position = Some(JumpPosition {
+                    flag: true,
+                    interpolation_length: (keyframe.ramp_samples > 0)
+                        .then(|| Time::at_sample(u64::from(keyframe.ramp_samples), sample_rate)),
+                });
+            }
+            block.id = format!("{prefix}_{:08X}", index + 1);
+            block.duration = keyframes
+                .get(index + 1)
+                .map(|next| next.sample_pos)
+                .or(end)
+                .map(|end| Time::at_sample(end.saturating_sub(keyframe.sample_pos), sample_rate));
+            block
+        })
+        .collect();
+    channel_format.blocks = drawn;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +458,41 @@ mod tests {
     fn an_unranked_object_matters() {
         let keyframes = keyframes_of(&channel_format(vec![block(None)]), 48_000);
         assert_eq!(keyframes[0].importance, 1.0);
+    }
+
+    /// Blocks out of order are put in order before a ramp too long is cut:
+    /// no reader is handed one it cannot state, and the path is the same.
+    #[test]
+    fn a_long_ramp_out_of_order_is_cut_too() {
+        let at = |sample: u64, x: f64, ramp: u64| AudioBlockFormat {
+            id: "AB_00031001_00000001".into(),
+            rtime: Some(Time::at_sample(sample, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            width: Some(x.abs()),
+            jump_position: Some(JumpPosition {
+                flag: true,
+                interpolation_length: (ramp > 0).then(|| Time::at_sample(ramp, 48_000)),
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let blocks = vec![at(30_000, 0.123, 9_000), at(0, -0.777, 0)];
+        let mut format = channel_format(blocks);
+        let before = crate::path::Path::new(&keyframes_of(&format, 48_000));
+        let mut redrawn = Redrawn::default();
+        curve_blocks(&mut format, 48_000, 48_000, Reader::Encoder, &mut redrawn);
+        let after = keyframes_of(&format, 48_000);
+        assert_eq!((redrawn.movements, redrawn.of), (0, 1));
+        assert_eq!(after.len(), 1 + 5);
+        assert!(after.is_sorted_by_key(|k| k.sample_pos));
+        assert!(!too_long(&after));
+        // Each part is of the block it was cut from, size and all.
+        assert_eq!(after[0].spread, 0.777);
+        assert!(after[1..].iter().all(|k| k.spread == 0.123));
+        let after = crate::path::Path::new(&after);
+        for t in (0..48_000).step_by(100) {
+            let [a, b] = [&before, &after].map(|p| p.segment(t, &mut 0).at(t).position[0]);
+            assert!((a - b).abs() < 1e-9, "{t}: {a} against {b}");
+        }
     }
 
     /// A ramp of 2³² samples and 5 more is not one of 5.

@@ -312,7 +312,8 @@ references carry, in their order and configured as theirs are:
   shift, no LFE filter — and no compression profile, since the stream
   carries no compression words;
 - the object metadata (payload 11, one block, every element moving across the
-  frame to where it is at the frame's end — the references' `Long` ramp);
+  frame to where it is at the frame's end — the references' `Long` ramp), with
+  parts of a step beside the positions when [`--curves`](curves.md) asks;
 - the joint object coding payload (14).
 
 The last two are in group nought and kept, the joint object coding

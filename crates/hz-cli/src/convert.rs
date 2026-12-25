@@ -7,21 +7,26 @@
 
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
+use hz_io::adm::model::{AudioFormatExtended, TypeDefinition};
 use hz_io::container::caf::{CafReader, CafWriter};
 use hz_io::container::pcm::PcmFormat;
 use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavReader, WavWriter};
 use hz_io::master::MasterSet;
 use hz_io::project;
+use hz_programme::part::Redrawn;
+use hz_programme::source::{Reader, curve_blocks};
 use std::path::{Path, PathBuf};
 
 /// Frames per block. Large enough that the per-call cost disappears, small
 /// enough that the buffer stays friendly to a cache.
 const BLOCK_FRAMES: usize = 8192;
 
-pub fn run(input: &Path, output: &Path, presentation: usize) -> Result<()> {
+/// `curves`: draw the objects' movements as the curves they were before a
+/// payload's grid cut them into steps — see [`hz_programme::curve`].
+pub fn run(input: &Path, output: &Path, presentation: usize, curves: bool) -> Result<()> {
     match input.extension().and_then(|e| e.to_str()) {
-        Some("atmos") => master_to_adm(input, output, presentation),
-        _ => adm_to_master(input, output),
+        Some("atmos") => master_to_adm(input, output, presentation, curves),
+        _ => adm_to_master(input, output, curves),
     }
 }
 
@@ -29,7 +34,12 @@ pub fn run(input: &Path, output: &Path, presentation: usize) -> Result<()> {
 // Master set -> ADM BW64
 // ---------------------------------------------------------------------------
 
-fn master_to_adm(config_path: &Path, output: &Path, presentation: usize) -> Result<()> {
+fn master_to_adm(
+    config_path: &Path,
+    output: &Path,
+    presentation: usize,
+    curves: bool,
+) -> Result<()> {
     let set = MasterSet::open(config_path)?;
     let components = set
         .components
@@ -63,7 +73,7 @@ fn master_to_adm(config_path: &Path, output: &Path, presentation: usize) -> Resu
     let mut reader = CafReader::open(audio)?;
     let source = *reader.format();
 
-    let projected = project::to_adm(
+    let mut projected = project::to_adm(
         config_path,
         &set.config,
         presentation,
@@ -73,6 +83,14 @@ fn master_to_adm(config_path: &Path, output: &Path, presentation: usize) -> Resu
         source.sample_rate_hz(),
     )?;
     report(&projected.notes);
+    if curves {
+        curve(
+            &mut projected.adm,
+            source.sample_rate_hz(),
+            reader.frames(),
+            Reader::Renderer,
+        );
+    }
 
     // BW64 rather than RIFF regardless of size: an ADM master is what this
     // container exists for, and a file that outgrows RIFF halfway through
@@ -118,9 +136,20 @@ fn master_to_adm(config_path: &Path, output: &Path, presentation: usize) -> Resu
 // ADM BW64 -> master set
 // ---------------------------------------------------------------------------
 
-fn adm_to_master(input: &Path, config_path: &Path) -> Result<()> {
+/// Draw every object's movements as curves, and say how many.
+fn curve(adm: &mut AudioFormatExtended, sample_rate: u32, frames: u64, reader: Reader) {
+    let mut redrawn = Redrawn::default();
+    for format in &mut adm.channel_formats {
+        if format.type_definition == TypeDefinition::Objects {
+            curve_blocks(format, sample_rate, frames, reader, &mut redrawn);
+        }
+    }
+    eprintln!("note: {redrawn}");
+}
+
+fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     let mut reader = WavReader::open(input)?;
-    let description = bw64::read(input, &reader)?
+    let mut description = bw64::read(input, &reader)?
         .ok_or_else(|| Error::malformed(input, "no ADM: this is a plain WAV"))?;
 
     if !description.parsed.ignored.is_empty() {
@@ -132,6 +161,14 @@ fn adm_to_master(input: &Path, config_path: &Path) -> Result<()> {
 
     let source = *reader.format();
     let sample_rate = source.pcm.sample_rate_hz();
+    if curves {
+        curve(
+            &mut description.parsed.adm,
+            sample_rate,
+            reader.frames(),
+            Reader::Encoder,
+        );
+    }
     let recovered = project::to_master(
         input,
         &description.chna,

@@ -6,9 +6,9 @@ changes. A slow movement read back from one is a staircase: the object stands
 still, crosses a step in 32 ms, and stands still again. `hz_programme::curve`
 looks for the movement that was rounded and draws it instead.
 
-**No command uses it yet.** It is a function from one object's updates to
-another list of updates, and `cargo xtask curves`, which measures it. Anything
-that writes a stream still writes the master's own updates.
+It is an option, `--curves`, of `encode`, `ac3`, `iamf` and `convert`, and it
+is **off unless asked for**: without it every one of them writes the master's
+own updates, one for one. `cargo xtask curves` measures it.
 
 ## What the material looks like
 
@@ -43,6 +43,79 @@ Each axis is rounded on its own, so each is redrawn on its own.
 So the new path is never more than 0.55 of a step from the one played, on any
 axis, at any sample. Gain, size, importance and mode are the source's at every
 sample.
+
+## What each output makes of it
+
+The redrawn path is a few long straight lines, and an update may ask an object
+to take seconds. Only a format of paths can say that as it is, so
+`hz_programme::cadence` restates it for the others. None of this moves the
+path, but that `encode` states what several objects do in one access unit as
+one thing.
+
+With the option no output is handed a ramp it cannot state, and every ramp a
+move relies on is carried. That holds of a path redrawn on the way and of one
+that came in long lines, as a description that `convert --curves` wrote does:
+nothing is redrawn of it a second time, since it is on no grid any more, and
+its lines are restated as if they had been drawn just then.
+
+An object nothing was redrawn of, and none of whose ramps is longer than the
+2047 samples a payload can state, keeps its own updates, one for one, in a
+conversion and in a render. `encode`, and `iamf --objects --overlay` for where
+it pans its sources, restate every object, redrawn or not: they state or read
+all of them at the same moments. Either way its path is the same.
+
+| Output | How the path is said |
+|---|---|
+| `iamf --objects` | As it is: a line is a subblock. The bed render, and the voices of `--voices-to-bed`, get it in ramps of 1280 samples at most, because a render fades gains across a ramp and would otherwise fade one wall into the other |
+| `convert`, to ADM | A block for each step of the grid the object crosses, for the same reason: a renderer of ADM fades gains across a block |
+| `convert`, to a master set | Ramps of 2047 samples at most, which is what an encoder that reads the set can put in a payload. They fall at a different moment for each object |
+| `encode` | All the objects at the same moments, one ramp for them all, since that is what a payload has: each says where everything will be at the next. At most one an access unit; every 1280 samples while anything moves. With `--cluster` nothing of the objects is stated, only read a block at a time, and they get ramps of 1280 samples as a render does. With `--overlay` the ramp is that of the sources in spare elements too |
+| `ac3 --eac3 --joc` | A payload a syncframe, where each object is at its end, as without the option |
+
+So give `--curves` again to `encode` a file or a set that was converted with
+it. Without the option `encode` writes what it always has: each payload has the
+longest ramp asked for, 2047 samples at most, and an object that was to take
+longer arrives early and waits, a staircase again.
+
+An object with a block that gives no position is left as it is by `convert`,
+long ramps and all: there is no path to restate.
+
+### Positions finer than the grid
+
+A path drawn between the steps of the grid is worth little if it is rounded to
+them again on the way out. The payload has a second element for that, the
+extended object element of ETSI TS 103 420 (5.5.13 to 5.5.15): up to two
+fifths of a step either way on each axis, which makes 311 positions across the
+room rather than 63 and 151 up and down it rather than 31. With `--curves`,
+`encode` and `ac3 --joc` write it, for the elements of `--cluster` and
+`--overlay` too. It is not written without the option.
+
+The first element still holds the nearest whole step, so a decoder that steps
+over the second plays the old grid, and is no further out than it was. Which
+decoders read it:
+
+- `harletty`'s TrueHD decoder does: 200 seconds of a real programme's metadata
+  came back with every position on the fine grid, and 3 237 of 4 563 updates
+  off the coarse one;
+- its E-AC-3 decoder steps over it, and plays whole steps;
+- **no receiver has been tried.** None of the masters measured below has a
+  position off the coarse grid, so no stream seen here used the element.
+
+### What the TrueHD stream costs, and where its objects are
+
+Real masters' metadata, ten minutes at a time, the stream read back and
+its objects played as a decoder ramps them, against the redrawn path:
+
+| | |
+|---|---|
+| further than 0.10 of a step from the path | one reading in ten thousand |
+| furthest | 1.1 steps |
+| payloads a second | 10 to 48, against 9 to 16 without |
+| stream | 0.3 to 18 kbit/s more |
+
+An ADM file's description grows by about half, from 60 MB to 90 for a long
+programme. This project's own reader stops at 64 MB of description, option or
+not.
 
 ## What it measures
 
@@ -83,8 +156,9 @@ mixed into them, and there the grid is a small part of the error.
 ## What is not settled
 
 - **Whether it is heard.** At the 95th percentile the path moved by less than
-  the localisation blur of `hz_cluster::motion`. What could be heard is the stop and go, and only a
-  listening test says so.
+  the localisation blur of `hz_cluster::motion`. What could be heard is the
+  stop and go. No listening test has been made, which is why it is an option
+  and not the default.
 - **It costs updates**, 41 % more over these masters. The three axes are
   redrawn apart, so their corners fall at different times. `--chord 0.1
   --tolerance 0.6` brings that down to 12 %, for a path that may stand 0.6 of

@@ -64,7 +64,7 @@ which goes first. Its content description is numbered the same way, and real
 streams send that one's highest number, the bed, last; read so, z is flag 0 and
 x flag 2, which is also the order `truehd` reads.
 
-No command writes it yet.
+Only [`--curves`](curves.md) writes it.
 
 ## Two kinds of memory, carried differently
 
