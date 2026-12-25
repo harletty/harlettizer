@@ -36,10 +36,10 @@
 //! start from its own residuals, are coded path by path.
 
 use crate::filter::{
-    self, Coding, FIT_CONTEXT, Filter, FitWindows, MAX_IIR_ORDER, SECOND_FILTERS, State,
+    self, Coding, Extent, FIT_CONTEXT, Filter, FitWindows, MAX_IIR_ORDER, SECOND_FILTERS,
 };
 use crate::format::MAX_BLOCK;
-use crate::lanes::Runs;
+use crate::lanes::{self, LANES, Runs};
 use crate::lpc::{self, MAX_ORDER};
 use crate::model::Held;
 
@@ -82,12 +82,16 @@ const _: () =
 struct Path {
     /// The coding of its last block.
     coding: Coding,
+    print: Print,
     /// The last residuals, most recent first.
     residual: [i32; MAX_IIR_ORDER],
     /// Bits written since the restart.
     spent: i64,
     /// What it is ranked by: see [`standing`].
     rank: i64,
+    /// When it was met, among the block's candidates: the earlier of equals
+    /// ranks first.
+    arrival: u32,
     /// What its last filter description cost, and how many blocks ago.
     described: i64,
     age: u32,
@@ -100,6 +104,69 @@ impl Path {
         let mut held = Held::default();
         held.state(&self.coding);
         held
+    }
+
+    /// What a block writes of a candidate's filters over what this path holds.
+    fn description(&self, candidate: &Candidate) -> i64 {
+        // The questions `Held` answers, asked without making one: this is asked
+        // of every path for every candidate.
+        let held = &self.coding.filter;
+        let filter = &candidate.coding.filter;
+        let fir = candidate.print.fir != self.print.fir
+            || held.shift != filter.shift
+            || !held.fir.same_taps(&filter.fir);
+        let iir = filter.iir.state.is_some()
+            || candidate.print.iir != self.print.iir
+            || held.shift != filter.shift
+            || !held.iir.same_taps(&filter.iir);
+        debug_assert_eq!(fir, self.held().restates_fir(filter));
+        debug_assert_eq!(iir, self.held().restates_iir(filter));
+        i64::from(fir) * candidate.fir_bits + i64::from(iir) * candidate.iir_bits
+    }
+
+    /// The last description this path carries once it has written `described`
+    /// bits of one, and its age.
+    fn lasting(&self, described: i64) -> (i64, u32) {
+        if described > 0 {
+            (described, 0)
+        } else {
+            (self.described, self.age.saturating_add(1))
+        }
+    }
+}
+
+/// A number for each of a filter's halves, the shift they share included, the
+/// same wherever the taps are the same. Different numbers are different taps;
+/// equal ones still have to be compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Print {
+    fir: u64,
+    iir: u64,
+}
+
+impl Print {
+    fn of(filter: &Filter) -> Self {
+        let half = |taps: &filter::Taps| {
+            let fields = [
+                taps.order as u32,
+                taps.coeff_bits,
+                taps.coeff_shift,
+                filter.shift,
+            ]
+            .into_iter()
+            .fold(0, |fields, field| fields << 8 | u64::from(field));
+            taps.coefficients[..taps.order]
+                .iter()
+                .fold(fields, |print, &tap| {
+                    (print ^ u64::from(tap as u32))
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        .rotate_left(29)
+                })
+        };
+        Self {
+            fir: half(&filter.fir),
+            iir: half(&filter.iir),
+        }
     }
 }
 
@@ -114,21 +181,223 @@ fn standing(spent: i64, described: i64, age: u32) -> i64 {
     spent * PER_BIT - described * DISCOUNT * left
 }
 
-/// A filter whose residuals no path's history enters into, coded once for all
-/// of them.
+/// A way to code the block, priced apart from the path it would continue.
 #[derive(Debug, Clone, Copy)]
-struct Shared {
+struct Candidate {
     coding: Coding,
+    print: Print,
+    /// What describing each half of its filter takes.
+    fir_bits: i64,
+    iir_bits: i64,
+    /// What its residuals take, and the last of them.
     bits: usize,
     residual: [i32; MAX_IIR_ORDER],
 }
 
-/// What a shift cap makes of a block's fit: the pairs, and those of them that
-/// arrive with a history of their own.
+impl Candidate {
+    /// A filter not run yet.
+    fn new(filter: Filter) -> Self {
+        Self {
+            coding: Coding {
+                filter,
+                codebook: crate::huffman::NONE,
+                huff_lsbs: 0,
+            },
+            print: Print::of(&filter),
+            fir_bits: filter.fir.cost_bits() as i64,
+            iir_bits: filter.iir.cost_bits() as i64,
+            bits: 0,
+            residual: [0; MAX_IIR_ORDER],
+        }
+    }
+
+    /// The same filter, having left `residuals`, written as cheaply as can be
+    /// — or `None` where that is not under `budget`.
+    fn priced(&self, extent: Option<Extent>, residuals: &[i32], budget: usize) -> Option<Self> {
+        let (codebook, huff_lsbs, bits) = filter::best_entropy_of(extent, residuals, budget)?;
+        Some(Self {
+            coding: Coding {
+                filter: self.coding.filter,
+                codebook,
+                huff_lsbs,
+            },
+            bits,
+            residual: last(residuals),
+            ..*self
+        })
+    }
+}
+
+/// What a shift cap makes of a block's fit, and the paths it is for.
 struct Group {
     cap: u32,
-    filters: [Filter; MAX_ORDER],
-    installed: [Option<Shared>; MAX_ORDER],
+    paths: [usize; WIDTH],
+    len: usize,
+}
+
+/// The paths a block keeps: the best [`WIDTH`], one for each filter.
+///
+/// One path a filter, because paths that hold the same filter differ from here
+/// on by their residual history alone, which a few samples wash out: a second
+/// one is a slot wasted. Which of the two stays goes by rank like the rest.
+///
+/// What is kept does not depend on the order candidates are offered in, only
+/// on the arrival each is given: whatever drops out has [`WIDTH`] better paths
+/// of different filters ahead of it, and replacing one of those by a better
+/// path of the same filter leaves as many. So a candidate can be run for every
+/// path at once and still tie as if the paths had been taken one by one.
+#[derive(Debug, Default)]
+struct Kept {
+    /// In no order; a path stays where it was put.
+    paths: Vec<Path>,
+    /// Where each is, best first.
+    ranking: [u8; WIDTH],
+}
+
+impl Kept {
+    fn clear(&mut self) {
+        self.paths.clear();
+    }
+
+    /// The worst path kept, once one has to go for another to come.
+    fn worst(&self) -> Option<&Path> {
+        (self.paths.len() == WIDTH).then(|| &self.paths[usize::from(self.ranking[WIDTH - 1])])
+    }
+
+    /// Nothing but the path every other continues.
+    fn start(&mut self, path: Path) {
+        self.paths.push(path);
+        self.ranking[0] = 0;
+    }
+
+    /// The paths, best first.
+    fn ranked(&self) -> Ranked<'_> {
+        Ranked {
+            paths: &self.paths,
+            ranking: &self.ranking[..self.paths.len()],
+        }
+    }
+
+    /// The fewest bits a candidate described in `described` bits cannot be
+    /// kept at if it continues `path`, saying as little as can be said.
+    fn budget(&self, path: &Path, described: i64) -> usize {
+        let Some(worst) = self.worst() else {
+            return usize::MAX;
+        };
+        let (last, age) = path.lasting(described);
+        let floor = standing(path.spent + described + UNCHANGED as i64, last, age);
+        let room = worst.rank - floor;
+        if room < 0 {
+            0
+        } else {
+            // As many bits as make it even with the worst are not too many:
+            // it may have arrived first.
+            (room / PER_BIT) as usize + 1
+        }
+    }
+
+    /// Continue `path` by a candidate described in `described` bits, and keep
+    /// the result if it ranks.
+    fn offer(
+        &mut self,
+        arrival: u32,
+        parent: usize,
+        path: &Path,
+        described: i64,
+        candidate: &Candidate,
+    ) {
+        let coding = &candidate.coding;
+        let said = if described > 0
+            || coding.codebook != path.coding.codebook
+            || coding.huff_lsbs != path.coding.huff_lsbs
+        {
+            RESTATED
+        } else {
+            UNCHANGED
+        };
+        let spent = path.spent + (candidate.bits + said) as i64 + described;
+        let (last, age) = path.lasting(described);
+        let rank = standing(spent, last, age);
+        let key = (rank, arrival);
+        if self
+            .worst()
+            .is_some_and(|worst| key >= (worst.rank, worst.arrival))
+        {
+            return;
+        }
+        let kept = &coding.filter;
+        let same = self.paths.iter().position(|other| {
+            let filter = &other.coding.filter;
+            other.print == candidate.print
+                && filter.shift == kept.shift
+                && filter.fir.same_taps(&kept.fir)
+                && filter.iir.same_taps(&kept.iir)
+        });
+        let next = Path {
+            coding: *coding,
+            print: candidate.print,
+            residual: candidate.residual,
+            spent,
+            rank,
+            arrival,
+            described: last,
+            age,
+            parent,
+        };
+        // Where it goes, and how many of the ranking stand to be moved.
+        let (slot, held) = match same {
+            Some(slot) if (self.paths[slot].rank, self.paths[slot].arrival) <= key => return,
+            Some(slot) => {
+                let at = self.ranking[..self.paths.len()]
+                    .iter()
+                    .position(|&other| usize::from(other) == slot)
+                    .expect("every path kept is ranked");
+                self.paths[slot] = next;
+                (slot, at)
+            }
+            None if self.paths.len() == WIDTH => {
+                let slot = usize::from(self.ranking[WIDTH - 1]);
+                self.paths[slot] = next;
+                (slot, WIDTH - 1)
+            }
+            None => {
+                self.paths.push(next);
+                (self.paths.len() - 1, self.paths.len() - 1)
+            }
+        };
+        let at = self.ranking[..held].partition_point(|&other| {
+            let other = &self.paths[usize::from(other)];
+            (other.rank, other.arrival) < key
+        });
+        self.ranking.copy_within(at..held, at + 1);
+        self.ranking[at] = slot as u8;
+    }
+}
+
+/// [`Kept`] paths by rank: what a path's index means everywhere else.
+#[derive(Clone, Copy)]
+struct Ranked<'a> {
+    paths: &'a [Path],
+    ranking: &'a [u8],
+}
+
+impl<'a> Ranked<'a> {
+    fn len(&self) -> usize {
+        self.ranking.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &'a Path> {
+        let paths = self.paths;
+        self.ranking.iter().map(move |&at| &paths[usize::from(at)])
+    }
+}
+
+impl std::ops::Index<usize> for Ranked<'_> {
+    type Output = Path;
+
+    fn index(&self, rank: usize) -> &Path {
+        &self.paths[usize::from(self.ranking[rank])]
+    }
 }
 
 /// The search over one channel's interval, and the memory it keeps between
@@ -137,13 +406,14 @@ struct Group {
 pub(crate) struct Search {
     /// The channel's samples from as far back as a fit looks.
     signal: Vec<i32>,
-    paths: Vec<Path>,
-    next: Vec<Path>,
-    /// Every kept path's last coding, and the path it continues, `WIDTH` to a
-    /// block.
-    steps: Vec<Option<(Coding, usize)>>,
+    paths: Kept,
+    next: Kept,
+    /// Every kept path's last coding, and the path it continues, a block's
+    /// after another's, best first.
+    steps: Vec<(Coding, usize)>,
+    /// Where each block's begin.
+    starts: Vec<usize>,
     codings: Vec<Coding>,
-    /// Where filters run side by side.
     runs: Runs,
 }
 
@@ -170,18 +440,21 @@ impl Search {
         self.signal.extend_from_slice(interval);
         let start = behind.len();
         self.steps.clear();
-        self.steps.resize(units * WIDTH, None);
+        self.starts.clear();
+        self.steps.reserve(units * WIDTH);
 
         // The restart block, which every path shares.
         let mut head = [0i32; MAX_BLOCK];
         let head = &mut head[..split];
         let (coding, _) = filter::plain(&interval[..split], head);
         self.paths.clear();
-        self.paths.push(Path {
+        self.paths.start(Path {
             coding,
+            print: Print::of(&coding.filter),
             residual: last(head),
             spent: 0,
             rank: 0,
+            arrival: 0,
             described: 0,
             age: FRESH,
             parent: 0,
@@ -217,19 +490,21 @@ impl Search {
                 samples: &self.signal[at..end],
                 window,
             }
-            .extend(&self.paths, &mut self.next, &mut self.runs);
-            for (slot, path) in self.steps[unit * WIDTH..].iter_mut().zip(&self.next) {
-                *slot = Some((path.coding, path.parent));
-            }
+            .extend(&self.paths.ranked(), &mut self.next, &mut self.runs);
             std::mem::swap(&mut self.paths, &mut self.next);
+            // Where the block's steps begin is where the last block's ended.
+            self.starts.push(self.steps.len());
+            let steps = self.paths.ranked();
+            self.steps
+                .extend(steps.iter().map(|path| (path.coding, path.parent)));
         }
 
-        let mut path = (0..self.paths.len())
-            .min_by_key(|&path| self.paths[path].spent)
+        let paths = self.paths.ranked();
+        let mut path = (0..paths.len())
+            .min_by_key(|&path| paths[path].spent)
             .expect("a block can always be coded with no filter");
-        for unit in (0..units).rev() {
-            let (coding, parent) =
-                self.steps[unit * WIDTH + path].expect("a kept path recorded its step");
+        for &start in self.starts.iter().rev() {
+            let (coding, parent) = self.steps[start + path];
             self.codings.push(coding);
             path = parent;
         }
@@ -250,43 +525,79 @@ struct Block<'a> {
     window: Option<&'a [f64]>,
 }
 
+/// When a candidate made from the block's fit arrives: after every path's own
+/// filter, and then by path and candidate, or by candidate and path.
+const FITTED: u32 = 1 << 16;
+
+const _: () = assert!(WIDTH <= LANES && MAX_ORDER <= LANES);
+
 impl Block<'_> {
     /// Continue every path by every candidate, and keep the best in `next`.
-    fn extend(&self, paths: &[Path], next: &mut Vec<Path>, runs: &mut Runs) {
+    fn extend(&self, paths: &Ranked<'_>, next: &mut Kept, runs: &mut Runs) {
         let mut buffer = [0i32; MAX_BLOCK];
         let residuals = &mut buffer[..self.samples.len()];
         // Always there, as it is block by block: what nothing can code, which
         // would be a bug and not an input, goes on for the writer to catch.
         let (coding, bits) = filter::plain(self.samples, residuals);
-        let plain = Shared {
+        let plain = Candidate {
             coding,
             bits: bits.min(residuals.len() * u64::BITS as usize),
             residual: last(residuals),
+            ..Candidate::new(coding.filter)
         };
 
         // Each path's own filter first: they are the ones most often kept,
         // and what they cost is what the rest have to come under.
+        let mut filters = [Filter::default(); WIDTH];
+        let mut histories = [[0; MAX_IIR_ORDER]; WIDTH];
         for (index, path) in paths.iter().enumerate() {
-            let held = path.held();
-            offer(next, index, path, &held, &plain);
-            let in_force = held.in_force();
-            if !self.run(&in_force, path.residual, residuals) {
+            filters[index] = path.held().in_force();
+            histories[index] = path.residual;
+        }
+        lanes::each_filter(
+            &filters[..paths.len()],
+            &self.signal,
+            &histories[..paths.len()],
+            self.samples,
+            runs,
+        );
+        for (index, path) in paths.iter().enumerate() {
+            let arrival = 3 * index as u32;
+            next.offer(arrival, index, path, path.description(&plain), &plain);
+            let in_force = &filters[index];
+            if in_force.fir.order == 0 && in_force.iir.order == 0 {
+                // The samples themselves, which may be wider than a filter is
+                // allowed to leave them: see `filter::usable`.
+                residuals.copy_from_slice(self.samples);
+            } else if runs.extent(index).is_some() {
+                runs.copy(index, residuals);
+            } else {
                 continue;
             }
+            let own = Candidate {
+                coding: Coding {
+                    filter: *in_force,
+                    ..path.coding
+                },
+                print: path.print,
+                fir_bits: 0,
+                iir_bits: 0,
+                bits: 0,
+                residual: last(residuals),
+            };
             // As the path is coded already, which says nothing at all, and as
             // these residuals would best be.
-            if let Some(bits) = filter::cost_as_held(held.codebook, held.huff_lsbs, residuals) {
-                let candidate = Shared {
-                    coding: Coding {
-                        filter: in_force,
-                        ..path.coding
-                    },
-                    bits,
-                    residual: last(residuals),
-                };
-                offer(next, index, path, &held, &candidate);
+            let Coding {
+                codebook,
+                huff_lsbs,
+                ..
+            } = path.coding;
+            if let Some(bits) = filter::cost_as_held(codebook, huff_lsbs, residuals) {
+                next.offer(arrival + 1, index, path, 0, &Candidate { bits, ..own });
             }
-            self.offer_own(next, index, path, &held, &in_force, residuals);
+            if let Some(own) = own.priced(runs.extent(index), residuals, next.budget(path, 0)) {
+                next.offer(arrival + 2, index, path, 0, &own);
+            }
         }
 
         // Nothing to predict, so nothing a filter described here could save.
@@ -317,39 +628,44 @@ impl Block<'_> {
             }
         };
         match self.second {
-            None => self.first_filters(window, paths, next, residuals),
+            None => self.first_filters(window, paths, next, residuals, runs),
             Some(design) => {
-                let next = (next, runs);
-                self.pairs(window, SECOND_FILTERS[design], paths, next, residuals)
+                self.pairs(window, SECOND_FILTERS[design], paths, next, residuals, runs)
             }
         }
     }
 
-    /// Every order of the fit, with no second filter.
+    /// Every order of the fit, with no second filter: residuals no path's
+    /// history enters into, coded once for all of them.
     fn first_filters(
         &self,
         window: &[f64],
-        paths: &[Path],
-        next: &mut Vec<Path>,
+        paths: &Ranked<'_>,
+        next: &mut Kept,
         residuals: &mut [i32],
+        runs: &mut Runs,
     ) {
         let fitted = lpc::fit(window, MAX_ORDER);
+        let mut filters = [Filter::default(); MAX_ORDER];
         for order in 1..=fitted.orders {
-            let Some(quantised) = lpc::quantise(&fitted.coefficients[order - 1], order) else {
-                continue;
-            };
-            let candidate = Filter {
-                fir: filter::describe(&quantised.coefficients, order),
-                iir: filter::Taps::default(),
-                shift: quantised.shift,
-            };
-            let Some(candidate) = self.shared(candidate, State::default(), residuals) else {
-                continue;
-            };
-            for (index, path) in paths.iter().enumerate() {
-                offer(next, index, path, &path.held(), &candidate);
+            if let Some(quantised) = lpc::quantise(&fitted.coefficients[order - 1], order) {
+                filters[order - 1] = Filter {
+                    fir: filter::describe(&quantised.coefficients, order),
+                    iir: filter::Taps::default(),
+                    shift: quantised.shift,
+                };
             }
         }
+        let everyone: [usize; WIDTH] = std::array::from_fn(|index| index);
+        self.alone(
+            &filters,
+            paths,
+            &everyone[..paths.len()],
+            |order, index| order * WIDTH + index,
+            next,
+            residuals,
+            runs,
+        );
     }
 
     /// Every order of the fit, each a pair with the second filter: over the
@@ -358,9 +674,10 @@ impl Block<'_> {
         &self,
         window: &[f64],
         design: &[f64],
-        paths: &[Path],
-        (next, runs): (&mut Vec<Path>, &mut Runs),
+        paths: &Ranked<'_>,
+        next: &mut Kept,
         residuals: &mut [i32],
+        runs: &mut Runs,
     ) {
         let fitted = lpc::fit(window, MAX_ORDER - design.len());
         let fresh = filter::shift_that_fits(design);
@@ -369,7 +686,7 @@ impl Block<'_> {
         // that do not hold it.
         let mut groups: [Option<Group>; WIDTH] = [const { None }; WIDTH];
         for (index, path) in paths.iter().enumerate() {
-            let held = path.held();
+            let held = &path.coding.filter;
             let cap = if filter::same_design(&held.iir, held.shift, design) {
                 held.shift
             } else {
@@ -379,181 +696,119 @@ impl Block<'_> {
                 .iter()
                 .position(|group| group.as_ref().is_none_or(|group| group.cap == cap))
                 .expect("no more caps than paths");
-            let group = groups[slot].get_or_insert_with(|| {
-                let (filters, warm) = filter::pairs(&fitted, design, cap, self.past, runs);
-                let installed = std::array::from_fn(|order| {
-                    let mut candidate = filters[order];
-                    if candidate.fir.order == 0 {
-                        return None;
-                    }
-                    candidate.iir.state = Some(filter::install(&warm[order], candidate.iir.order));
-                    self.shared(candidate, State::default(), residuals)
-                });
-                Group {
-                    cap,
-                    filters,
-                    installed,
-                }
+            let group = groups[slot].get_or_insert(Group {
+                cap,
+                paths: [0; WIDTH],
+                len: 0,
             });
-            for candidate in group.installed.iter().flatten() {
-                offer(next, index, path, &held, candidate);
+            group.paths[group.len] = index;
+            group.len += 1;
+        }
+        for group in groups.iter().flatten() {
+            let members = &group.paths[..group.len];
+            let (filters, warm) = filter::pairs(&fitted, design, group.cap, self.past, runs);
+            // Those that arrive with a history of their own leave the same
+            // residuals on every path.
+            let installed: [Filter; MAX_ORDER] = std::array::from_fn(|order| {
+                let mut filter = filters[order];
+                if filter.fir.order > 0 {
+                    filter.iir.state = Some(filter::install(&warm[order], filter.iir.order));
+                }
+                filter
+            });
+            self.alone(
+                &installed,
+                paths,
+                members,
+                |order, index| index * 2 * MAX_ORDER + order,
+                next,
+                residuals,
+                runs,
+            );
+
+            let mut histories = [[0; MAX_IIR_ORDER]; WIDTH];
+            for (history, &index) in histories.iter_mut().zip(members) {
+                *history = paths[index].residual;
             }
-            for candidate in &group.filters {
-                if candidate.fir.order > 0 && self.run(candidate, path.residual, residuals) {
-                    self.offer_own(next, index, path, &held, candidate, residuals);
+            for (order, filter) in filters.iter().enumerate() {
+                if filter.fir.order == 0 {
+                    continue;
+                }
+                let candidate = Candidate::new(*filter);
+                lanes::one_filter(
+                    filter,
+                    &self.signal,
+                    &histories[..members.len()],
+                    self.samples,
+                    runs,
+                );
+                for (lane, &index) in members.iter().enumerate() {
+                    let path = &paths[index];
+                    let described = path.description(&candidate);
+                    let budget = next.budget(path, described);
+                    let Some(extent) = runs
+                        .extent(lane)
+                        .filter(|extent| filter::may_cost_less(extent, self.samples.len(), budget))
+                    else {
+                        continue;
+                    };
+                    runs.copy(lane, residuals);
+                    if let Some(candidate) = candidate.priced(Some(extent), residuals, budget) {
+                        let arrival = FITTED + (index * 2 * MAX_ORDER + MAX_ORDER + order) as u32;
+                        next.offer(arrival, index, path, described, &candidate);
+                    }
                 }
             }
         }
     }
 
-    /// Run a filter over the block from the residuals a decoder holds, or
-    /// from the ones the filter arrives with. False where the result does not
-    /// fit the format.
-    fn run(&self, filter: &Filter, residual: [i32; MAX_IIR_ORDER], out: &mut [i32]) -> bool {
-        let state = State {
-            signal: self.signal,
-            residual,
-        };
-        filter::usable(
-            filter,
-            filter::residuals_from(filter, state, self.samples, out),
-        )
-    }
-
-    fn shared(&self, filter: Filter, state: State, residuals: &mut [i32]) -> Option<Shared> {
-        if !self.run(&filter, state.residual, residuals) {
-            return None;
-        }
-        let (codebook, huff_lsbs, bits) = filter::best_entropy_within(residuals, usize::MAX)?;
-        Some(Shared {
-            coding: Coding {
-                filter,
-                codebook,
-                huff_lsbs,
-            },
-            bits,
-            residual: last(residuals),
-        })
-    }
-
-    /// Offer residuals only this path has, priced only as far as could matter.
-    fn offer_own(
+    /// Offer `members` of the paths filters whose residuals no path's history
+    /// enters into: the ones with no second filter, or that bring its history
+    /// with them. Each is run and priced once. One of order zero is an order
+    /// the fit had nothing for.
+    #[allow(clippy::too_many_arguments)]
+    fn alone(
         &self,
-        next: &mut Vec<Path>,
-        index: usize,
-        path: &Path,
-        held: &Held,
-        filter: &Filter,
-        residuals: &[i32],
+        filters: &[Filter; MAX_ORDER],
+        paths: &Ranked<'_>,
+        members: &[usize],
+        arrival: impl Fn(usize, usize) -> usize,
+        next: &mut Kept,
+        residuals: &mut [i32],
+        runs: &mut Runs,
     ) {
-        let budget = match next.last() {
-            Some(worst) if next.len() == WIDTH => {
-                // The rank these would have at no bits at all, saying as
-                // little as can be said: how far that is ahead of the worst
-                // path kept is all they may spend.
-                let described = description(held, filter);
-                let (last, age) = lasting(path, described);
-                let floor = standing(path.spent + described + UNCHANGED as i64, last, age);
-                let room = (worst.rank - floor).max(0);
-                (room as usize).div_ceil(PER_BIT as usize)
+        let mut histories = [[0; MAX_IIR_ORDER]; MAX_ORDER];
+        for (history, filter) in histories.iter_mut().zip(filters) {
+            if let Some(state) = &filter.iir.state {
+                history.copy_from_slice(&state.values[..MAX_IIR_ORDER]);
             }
-            _ => usize::MAX,
-        };
-        if let Some((codebook, huff_lsbs, bits)) = filter::best_entropy_within(residuals, budget) {
-            let candidate = Shared {
-                coding: Coding {
-                    filter: *filter,
-                    codebook,
-                    huff_lsbs,
-                },
-                bits,
-                residual: last(residuals),
+        }
+        lanes::each_filter(filters, &self.signal, &histories, self.samples, runs);
+        for (order, filter) in filters.iter().enumerate() {
+            let Some(extent) = runs.extent(order).filter(|_| filter.fir.order > 0) else {
+                continue;
             };
-            offer(next, index, path, held, &candidate);
+            let candidate = Candidate::new(*filter);
+            let mut described = [0; WIDTH];
+            // As much as the path that can spend the most on it may.
+            let mut budget = 0;
+            for (described, &index) in described.iter_mut().zip(members) {
+                *described = paths[index].description(&candidate);
+                budget = budget.max(next.budget(&paths[index], *described));
+            }
+            if !filter::may_cost_less(&extent, self.samples.len(), budget) {
+                continue;
+            }
+            runs.copy(order, residuals);
+            let Some(candidate) = candidate.priced(Some(extent), residuals, budget) else {
+                continue;
+            };
+            for (&described, &index) in described.iter().zip(members) {
+                let arrival = FITTED + arrival(order, index) as u32;
+                next.offer(arrival, index, &paths[index], described, &candidate);
+            }
         }
     }
-}
-
-/// What a block writes of a filter over what the decoder holds.
-fn description(held: &Held, filter: &Filter) -> i64 {
-    let mut bits = 0;
-    if held.restates_fir(filter) {
-        bits += filter.fir.cost_bits();
-    }
-    if held.restates_iir(filter) {
-        bits += filter.iir.cost_bits();
-    }
-    bits as i64
-}
-
-/// The last description a path carries once it has written `described` bits of
-/// one, and its age.
-fn lasting(path: &Path, described: i64) -> (i64, u32) {
-    if described > 0 {
-        (described, 0)
-    } else {
-        (path.described, path.age.saturating_add(1))
-    }
-}
-
-/// Continue `path` by a candidate, and keep the result if it ranks: `next`
-/// stays sorted, no longer than [`WIDTH`], and holds each filter once.
-///
-/// One path a filter, because paths that hold the same filter differ from here
-/// on by their residual history alone, which a few samples wash out: a second
-/// one is a slot wasted. Which of the two stays goes by rank like the rest.
-///
-/// What is kept does not depend on when a filter is met: whatever drops out
-/// has [`WIDTH`] better paths of different filters ahead of it, and replacing
-/// one of those by a better path of the same filter leaves as many.
-fn offer(next: &mut Vec<Path>, parent: usize, path: &Path, held: &Held, candidate: &Shared) {
-    let Shared {
-        coding,
-        bits,
-        residual,
-    } = candidate;
-    let written = description(held, &coding.filter);
-    let said = if held.restates(coding) {
-        RESTATED
-    } else {
-        UNCHANGED
-    };
-    let spent = path.spent + (*bits + said) as i64 + written;
-    let (described, age) = lasting(path, written);
-    let rank = standing(spent, described, age);
-    if next.len() == WIDTH && next.last().is_some_and(|worst| rank >= worst.rank) {
-        return;
-    }
-    let kept = &coding.filter;
-    let same = next.iter().position(|other| {
-        let other = &other.coding.filter;
-        other.shift == kept.shift
-            && other.fir.same_taps(&kept.fir)
-            && other.iir.same_taps(&kept.iir)
-    });
-    match same {
-        Some(same) if next[same].rank <= rank => return,
-        Some(same) => {
-            next.remove(same);
-        }
-        None if next.len() == WIDTH => {
-            next.pop();
-        }
-        None => {}
-    }
-    let at = next.partition_point(|other| other.rank <= rank);
-    next.insert(
-        at,
-        Path {
-            coding: *coding,
-            residual: *residual,
-            spent,
-            rank,
-            described,
-            age,
-            parent,
-        },
-    );
 }
 
 /// The end of a block's residuals as a decoder holds them, most recent first.
@@ -720,7 +975,7 @@ mod tests {
                 let (past, interval) = signal.split_at(behind);
                 let codings = search.plan(second, past, interval, width, SPLIT).to_vec();
                 assert_eq!(codings.len(), units);
-                let spent = search.paths.iter().map(|path| path.spent).min();
+                let spent = search.paths.ranked().iter().map(|path| path.spent).min();
                 let bits = written(past, interval, width, &codings);
                 assert_eq!(spent, Some(bits), "{second:?} at {width} after {behind}");
                 let greedy = block_by_block(second, past, interval, width);
@@ -793,67 +1048,74 @@ mod tests {
     #[test]
     fn the_paths_kept_are_the_best_of_each_filter() {
         let mut noise = Noise(0x1357_9bdf);
+        let coding = Coding {
+            filter: Filter::default(),
+            codebook: 1,
+            huff_lsbs: 5,
+        };
         let path = Path {
-            coding: Coding {
-                filter: Filter::default(),
-                codebook: 1,
-                huff_lsbs: 5,
-            },
+            coding,
+            print: Print::of(&coding.filter),
             residual: [0; MAX_IIR_ORDER],
             spent: 0,
             rank: 0,
+            arrival: 0,
             described: 90,
             age: 2,
             parent: 0,
         };
         for _ in 0..200 {
-            let mut next = Vec::new();
-            let mut all: Vec<(i64, i32)> = Vec::new();
-            for _ in 0..150 {
+            let mut offers = Vec::new();
+            let mut all: Vec<(i64, u32, i32)> = Vec::new();
+            for arrival in 0..150 {
                 let tap = 1024 + 2 * (noise.next() % 40) as i32;
                 let mut taps = [0; MAX_ORDER];
                 taps[0] = tap;
-                let coding = Coding {
-                    filter: Filter {
-                        fir: filter::describe(&taps, 1),
-                        iir: filter::Taps::default(),
-                        shift: 12,
-                    },
-                    codebook: 1,
-                    huff_lsbs: 5,
+                let filter = Filter {
+                    fir: filter::describe(&taps, 1),
+                    iir: filter::Taps::default(),
+                    shift: 12,
                 };
-                let bits = (noise.next() % 400) as usize;
-                let candidate = Shared {
-                    coding,
-                    bits,
-                    residual: [0; MAX_IIR_ORDER],
-                };
-                offer(&mut next, 0, &path, &path.held(), &candidate);
-                let described = coding.filter.fir.cost_bits() as i64;
+                // Few enough different prices that many tie.
+                let bits = (noise.next() % 100) as usize;
+                let mut candidate = Candidate::new(filter);
+                candidate.bits = bits;
+                candidate.coding.codebook = 1;
+                candidate.coding.huff_lsbs = 5;
                 // The second filter is restated too: the shift they share moved.
-                let described = described + coding.filter.iir.cost_bits() as i64;
+                let described = (filter.fir.cost_bits() + filter.iir.cost_bits()) as i64;
+                assert_eq!(path.description(&candidate), described);
                 let spent = (bits + RESTATED) as i64 + described;
-                all.push((standing(spent, described, 0), tap));
+                all.push((standing(spent, described, 0), arrival, tap));
+                offers.push((arrival, described, candidate));
+            }
+            // In any order but the one they arrive in.
+            for at in (1..offers.len()).rev() {
+                offers.swap(at, noise.next() as usize % (at + 1));
+            }
+            let mut next = Kept::default();
+            for (arrival, described, candidate) in &offers {
+                if candidate.bits < next.budget(&path, *described) {
+                    next.offer(*arrival, 0, &path, *described, candidate);
+                }
             }
             all.sort_unstable();
-            let mut expected: Vec<(i64, i32)> = Vec::new();
-            for (rank, tap) in all {
-                if expected.iter().all(|(_, other)| *other != tap) {
-                    expected.push((rank, tap));
+            let mut expected: Vec<(i64, u32, i32)> = Vec::new();
+            for (rank, arrival, tap) in all {
+                if expected.iter().all(|(_, _, other)| *other != tap) {
+                    expected.push((rank, arrival, tap));
                 }
             }
             expected.truncate(WIDTH);
-            let ranks: Vec<i64> = next.iter().map(|path| path.rank).collect();
-            assert_eq!(
-                ranks,
-                expected.iter().map(|(rank, _)| *rank).collect::<Vec<_>>()
-            );
-            let mut kept: Vec<i32> = next
+            let kept: Vec<(i64, u32, i32)> = next
+                .ranked()
                 .iter()
-                .map(|path| path.coding.filter.fir.coefficients[0])
+                .map(|path| {
+                    let tap = path.coding.filter.fir.coefficients[0];
+                    (path.rank, path.arrival, tap)
+                })
                 .collect();
-            kept.sort_unstable();
-            kept.dedup();
+            assert_eq!(kept, expected);
             assert_eq!(kept.len(), WIDTH, "a filter kept twice");
         }
     }

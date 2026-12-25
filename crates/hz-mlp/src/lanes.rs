@@ -2,8 +2,9 @@
 //!
 //! The second filter runs over its own output, so one run of it cannot be
 //! vectorised: each sample waits for the one before. What can be done at once
-//! is several runs. A block's candidates are plenty — a filter an order, and
-//! the one already in force — and they never look at each other.
+//! is several runs. The search over an interval has plenty — the same filter
+//! from the history each path left, and the filter each path already holds —
+//! and they never look at each other.
 //!
 //! Each kernel is written once, as loops over [`LANES`] independent lanes, and
 //! built twice: for the target's baseline and for AVX2. It is integer
@@ -14,8 +15,9 @@ use crate::filter::{Extent, Filter, MAX_IIR_ORDER};
 use crate::format::MAX_BLOCK;
 use crate::lpc::MAX_ORDER;
 
-/// How many runs go side by side: two vectors of thirty-two bits, which hold
-/// every candidate of a block.
+/// How many runs go side by side. Sixteen are the paths the search keeps, and
+/// four vectors of four products are about what hides the latency of the
+/// feedback.
 pub(crate) const LANES: usize = 16;
 
 /// The feedback taps a design has at most. A filter with more is refused
@@ -83,6 +85,69 @@ impl Runs {
             *slot = row[lane];
         }
     }
+}
+
+/// One filter, from each of several residual histories.
+///
+/// `signal` is what the decoder reconstructed last, most recent first, and is
+/// the same for every lane, so the first filter's products are too. Lanes past
+/// the histories given hold nothing of meaning.
+pub(crate) fn one_filter(
+    filter: &Filter,
+    signal: &[i32; MAX_ORDER],
+    histories: &[[i32; MAX_IIR_ORDER]],
+    samples: &[i32],
+    out: &mut Runs,
+) {
+    assert!(histories.len() <= LANES && filter.iir.order <= FEEDBACK);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        if narrow::holds(std::slice::from_ref(filter), signal, histories, samples) {
+            // SAFETY: this CPU supports AVX2.
+            return unsafe { narrow::one_filter(filter, signal, histories, samples, out) };
+        }
+        // SAFETY: this CPU supports AVX2.
+        return unsafe { one_filter_avx2(filter, signal, histories, samples, out) };
+    }
+    one_filter_inner(filter, signal, histories, samples, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn one_filter_avx2(
+    filter: &Filter,
+    signal: &[i32; MAX_ORDER],
+    histories: &[[i32; MAX_IIR_ORDER]],
+    samples: &[i32],
+    out: &mut Runs,
+) {
+    one_filter_inner(filter, signal, histories, samples, out);
+}
+
+#[inline(always)]
+fn one_filter_inner(
+    filter: &Filter,
+    signal: &[i32; MAX_ORDER],
+    histories: &[[i32; MAX_IIR_ORDER]],
+    samples: &[i32],
+    out: &mut Runs,
+) {
+    let input = &timeline(signal, samples);
+    let mut sums = [0i64; MAX_BLOCK];
+    let sums = &mut sums[..samples.len()];
+    products(filter, input, sums);
+    let taps: [i32; FEEDBACK] =
+        std::array::from_fn(|k| tap(&filter.iir.coefficients, filter.iir.order, k));
+    let shift = filter.shift;
+    feed_back(
+        histories,
+        samples,
+        out,
+        [[taps[0]; LANES], [taps[1]; LANES]],
+        |at| [sums[at]; LANES],
+        #[inline(always)]
+        |sum| sum.map(|sum| sum >> shift),
+    );
 }
 
 /// A filter to each lane, over the same samples.
@@ -182,6 +247,19 @@ fn each_filter_in<const N: usize>(
             sums
         },
     );
+}
+
+/// The first filter's part of each prediction, a tap at a time.
+#[inline(always)]
+fn products(filter: &Filter, input: &[i32; MAX_ORDER + MAX_BLOCK], sums: &mut [i64]) {
+    for (back, &tap) in filter.fir.coefficients[..filter.fir.order]
+        .iter()
+        .enumerate()
+    {
+        for (sum, &past) in sums.iter_mut().zip(&input[MAX_ORDER - 1 - back..]) {
+            *sum += i64::from(tap) * i64::from(past);
+        }
+    }
 }
 
 /// The samples behind a block and the block, in time order.
@@ -437,6 +515,42 @@ mod narrow {
     }
 
     #[target_feature(enable = "avx2")]
+    pub(super) fn one_filter(
+        filter: &Filter,
+        signal: &[i32; MAX_ORDER],
+        histories: &[[i32; MAX_IIR_ORDER]],
+        samples: &[i32],
+        out: &mut Runs,
+    ) {
+        let mut sums = [0i64; MAX_BLOCK];
+        products(
+            filter,
+            &timeline(signal, samples),
+            &mut sums[..samples.len()],
+        );
+        for first in (0..histories.len()).step_by(2 * EIGHT) {
+            let mut near = Lanes::new(histories, first, |_| Some(*filter));
+            let mut far = Lanes::new(histories, first + EIGHT, |_| Some(*filter));
+            let both = histories.len() > first + EIGHT;
+            for ((&sample, &sum), row) in samples.iter().zip(&sums).zip(&mut out.residuals) {
+                let sample = _mm256_set1_epi32(sample);
+                let high = _mm256_set1_epi32((sum >> LOW) as i32);
+                let low = _mm256_set1_epi32((sum & 0xff) as i32);
+                store(near.step(sample, high, low), &mut row[first..first + EIGHT]);
+                if both {
+                    let lanes = first + EIGHT..first + 2 * EIGHT;
+                    store(far.step(sample, high, low), &mut row[lanes]);
+                }
+            }
+            near.finish(first, out);
+            if both {
+                far.finish(first + EIGHT, out);
+            }
+        }
+        out.len = samples.len();
+    }
+
+    #[target_feature(enable = "avx2")]
     pub(super) fn each_filter(
         filters: &[Filter],
         signal: &[i32; MAX_ORDER],
@@ -540,17 +654,21 @@ mod tests {
         }
     }
 
+    type One = fn(&Filter, &[i32; MAX_ORDER], &[[i32; MAX_IIR_ORDER]], &[i32], &mut Runs);
     type Each = fn(&[Filter], &[i32; MAX_ORDER], &[[i32; MAX_IIR_ORDER]], &[i32], &mut Runs);
 
-    /// The builds in sixty-four bits: both, or the one there is.
-    fn builds() -> Vec<(&'static str, Each)> {
+    /// Both builds, or the one there is.
+    fn builds() -> Vec<(&'static str, One, Each)> {
         #[allow(unused_mut)]
-        let mut builds: Vec<(&'static str, Each)> = vec![("portable", each_filter_inner)];
+        let mut builds: Vec<(&'static str, One, Each)> =
+            vec![("portable", one_filter_inner, each_filter_inner)];
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             builds.push((
                 "AVX2",
                 // SAFETY: the CPU feature was just checked.
+                |a, b, c, d, e| unsafe { one_filter_avx2(a, b, c, d, e) },
+                // SAFETY: as above.
                 |a, b, c, d, e| unsafe { each_filter_avx2(a, b, c, d, e) },
             ));
         }
@@ -578,7 +696,7 @@ mod tests {
         );
     }
 
-    /// Every lane, in every build, leaves what the filter
+    /// Every lane of either kernel, in either build, leaves what the filter
     /// run alone leaves: at every order, block length and shift, from quiet
     /// material to the widest there is, with taps that are stable and taps
     /// that run away.
@@ -615,19 +733,29 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 if narrow::holds(&filters, &signal, &histories, &samples) {
-                    narrow_runs += 1;
                     // SAFETY: the CPU feature was just checked.
                     unsafe {
                         narrow::each_filter(&filters, &signal, &histories, &samples, &mut runs)
                     };
                     for (lane, (filter, &residual)) in filters.iter().zip(&histories).enumerate() {
                         let state = State { signal, residual };
-                        check("narrow", &runs, lane, filter, state, &samples);
+                        check("each, narrow", &runs, lane, filter, state, &samples);
                         narrow_refused += usize::from(runs.extent(lane).is_none());
                     }
                 }
+                if narrow::holds(&filters[..1], &signal, &histories, &samples) {
+                    narrow_runs += 1;
+                    // SAFETY: as above.
+                    unsafe {
+                        narrow::one_filter(&filters[0], &signal, &histories, &samples, &mut runs)
+                    };
+                    for (lane, &residual) in histories.iter().enumerate() {
+                        let state = State { signal, residual };
+                        check("one, narrow", &runs, lane, &filters[0], state, &samples);
+                    }
+                }
             }
-            for (name, each) in builds() {
+            for (name, one, each) in builds() {
                 each(&filters, &signal, &histories, &samples, &mut runs);
                 for (lane, (filter, &residual)) in filters.iter().zip(&histories).enumerate() {
                     check(
@@ -640,13 +768,18 @@ mod tests {
                     );
                     refused += usize::from(runs.extent(lane).is_none());
                 }
+                one(&filters[0], &signal, &histories, &samples, &mut runs);
+                for (lane, &residual) in histories.iter().enumerate() {
+                    let state = State { signal, residual };
+                    check(name, &runs, lane, &filters[0], state, &samples);
+                }
             }
         }
         assert!(refused > 100, "no run ever left the range");
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
             assert!(
-                narrow_runs > 200 && narrow_refused > 100,
+                narrow_runs > 500 && narrow_refused > 100,
                 "{narrow_runs} {narrow_refused}"
             );
         }
