@@ -1,5 +1,6 @@
 //! `--curves`, from a master rounded to the payload's grid to the positions a
-//! decoder of what was written is given.
+//! decoder of what was written is given; and the same positions without it,
+//! for a source in a spare element.
 
 use crate::fixtures;
 use hz_meta::oamd::{Fine, ObjectAudioMetadata, Position};
@@ -483,6 +484,45 @@ fn a_source_in_a_spare_element_has_its_ramps() {
             assert!(out < 0.2, "{name}, jumps {jumps}: {out}");
         }
     }
+}
+
+/// Without `--curves` too, a source in a spare element is where the master
+/// has it from the sample the master moved it at, though it is not the first
+/// of the sources and nothing else moves: not from the next refresh on.
+#[test]
+fn a_source_in_a_spare_element_moves_when_the_master_moves_it() {
+    let dir = fixtures::scratch("curves", "spare-moves");
+    let at = |sample_pos: u64, x: f64, y: f64| Keyframe {
+        sample_pos,
+        position: Position::from_master([x, y, 0.0]).to_master(),
+        ..Keyframe::default()
+    };
+    // Fourteen elements kept beside the low frequency one, which leaves one
+    // spare; the source behind is panned, and the one in front takes it.
+    let mut objects: Vec<_> = (0..14)
+        .map(|k| vec![at(0, k as f64 * 4.0 / 31.0 - 1.0, 1.0)])
+        .collect();
+    objects.push(vec![at(0, 1.0, -1.0)]);
+    // Jumps, a few samples into a unit and no two of them a refresh apart.
+    let moves = 40;
+    objects.push(
+        (0..moves)
+            .map(|k| at(k * 4_013, k as f64 / 31.0 - 0.6, 1.0))
+            .collect(),
+    );
+    let input = stated(&dir, &objects);
+    let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
+    let stream = written(&dir, &input, "encode", &how);
+
+    // The last element kept, and the slot's.
+    let played = played_from(&stream, true, 14);
+    let out = furthest(&[objects[13].clone(), objects[15].clone()], &played);
+    assert!(out < 1e-6, "{out} steps out");
+
+    // Said once a move, and refreshed only after the last of them.
+    let after = SAMPLES - (moves as usize - 1) * 4_013;
+    let said = payloads(&stream).len();
+    assert_eq!(said, moves as usize + after / 40 / 128);
 }
 
 /// A clustering reads where an object is sent as a block ends, so one that

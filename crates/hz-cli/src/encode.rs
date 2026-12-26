@@ -935,7 +935,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     let mut said: Vec<Keyframe> = Vec::new();
                     // Which of the states a payload is made of.
                     let watched = match &fold.shape {
-                        Shape::Overlaid(overlaid) => watched(overlaid, in_step),
+                        Shape::Overlaid(overlaid) => watched(overlaid),
                         Shape::Clustered(_) => Vec::new(),
                     };
                     let mut ahead: Vec<f64> = Vec::new();
@@ -2579,21 +2579,13 @@ fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], watched: &[u
     said.extend(watched.iter().map(|&part| states[part].1));
 }
 
-/// The parts whose states say whether an overlay has anything new to state.
-///
-/// `in_step`, the parts it states: the kept elements and the sources in the
-/// spare slots. Otherwise as many as it states from the first, which are not
-/// the same ones when a slot went to a source other than the first: that one
-/// is then restated late. It is how a stream without `--curves` has always
-/// been written.
-fn watched(overlaid: &Overlaid, in_step: bool) -> Vec<usize> {
+/// The parts whose states say whether an overlay has anything new to state:
+/// the ones it states, which are the kept elements and the sources in the
+/// spare slots — not the first of the sources, which need not be those.
+fn watched(overlaid: &Overlaid) -> Vec<usize> {
     let kept = overlaid.elements;
-    if in_step {
-        let slots = overlaid.slots.iter().map(|index| kept + index);
-        (0..kept).chain(slots).collect()
-    } else {
-        (0..kept + overlaid.slots.len()).collect()
-    }
+    let slots = overlaid.slots.iter().map(|index| kept + index);
+    (0..kept).chain(slots).collect()
 }
 
 /// What an overlay states for its elements at one instant.
