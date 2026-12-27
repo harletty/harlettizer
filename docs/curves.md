@@ -74,8 +74,9 @@ all of them at the same moments. Either way its path is the same.
 
 So give `--curves` again to `encode` a file or a set that was converted with
 it. Without the option each payload `encode` writes has the longest ramp asked
-for, 2047 samples at most and a source in a spare element not counted, and an
-object that was to take longer arrives early and waits, a staircase again.
+for, 2047 samples at most, and an object that was to take longer arrives early
+and waits, a staircase again. Of a source in a spare element what counts is what
+is left of its ramp: [Spare elements](encode.md#spare-elements).
 
 An object with a block that gives no position is left as it is by `convert`,
 long ramps and all: there is no path to restate.

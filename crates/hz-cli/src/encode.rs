@@ -541,6 +541,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     } else {
         Precision::Standard
     };
+    if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
+        let kept = parts.len().saturating_sub(sources);
+        for part in &mut parts[kept..] {
+            drop_still_ramps(part, precision);
+        }
+    }
     let parts = parts;
     let source_channels = source.channels();
     let lfe_channel = parts.iter().find_map(|part| match part {
@@ -938,6 +944,15 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                         Shape::Overlaid(overlaid) => watched(overlaid),
                         Shape::Clustered(_) => Vec::new(),
                     };
+                    // And which say where in its unit it takes effect: those
+                    // too, a source that is panned and not stated having no
+                    // say in it. At moments they all share, any that moves
+                    // names the one there is, and all of them are asked.
+                    let placing = if in_step {
+                        (0..parts.len()).collect()
+                    } else {
+                        watched.clone()
+                    };
                     let mut ahead: Vec<f64> = Vec::new();
 
                     // Record what the span just read does, if one was, and
@@ -1027,13 +1042,21 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                             continue;
                                         }
                                         remember(&mut said, states, &watched);
+                                        let unit_start = waiting.at + (unit * frame) as u64;
+                                        let sample_offset = sample_offset_of(
+                                            placing.iter().map(|&part| (part, &states[part].1)),
+                                            parts,
+                                            unit_start,
+                                            frame,
+                                        );
                                         let one = overlay_payload(
                                             overlaid,
                                             input,
                                             parts,
                                             states,
                                             precision,
-                                            in_step,
+                                            (!in_step)
+                                                .then(|| unit_start + u64::from(sample_offset)),
                                             &mut stated,
                                         )?;
                                         if one != fold.last_payload || *since_payload >= REFRESH {
@@ -1041,14 +1064,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                             fold.last_payload.extend_from_slice(&one);
                                             payloads[unit] = Some(Stated {
                                                 bytes: one,
-                                                sample_offset: sample_offset_of(
-                                                    states
-                                                        .iter()
-                                                        .map(|(part, state)| (*part, state)),
-                                                    parts,
-                                                    waiting.at + (unit * frame) as u64,
-                                                    frame,
-                                                ),
+                                                sample_offset,
                                             });
                                             any = true;
                                             *since_payload = 0;
@@ -2603,17 +2619,24 @@ fn watched(overlaid: &Overlaid) -> Vec<usize> {
 /// element, so its metadata is a copy and not a result — which is why this can
 /// be called once an access unit while the mix is decided once a block.
 ///
-/// `in_step` when every object is stated at moments they all share, as
-/// [`curve`] states them: a source in a spare element is then on its way over
-/// the ramp the kept elements are, or they stand still, and the payload's is
-/// its as much as theirs. Otherwise the ramp is the kept elements' alone.
+/// It has one ramp for all of them, and that is the longest any wants: to
+/// arrive late is a slower move than the master wanted, to arrive early a jump
+/// it did not. `at` is the sample the payload takes effect at, and a source in
+/// a spare element wants what is left of its ramp there: once it has arrived it
+/// slows no kept element down, and it stays on its path when one is what the
+/// payload is for. Unless a kept element asks for longer: they want the ramp of
+/// their last update, over or not, as in a plain encode of them.
+///
+/// `at` is `None` when every object is stated at moments they all share, as
+/// [`curve`] states them: the ramp of the last update is then the sources' as
+/// much as the kept elements'.
 fn overlay_payload(
     overlaid: &Overlaid,
     path: &std::path::Path,
     parts: &[Part],
     states: &[(usize, Keyframe)],
     precision: Precision,
-    in_step: bool,
+    at: Option<u64>,
     stated: &mut ObjectAudioMetadata,
 ) -> Result<Vec<u8>> {
     // The caller's payload, refilled: the one block it holds and that block's
@@ -2622,10 +2645,18 @@ fn overlay_payload(
     // and those are the payload's own — they travel with it to the writer —
     // so a unit in which nothing moved (which `held` decides before this is
     // reached) allocates nothing at all.
-    let kept = &states[..overlaid.elements];
-    let slots: &[usize] = if in_step { &overlaid.slots } else { &[] };
-    let slotted = slots.iter().map(|index| &states[overlaid.elements + index]);
-    let ramp = ramp_of_states(kept.iter().chain(slotted), parts);
+    let kept = states[..overlaid.elements]
+        .iter()
+        .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
+        .map(|(_, state)| state.ramp_samples);
+    let slotted = overlaid.slots.iter().map(|index| {
+        let (_, state) = &states[overlaid.elements + index];
+        match at {
+            Some(at) => ramp_left(state, at),
+            None => state.ramp_samples,
+        }
+    });
+    let ramp = ramp_over(kept.chain(slotted));
     stated.lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     if stated.blocks.is_empty() {
         stated.blocks.push(Block {
@@ -2653,19 +2684,57 @@ fn overlay_payload(
         .map_err(|why| Error::unsupported(path, format!("metadata: {why}")))
 }
 
-/// The longest ramp the master asks for over the elements in `states`, which
-/// is what an overlay states: the positions are the master's, so the time a
-/// decoder is given to reach them is the master's too.
-fn ramp_of_states<'a>(states: impl Iterator<Item = &'a (usize, Keyframe)>, parts: &[Part]) -> Ramp {
-    let longest = states
-        .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
-        .map(|(_, state)| state.ramp_samples)
-        .max()
-        .unwrap_or(0);
-    if longest == 0 {
-        Ramp::None
-    } else {
-        Ramp::Samples(longest.min(2047) as u16)
+/// Take away the ramps that lead nowhere: those of the updates that say what
+/// the one before said, once it has arrived, and of the first, which is where
+/// an encode has an element from the start.
+///
+/// For the sources an overlay may give a spare element, whose ramp is the one
+/// of the whole payload: what stands still has no time to ask of the rest.
+fn drop_still_ramps(part: &mut Part, precision: Precision) {
+    let Part::Object { keyframes, .. } = &*part else {
+        return;
+    };
+    let (mut before, mut arrives) = (None, 0u64);
+    let still: Vec<bool> = keyframes
+        .iter()
+        .map(|k| {
+            let now = object_of(part, k, precision);
+            let same = before.as_ref().is_none_or(|before| *before == now);
+            let still = same && arrives <= k.sample_pos;
+            if !still {
+                arrives = k
+                    .sample_pos
+                    .saturating_add(u64::from(ramp_left(k, k.sample_pos)));
+            }
+            before = Some(now);
+            still
+        })
+        .collect();
+    if let Part::Object { keyframes, .. } = part {
+        for (k, still) in keyframes.iter_mut().zip(still) {
+            if still {
+                k.ramp_samples = 0;
+            }
+        }
+    }
+}
+
+/// What is left at sample `at` of the ramp of an update, as a payload stated
+/// it: one that asked for more than a payload can say has arrived by then.
+fn ramp_left(state: &Keyframe, at: u64) -> u32 {
+    let gone = at.saturating_sub(state.sample_pos);
+    u64::from(state.ramp_samples.min(cadence::LONGEST)).saturating_sub(gone) as u32
+}
+
+/// The ramp of a payload whose elements ask for these.
+///
+/// One ramp covers the whole block, so the longest any element asked for wins:
+/// arriving late is a slower move than the master wanted, arriving early is a
+/// jump it did not.
+fn ramp_over(asked: impl Iterator<Item = u32>) -> Ramp {
+    match asked.max().unwrap_or(0) {
+        0 => Ramp::None,
+        longest => Ramp::Samples(longest.min(cadence::LONGEST) as u16),
     }
 }
 
@@ -3046,22 +3115,11 @@ pub(crate) fn size_of(spread: f64) -> Size {
 }
 
 /// How long this block takes to arrive.
-///
-/// One ramp covers the whole block, so the longest any element asked for wins:
-/// arriving late is a slower move than the master wanted, arriving early is a
-/// jump it did not.
 fn ramp_of(live: &[Live], parts: &[Part]) -> Ramp {
-    let longest = live
+    let objects = live
         .iter()
-        .filter(|entry| matches!(parts[entry.part_index], Part::Object { .. }))
-        .map(|entry| entry.state.ramp_samples)
-        .max()
-        .unwrap_or(0);
-    if longest == 0 {
-        Ramp::None
-    } else {
-        Ramp::Samples(longest.min(2047) as u16)
-    }
+        .filter(|entry| matches!(parts[entry.part_index], Part::Object { .. }));
+    ramp_over(objects.map(|entry| entry.state.ramp_samples))
 }
 
 #[cfg(test)]
@@ -3546,7 +3604,7 @@ mod tests {
             &parts,
             &states,
             Precision::Standard,
-            false,
+            Some(0),
             &mut scratch,
         )
         .expect("a payload");
@@ -4647,7 +4705,7 @@ mod tests {
                 &parts,
                 &states,
                 Precision::Standard,
-                false,
+                Some((unit * frame) as u64),
                 &mut scratch,
             )
             .expect("a payload");
