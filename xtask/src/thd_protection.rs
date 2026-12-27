@@ -35,20 +35,13 @@ struct Summary {
 
 pub fn run(options: Options) -> Result<()> {
     let Options { input, out } = options;
-    let mut stream = std::fs::read(&input).map_err(|e| Error::io(&input, e))?;
     // The input is what the result is compared with on the receiver.
-    if let (Ok(from), Ok(to)) = (input.canonicalize(), out.canonicalize())
-        && from == to
-    {
-        return Err(Error::unsupported(
-            &out,
-            "the output is the input: writing it would replace what it is compared with",
-        ));
-    }
+    hz_io::paths::refuse_inputs(std::slice::from_ref(&input), &out)?;
+    let mut stream = std::fs::read(&input).map_err(|e| Error::io(&input, e))?;
 
     let summary = overwrite(&mut stream).map_err(|why| Error::malformed(&input, why))?;
     if summary.changed == 0 {
-        return Err(Error::unsupported(
+        return Err(Error::refused(
             &input,
             if summary.fields == 0 {
                 "no access unit carries a protection field, so there is nothing to change"
