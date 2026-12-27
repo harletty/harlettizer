@@ -66,6 +66,16 @@ entry points are `Encoder::new_accelerated` for MLP, `with_accelerated_threads`
 for DTS and `estimate::Ahead` for JOC. Each codec crate has its own backend
 features. The CLI enables the selected backend for all three together.
 
+The help and the errors of `--gpu` name only what the build has. A program
+that runs harlettizer asks with `--help` and reads the exit status, without a
+file or a device:
+
+```sh
+harlettizer encode --gpu hip --help   # 0: this build has hip; 2: it has not
+```
+
+That says what was compiled in, not that a card is there to run it.
+
 ## Scope and correctness
 
 * TrueHD uses 40-sample blocks. The device evaluates speculative IIR

@@ -138,6 +138,32 @@ pub fn error_with(
     renderers: &[Box<dyn Renderer>],
     floor: &Floor,
 ) -> Result<Report> {
+    measured(objects, clustering, renderers, floor, None)
+}
+
+/// As [`error_with`], and `fared` filled with how each object did on the
+/// presentation it did worst on, by its index: `None` for one that
+/// [`Report::worst`], the worst of these, leaves out. The caller's own
+/// buffer, so that a block after another allocates nothing for it.
+pub fn error_of_each(
+    objects: &[Object],
+    clustering: &Clustering,
+    renderers: &[Box<dyn Renderer>],
+    floor: &Floor,
+    fared: &mut Vec<Option<f64>>,
+) -> Result<Report> {
+    fared.clear();
+    fared.resize(objects.len(), None);
+    measured(objects, clustering, renderers, floor, Some(fared))
+}
+
+fn measured(
+    objects: &[Object],
+    clustering: &Clustering,
+    renderers: &[Box<dyn Renderer>],
+    floor: &Floor,
+    mut fared: Option<&mut [Option<f64>]>,
+) -> Result<Report> {
     let mut layouts = Vec::with_capacity(renderers.len());
     // Each object's and each element's 7.1 render, made once for every fold.
     let mut renders = Gains::new(objects, clustering);
@@ -148,6 +174,7 @@ pub fn error_with(
             renderer.as_ref(),
             floor,
             &mut renders,
+            fared.as_deref_mut(),
         )?);
     }
     let inaudible = objects
@@ -242,13 +269,15 @@ impl<'a> Gains<'a> {
     }
 }
 
-/// One presentation's figures.
+/// One presentation's figures, and in `fared`, when it is given, the worst
+/// each object heard has done so far.
 fn one<'a>(
     objects: &[Object],
     clustering: &Clustering,
     renderer: &'a dyn Renderer,
     floor: &Floor,
     gains: &mut Gains<'a>,
+    fared: Option<&mut [Option<f64>]>,
 ) -> Result<Layer> {
     gains.on(objects, clustering, renderer);
     let each = errors_of(objects, clustering, gains);
@@ -275,6 +304,13 @@ fn one<'a>(
         total_energy += energy;
         if floor.audible(energy, loudest) {
             worst = worst.max(*relative);
+        }
+    }
+    if let Some(fared) = fared {
+        for ((object, relative), fared) in objects.iter().zip(&each).zip(fared) {
+            if floor.audible(object.energy.max(0.0), loudest) {
+                *fared = Some(fared.unwrap_or(0.0).max(*relative));
+            }
         }
     }
 
@@ -674,6 +710,30 @@ mod tests {
                 let old = as_it_was::error_with(&objects, &clustering, &renderers, &floor);
                 assert_eq!(report_bits(&new), report_bits(&old), "block {block}");
                 assert_eq!(new, old);
+
+                // Object by object: the same report, and what each did, in a
+                // buffer that held something else.
+                let mut fared = vec![Some(9.0); 3];
+                let told =
+                    error_of_each(&objects, &clustering, &renderers, &floor, &mut fared).unwrap();
+                assert_eq!(told, new);
+                let on_each: Vec<_> = renderers
+                    .iter()
+                    .map(|renderer| as_it_was::errors(&objects, &clustering, renderer.as_ref()))
+                    .collect();
+                let loudest = objects.iter().fold(0.0f64, |m, o| m.max(o.energy));
+                let expected: Vec<_> = (0..objects.len())
+                    .map(|index| {
+                        floor
+                            .audible(objects[index].energy, loudest)
+                            .then(|| on_each.iter().fold(0.0f64, |m, each| m.max(each[index])))
+                    })
+                    .collect();
+                assert_eq!(fared, expected);
+                assert_eq!(
+                    fared.iter().flatten().fold(0.0f64, |m, v| m.max(*v)),
+                    new.worst
+                );
             }
             for renderer in &renderers {
                 let new = errors(&objects, &clustering, renderer.as_ref()).unwrap();
