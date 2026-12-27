@@ -458,12 +458,31 @@ A stream carries sixteen elements, and a master that brings fewer leaves room
 for a source to take an element of its **own** instead of being panned: its
 audio carried bit for bit, and its metadata the master's, stated in the access
 unit the master moved it in like a kept element's
-(`a_source_in_a_spare_element_moves_when_the_master_moves_it`). A payload has
-one ramp for all it states, and it is the longest the kept elements ask for:
-the sources' own ramps count only with `--curves`. As when any element moves
-while another is on its way, that ramp starts again for all of them. A spare
-element also makes the stream wider than the original: a twelve-element master
-re-voiced with four sources would ship as sixteen.
+(`a_source_in_a_spare_element_moves_when_the_master_moves_it`), at the sample
+the elements stated were updated at, though an update may restate the place an
+element is at: a source that is panned is not stated, and one that moves in the
+same unit does not shift it
+(`a_panned_source_does_not_move_when_a_payload_takes_effect`).
+
+A payload has one ramp for all it states, and it is the longest any of them
+wants: an element that arrives late moves slower than the master wanted, one
+that arrives early jumps. A kept element wants the ramp of its last update,
+over or not, as in a plain encode, so each payload starts it again; a source in
+a spare element wants what is left of its own when the payload takes effect
+(`a_source_in_a_spare_element_ramps_without_curves`). So the source stays on
+its path when a kept element moves meanwhile, unless the last ramp of any kept
+element, over or not, is longer than what is left. Then it is late, and it can
+still jump the rest of the way: what is left is counted to when the master has
+it arrive.
+
+What it costs is a kept element that jumps while the source is on its way: it
+arrives when the source does, 2047 samples later at most. Once the source has
+arrived it slows nothing down, and one that never moves asks for no time at
+all, whatever ramps its updates have
+(`a_source_that_stands_still_slows_nothing_down`).
+
+A spare element also makes the stream wider than the original: a twelve-element
+master re-voiced with four sources would ship as sixteen.
 
 That is not the default. **A re-voiced programme keeps the original's width**:
 the stream carries exactly the elements the master brought, and every source
