@@ -420,7 +420,8 @@ carries as objects, and where the object metadata puts them.
 `HZ_JOC_TRACE=<dir>` writes what the stream was meant to carry:
 `element-<n>.f32`, each element's samples on the master's clock, and
 `positions.csv`, where each element is at the end of each frame's block, as
-the metadata codes it. `joc-check --elements <dir>` holds the decoded objects
+the metadata codes it; an encode whose stream or master would be one of those
+files is refused. `joc-check --elements <dir>` holds the decoded objects
 to those elements, not to the master's, and renders the scene on 7.1.4 three
 ways: the master's render (bed channels at their speakers, objects on the
 room's cube), the carried elements where the metadata puts them, and the

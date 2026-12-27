@@ -911,7 +911,8 @@ An unkeyed stream is the same stream to the byte, but for the field and the
 parity byte it disturbs; it parses identically and decodes identically, and its
 field verifies against nothing. The file's shape is strict — a misspelt key is
 refused rather than ignored — because a key that is silently dropped is a stream
-written unsigned without anyone being told.
+written unsigned without anyone being told. And an `--out` that is the settings
+file, however its path is spelt, is refused: it may be the key's only copy.
 
 **Checking a stream.** `cargo xtask thd` reads the field back and, with the key,
 says how many it reproduces:

@@ -236,6 +236,9 @@ fn encode_on(config: Config, threads: bool) -> Result<()> {
         },
     };
     let element_count = elements.len();
+    if config.joc {
+        crate::joc::check_trace(element_count, source.files(), &config.out)?;
+    }
     let mut sink = if config.joc {
         Sink::Joc(Box::new(crate::joc::Writer::new(
             codec,

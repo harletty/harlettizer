@@ -20,7 +20,7 @@ use hz_cluster::Clustering;
 use hz_cluster::mix::Limiter;
 use hz_cluster::scene::Scene;
 use hz_core::{Error, Result};
-use hz_io::paths::{aliases, refuse_inputs};
+use hz_io::paths::{refuse_inputs, refuse_shared};
 use hz_render::Keyframe;
 use hz_render::Mode;
 use std::path::{Path, PathBuf};
@@ -217,74 +217,20 @@ impl Options {
         for path in [&self.report, &self.passages].into_iter().flatten() {
             refuse_inputs(read, path)?;
         }
-        let written = [
+        refuse_shared(&self.written(out))
+    }
+
+    /// Every file the encode writes, the stream at `out` and the two
+    /// accounts, by the flag that names it.
+    pub fn written(&self, out: &Path) -> Vec<(&'static str, PathBuf)> {
+        [
             ("--out", Some(out)),
             ("--overlay-report", self.report.as_deref()),
             ("--overlay-passages", self.passages.as_deref()),
-        ];
-        for (index, (flag, path)) in written.iter().enumerate() {
-            for (other, beside) in &written[..index] {
-                if let (Some(path), Some(beside)) = (path, beside)
-                    && one_file(path, beside)?
-                {
-                    return Err(Error::unsupported(
-                        *path,
-                        format!(
-                            "`{other}` and `{flag}` are the same file; one would overwrite the other"
-                        ),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Whether writing to `a` and to `b` would write to one file, whether or not
-/// it is there yet. Something that is there and keeps nothing — `/dev/null`,
-/// a pipe — is not a file to overwrite.
-///
-/// Two new names in one directory that differ by case alone are taken for
-/// one: they are on a volume that does not tell case apart, any system mounts
-/// such volumes, and nothing says so before a file is made. Nobody is known
-/// to want a stream and its list told apart by that. Files that are there are
-/// compared as the files they are.
-fn one_file(a: &Path, b: &Path) -> Result<bool> {
-    let (a, b) = (destination(a), destination(b));
-    if a.exists() && b.exists() {
-        return Ok(a.is_file() && aliases(&a, &b)?);
-    }
-    if a.exists() || b.exists() {
-        return Ok(false);
-    }
-    // The directory is there, or nothing is written: the file it is, since
-    // its own name may be spelt two ways too.
-    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    Ok(match (a.parent(), b.parent()) {
-        (Some(dir), Some(beside)) if dir.exists() && beside.exists() => {
-            name(&a) == name(&b) && aliases(dir, beside)?
-        }
-        _ => false,
-    })
-}
-
-/// The file that creating `path` would write to: through its links, the last
-/// of which may name a file that is not there yet.
-fn destination(path: &Path) -> PathBuf {
-    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // As many links as Linux follows before it gives up.
-    for _ in 0..40 {
-        if let Ok(there) = path.canonicalize() {
-            return there;
-        }
-        let Ok(target) = std::fs::read_link(&path) else {
-            break;
-        };
-        path = path.parent().unwrap_or(Path::new("")).join(target);
-    }
-    match (path.parent().map(Path::canonicalize), path.file_name()) {
-        (Some(Ok(dir)), Some(name)) => dir.join(name),
-        _ => path,
+        ]
+        .into_iter()
+        .filter_map(|(flag, path)| Some((flag, path?.to_path_buf())))
+        .collect()
     }
 }
 

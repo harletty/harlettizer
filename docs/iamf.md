@@ -487,7 +487,8 @@ rendered as 7.1.4 with every other channel empty, as IAMF §7.3.2.1 says —
 which is now on the fork's `main` (`59228e9`), followed by every other
 expanded layout. `HZ_IAMF_TRACE=<dir>` makes the encode write what
 it meant — every element's samples, every object's position at the same
-offsets — and the decoder's output is compared with it:
+offsets — and the decoder's output is compared with it. None of its files may
+be one the encode reads or writes besides:
 
 | | |
 |---|---|

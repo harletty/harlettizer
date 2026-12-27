@@ -491,28 +491,37 @@ struct Trace {
     skip: usize,
 }
 
+/// Where a trace goes: `$HZ_JOC_TRACE`, if it is set.
+fn traced() -> Option<PathBuf> {
+    std::env::var_os("HZ_JOC_TRACE").map(Into::into)
+}
+
+/// Refuse a trace one of whose files is one of `read` or the stream at `out`,
+/// before [`Writer::new`] opens it for `elements`, or for as many as it folds
+/// them into.
+pub fn check_trace(elements: usize, read: &[PathBuf], out: &Path) -> Result<()> {
+    traced().map_or(Ok(()), |dir| {
+        let written = vec![("--out", out.to_path_buf())];
+        let elements = elements.min(MAX_ELEMENTS);
+        crate::trace::check("HZ_JOC_TRACE", &dir, elements, read, written)
+    })
+}
+
 impl Trace {
     fn open(elements: usize) -> Result<Option<Self>> {
-        let Some(dir) = std::env::var_os("HZ_JOC_TRACE") else {
+        let Some(dir) = traced() else {
             return Ok(None);
         };
-        let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-        let files = (0..elements)
-            .map(|n| {
-                let path = dir.join(format!("element-{n}.f32"));
-                std::fs::File::create(&path)
-                    .map(std::io::BufWriter::new)
-                    .map_err(|e| Error::io(&path, e))
-            })
-            .collect::<Result<_>>()?;
-        let path = dir.join("positions.csv");
-        let positions = std::fs::File::create(&path)
-            .map(std::io::BufWriter::new)
-            .map_err(|e| Error::io(&path, e))?;
+        let file = |at: &PathBuf| {
+            std::fs::File::create(at)
+                .map(std::io::BufWriter::new)
+                .map_err(|e| Error::io(at, e))
+        };
+        let (positions, files) = crate::trace::files(&dir, elements);
         Ok(Some(Self {
-            files,
-            positions,
+            files: files.iter().map(file).collect::<Result<_>>()?,
+            positions: file(&positions)?,
             skip: DELAY,
         }))
     }
