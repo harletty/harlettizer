@@ -196,7 +196,11 @@ impl Options {
     /// Only the asked-for reach can be negative: the command line turns
     /// anything not above nought into `None`, so testing the option as well
     /// would be testing a thing that cannot happen.
-    pub fn check(&self, input: &Path) -> Result<()> {
+    ///
+    /// Nor may two of what the encode writes — the stream at `out`, the block
+    /// report and the list of passages — be one file: the list is written
+    /// last, over a stream that took hours.
+    pub fn check(&self, input: &Path, out: &Path) -> Result<()> {
         if self.beds_asked < 0.0 {
             return Err(Error::unsupported(
                 input,
@@ -207,7 +211,79 @@ impl Options {
                 ),
             ));
         }
+        let written = [
+            ("--out", Some(out)),
+            ("--overlay-report", self.report.as_deref()),
+            ("--overlay-passages", self.passages.as_deref()),
+        ];
+        for (index, (flag, path)) in written.iter().enumerate() {
+            for (other, beside) in &written[..index] {
+                if let (Some(path), Some(beside)) = (path, beside)
+                    && one_file(path, beside)
+                {
+                    return Err(Error::unsupported(
+                        *path,
+                        format!(
+                            "`{other}` and `{flag}` are the same file; one would overwrite the other"
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+/// Whether writing to `a` and to `b` would write to one file, whether or not
+/// it is there yet. Something that is there and keeps nothing — `/dev/null`,
+/// a pipe — is not a file to overwrite.
+fn one_file(a: &Path, b: &Path) -> bool {
+    let (a, b) = (destination(a), destination(b));
+    match (std::fs::metadata(&a), std::fs::metadata(&b)) {
+        (Ok(there), Ok(beside)) => there.is_file() && (a == b || linked(&there, &beside)),
+        (Err(_), Err(_)) => {
+            // Neither is there to be compared. These systems do not tell
+            // two names that differ by case apart, as a rule.
+            if cfg!(any(windows, target_os = "macos")) {
+                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            } else {
+                a == b
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether two files that are there are one, under two names.
+#[cfg(unix)]
+fn linked(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// The standard library does not say, elsewhere.
+#[cfg(not(unix))]
+fn linked(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The file that creating `path` would write to: through its links, the last
+/// of which may name a file that is not there yet.
+fn destination(path: &Path) -> PathBuf {
+    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // As many links as Linux follows before it gives up.
+    for _ in 0..40 {
+        if let Ok(there) = path.canonicalize() {
+            return there;
+        }
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = path.parent().unwrap_or(Path::new("")).join(target);
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path,
     }
 }
 
@@ -1093,16 +1169,18 @@ impl Overlaid {
                 }
             }
             if self.bounds.cost > 0.0 && report.worst > self.bounds.cost {
+                // Once a block, however many sources are past it: the share
+                // is of the blocks. Whose they are is the passages' to say.
                 self.over_cost += 1;
-                // The metric counts the panned sources alone: back to the
+                // The metric counts the panned sources alone: back to each
                 // source's own index, past the ones that took an element.
-                let source = report.worst_of.and_then(|worst| {
-                    (0..self.sources)
-                        .filter(|index| !self.slotted[*index])
-                        .nth(worst)
-                });
-                self.passages
-                    .note(Bound::Cost, source, self.reported_blocks, report.worst);
+                let panned = (0..self.sources).filter(|index| !self.slotted[*index]);
+                for (source, fared) in panned.zip(&report.fared) {
+                    if let Some(cost) = fared.filter(|cost| *cost > self.bounds.cost) {
+                        self.passages
+                            .note(Bound::Cost, Some(source), self.reported_blocks, cost);
+                    }
+                }
             }
             // The level on the *worst* presentation and not the mean of them: a
             // voice that survives 7.1.4 and vanishes in stereo has vanished.
@@ -1492,13 +1570,13 @@ pub struct Passages {
     list: Vec<Passage>,
     /// The latest passage of each bound and source, by its index in `list`.
     latest: Vec<usize>,
-    gap: u64,
+    seconds_a_block: f64,
 }
 
 impl Passages {
     pub fn new(seconds_a_block: f64) -> Self {
         Self {
-            gap: (PASSAGE_GAP / seconds_a_block).round() as u64,
+            seconds_a_block,
             ..Self::default()
         }
     }
@@ -1507,16 +1585,26 @@ impl Passages {
         &self.list
     }
 
+    /// Whether `block` goes on with a passage whose last was `last`: less
+    /// than [`PASSAGE_GAP`] between the end of the one and the start of the
+    /// other. A gap of exactly that is not less, whatever the block's length
+    /// lost to rounding.
+    fn joins(&self, last: u64, block: u64) -> bool {
+        let between = block.saturating_sub(last + 1);
+        between as f64 * self.seconds_a_block < PASSAGE_GAP - 1e-9
+    }
+
     /// `source` was past `bound` in `block`, by `value`. Blocks come in
     /// order.
     fn note(&mut self, bound: Bound, source: Option<usize>, block: u64, value: f64) {
-        let latest = self.latest.iter_mut().find(|at| {
-            let passage = &self.list[**at];
+        let latest = self.latest.iter().position(|at| {
+            let passage = &self.list[*at];
             passage.bound == bound && passage.source == source
         });
-        if let Some(at) = &latest {
-            let passage = &mut self.list[**at];
-            if block - passage.last <= self.gap {
+        if let Some(at) = latest.map(|latest| self.latest[latest]) {
+            let joins = self.joins(self.list[at].last, block);
+            let passage = &mut self.list[at];
+            if joins {
                 passage.last = block;
                 passage.blocks += 1;
                 if bound.worse(value, passage.worst) {
@@ -1528,7 +1616,7 @@ impl Passages {
         }
         let next = self.list.len();
         match latest {
-            Some(at) => *at = next,
+            Some(latest) => self.latest[latest] = next,
             None => self.latest.push(next),
         }
         self.list.push(Passage {
@@ -1560,19 +1648,29 @@ impl Passages {
 /// where it was worst, are seconds of the programme; `past` is how many
 /// seconds of the stretch were past the bound; `worst` and `limit` are in the
 /// bound's own unit.
-pub fn write_passages(overlaid: &Overlaid, seconds_a_block: f64, path: &Path) -> Result<()> {
+///
+/// `duration` is how many seconds were encoded: the programme may end part way
+/// through its last block, and a passage that reaches it ends there too.
+pub fn write_passages(
+    overlaid: &Overlaid,
+    seconds_a_block: f64,
+    duration: f64,
+    path: &Path,
+) -> Result<()> {
     let mut text = String::from("bound\tsource\tfrom\tto\tpast\tworst\tat\tlimit\n");
     for passage in overlaid.passages.list() {
         let source = passage
             .source
             .map_or_else(|| "-".to_string(), |index| (index + 1).to_string());
         let seconds = |block: u64| block as f64 * seconds_a_block;
+        let to = seconds(passage.last + 1);
+        let unencoded = (to - duration).max(0.0);
         text.push_str(&format!(
             "{}\t{source}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
             passage.bound.name(),
             seconds(passage.first),
-            seconds(passage.last + 1),
-            seconds(passage.blocks),
+            to - unencoded,
+            seconds(passage.blocks) - unencoded,
             passage.worst,
             seconds(passage.worst_at),
             passage.bound.limit(&overlaid.bounds),
@@ -1941,13 +2039,17 @@ pub fn summary(overlaid: &Overlaid, blocks: u64, beds_reach: Option<f64>) {
 /// The stream is left where it was written: a refusal is a statement about
 /// what is in the file, and the fastest way to check a bound nobody has
 /// listened to yet is to listen to what it stopped.
-pub fn verdict(remarks: &[Remark], out: &Path) -> Result<()> {
+///
+/// `listed` is how writing the list of passages went ([`write_passages`]). Its
+/// failure is the encode's, and never instead of a refusal: a caller that
+/// keeps a refused stream has to be told that it was one.
+pub fn verdict(remarks: &[Remark], out: &Path, listed: Result<()>) -> Result<()> {
     for remark in remarks.iter().filter(|remark| !remark.refused) {
         println!("  note         {}", remark.said);
     }
     let refusals: Vec<&Remark> = remarks.iter().filter(|remark| remark.refused).collect();
     if refusals.is_empty() {
-        return Ok(());
+        return listed;
     }
     for refusal in &refusals {
         eprintln!("error: overlay: {}", refusal.said);
@@ -1957,8 +2059,12 @@ pub fn verdict(remarks: &[Remark], out: &Path) -> Result<()> {
         format!(
             "the overlay is outside {} of its bounds; the stream was written and left \
              in place so that it can be heard, and every bound is a flag that turns it \
-             off — see docs/encode.md",
-            refusals.len()
+             off — see docs/encode.md{}",
+            refusals.len(),
+            match listed {
+                Ok(()) => String::new(),
+                Err(e) => format!(". Nor could the list of its passages be written: {e}"),
+            }
         ),
     ))
 }
@@ -2118,6 +2224,28 @@ mod tests {
                 passage(Bound::Drift, 3, 36, 36, 1, 32.0, 36),
             ]
         );
+    }
+
+    /// What is compared to a second is the time between the two stretches,
+    /// whatever a block lasts: at 44.1 kHz thirty-four blocks are less and
+    /// thirty-five more, and a second exactly is not less than one.
+    #[test]
+    fn a_second_apart_is_measured_between_the_stretches() {
+        let passages = |seconds_a_block: f64, second: u64| {
+            let mut passages = Passages::new(seconds_a_block);
+            passages.note(Bound::Drift, Some(0), 0, 40.0);
+            passages.note(Bound::Drift, Some(0), second, 40.0);
+            passages.list().len()
+        };
+        let at_44_1 = block_samples(44_100) as f64 / 44_100.0;
+        assert_eq!([35, 36].map(|second| passages(at_44_1, second)), [1, 2]);
+        let at_48 = block_samples(48_000) as f64 / 48_000.0;
+        assert_eq!([38, 39].map(|second| passages(at_48, second)), [1, 2]);
+        for blocks in [10u64, 49, 50, 93, 100] {
+            let block = 1.0 / blocks as f64;
+            assert_eq!(passages(block, blocks), 1, "{blocks} blocks a second");
+            assert_eq!(passages(block, blocks + 1), 2, "{blocks} blocks a second");
+        }
     }
 
     /// A run is named the way a player shows where it is, so that the

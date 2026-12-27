@@ -693,7 +693,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     ));
                 }
                 let options = &config.overlaying;
-                options.check(&config.input)?;
+                options.check(&config.input, &config.out)?;
                 let slots = spare_slots(&parts, element_parts, sources, options.spare);
                 let width = element_parts + slots.len();
                 let channels = (0..element_parts)
@@ -1810,14 +1810,15 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             },
             BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
         );
-        if let Some(path) = &config.overlaying.passages {
+        let listed = config.overlaying.passages.as_ref().map_or(Ok(()), |path| {
             overlay::write_passages(
                 overlaid,
                 BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
+                at as f64 / f64::from(source.sample_rate()),
                 path,
-            )?;
-        }
-        overlay::verdict(&remarks, &config.out)?;
+            )
+        });
+        overlay::verdict(&remarks, &config.out, listed)?;
     }
     if config.strict_presentations && !refused_folds.is_empty() {
         return Err(Error::refused(
@@ -4158,7 +4159,7 @@ mod tests {
 
         let path = crate::fixtures::scratch("encode", "overlay-passages").join("passages.tsv");
         let block = BLOCK_UNITS as f64 * unit_seconds(48_000);
-        overlay::write_passages(overlaid, block, &path).expect("the list is written");
+        overlay::write_passages(overlaid, block, 43.0 * block, &path).expect("the list is written");
         let text = std::fs::read_to_string(&path).expect("the list is read");
         let mut lines = text.lines();
         assert_eq!(

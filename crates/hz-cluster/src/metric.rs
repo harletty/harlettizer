@@ -61,9 +61,6 @@ pub struct Layer {
     pub name: String,
     pub mean: f64,
     pub worst: f64,
-    /// Which object [`Layer::worst`] is, by its index; `None` when none was
-    /// heard.
-    pub worst_of: Option<usize>,
     pub energy: f64,
     /// How much the objects radiate on this presentation at all, as the
     /// energy-weighted mean of their own gain vectors' lengths.
@@ -90,9 +87,10 @@ pub struct Report {
     /// counting it turns the figure into a report about the quietest thing in
     /// the scene.
     pub worst: f64,
-    /// Which object [`Report::worst`] is, by its index; `None` when none was
-    /// heard. The first of two that fared the same.
-    pub worst_of: Option<usize>,
+    /// How each object fared on the presentation it fared worst on, by its
+    /// index; `None` for one [`Report::worst`], which is the worst of these,
+    /// leaves out.
+    pub fared: Vec<Option<f64>>,
     /// How loud each object comes out against how loud it was, as rendered,
     /// weighted by its energy. One is exact; below one is level lost, above is
     /// level invented.
@@ -147,6 +145,7 @@ pub fn error_with(
     let mut layouts = Vec::with_capacity(renderers.len());
     // Each object's and each element's 7.1 render, made once for every fold.
     let mut renders = Gains::new(objects, clustering);
+    let mut fared = vec![None; objects.len()];
     for renderer in renderers {
         layouts.push(one(
             objects,
@@ -154,6 +153,7 @@ pub fn error_with(
             renderer.as_ref(),
             floor,
             &mut renders,
+            &mut fared,
         )?);
     }
     let inaudible = objects
@@ -177,19 +177,12 @@ pub fn error_with(
     let count = layouts.len().max(1) as f64;
     let mean = layouts.iter().map(|layer| layer.mean).sum::<f64>() / count;
     let energy = layouts.iter().map(|layer| layer.energy).sum::<f64>() / count;
-    let mut worst = 0.0f64;
-    let mut worst_of = None;
-    for layer in &layouts {
-        if layer.worst_of.is_some() && (worst_of.is_none() || layer.worst > worst) {
-            worst_of = layer.worst_of;
-        }
-        worst = worst.max(layer.worst);
-    }
+    let worst = layouts.iter().fold(0.0f64, |m, layer| m.max(layer.worst));
 
     Ok(Report {
         mean,
         worst,
-        worst_of,
+        fared,
         energy,
         objects: objects.len(),
         inaudible,
@@ -256,13 +249,15 @@ impl<'a> Gains<'a> {
     }
 }
 
-/// One presentation's figures.
+/// One presentation's figures, and in `fared` the worst each object heard
+/// there has done so far.
 fn one<'a>(
     objects: &[Object],
     clustering: &Clustering,
     renderer: &'a dyn Renderer,
     floor: &Floor,
     gains: &mut Gains<'a>,
+    fared: &mut [Option<f64>],
 ) -> Result<Layer> {
     gains.on(objects, clustering, renderer);
     let each = errors_of(objects, clustering, gains);
@@ -274,7 +269,6 @@ fn one<'a>(
     let mut weighted_own = 0.0;
     let mut total_energy = 0.0;
     let mut worst: f64 = 0.0;
-    let mut worst_of = None;
     // What the loudest object in the scene carries, so that an object far
     // below it is not allowed to set the worst-case figure: where something
     // forty decibels down lands is not something a listener localises. And
@@ -282,8 +276,8 @@ fn one<'a>(
     let loudest = objects
         .iter()
         .fold(0.0f64, |m, object| m.max(object.energy.max(0.0)));
-    for (index, (((object, relative), level), own)) in
-        objects.iter().zip(&each).zip(&levels).zip(&own).enumerate()
+    for ((((object, relative), level), own), fared) in
+        objects.iter().zip(&each).zip(&levels).zip(&own).zip(fared)
     {
         let energy = object.energy.max(0.0);
         weighted += energy * relative;
@@ -291,10 +285,8 @@ fn one<'a>(
         weighted_own += energy * own;
         total_energy += energy;
         if floor.audible(energy, loudest) {
-            if worst_of.is_none() || *relative > worst {
-                worst_of = Some(index);
-            }
             worst = worst.max(*relative);
+            *fared = Some(fared.unwrap_or(0.0).max(*relative));
         }
     }
 
@@ -306,7 +298,6 @@ fn one<'a>(
             0.0
         },
         worst,
-        worst_of,
         energy: if total_energy > 0.0 {
             weighted_level / total_energy
         } else {
@@ -480,8 +471,10 @@ mod tests {
             floor: &Floor,
         ) -> Report {
             let mut layouts = Vec::new();
+            let mut fared = vec![None; objects.len()];
             for renderer in renderers {
-                layouts.push(one(objects, clustering, renderer.as_ref(), floor));
+                let layer = one(objects, clustering, renderer.as_ref(), floor, &mut fared);
+                layouts.push(layer);
             }
             let inaudible = objects
                 .iter()
@@ -503,16 +496,10 @@ mod tests {
             let mean = layouts.iter().map(|layer| layer.mean).sum::<f64>() / count;
             let energy = layouts.iter().map(|layer| layer.energy).sum::<f64>() / count;
             let worst = layouts.iter().fold(0.0f64, |m, layer| m.max(layer.worst));
-            let worst_of = layouts
-                .iter()
-                .rev()
-                .filter(|layer| layer.worst_of.is_some())
-                .max_by(|a, b| a.worst.total_cmp(&b.worst))
-                .and_then(|layer| layer.worst_of);
             Report {
                 mean,
                 worst,
-                worst_of,
+                fared,
                 energy,
                 objects: objects.len(),
                 inaudible,
@@ -527,6 +514,7 @@ mod tests {
             clustering: &Clustering,
             renderer: &dyn Renderer,
             floor: &Floor,
+            fared: &mut [Option<f64>],
         ) -> Layer {
             let each = errors(objects, clustering, renderer);
             let levels = levels(objects, clustering, renderer);
@@ -536,7 +524,6 @@ mod tests {
             let mut weighted_own = 0.0;
             let mut total_energy = 0.0;
             let mut worst: f64 = 0.0;
-            let mut worst_of = None;
             let loudest = objects
                 .iter()
                 .fold(0.0f64, |m, object| m.max(object.energy.max(0.0)));
@@ -549,10 +536,8 @@ mod tests {
                 weighted_own += energy * own;
                 total_energy += energy;
                 if floor.audible(energy, loudest) {
-                    if worst_of.is_none() || *relative > worst {
-                        worst_of = Some(index);
-                    }
                     worst = worst.max(*relative);
+                    fared[index] = Some(fared[index].map_or(*relative, |m| m.max(*relative)));
                 }
             }
             Layer {
@@ -563,7 +548,6 @@ mod tests {
                     0.0
                 },
                 worst,
-                worst_of,
                 energy: if total_energy > 0.0 {
                     weighted_level / total_energy
                 } else {

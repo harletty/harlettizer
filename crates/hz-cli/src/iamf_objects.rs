@@ -910,7 +910,7 @@ fn run_overlay(
             ),
         ));
     }
-    options.check(path)?;
+    options.check(path, &config.out)?;
 
     // The bed element, from the kept bed channels; a source is never a bed.
     let (bed, left) = plan_bed(&parts[..kept]);
@@ -2720,7 +2720,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     for line in &lines {
         println!("{line}");
     }
-    let mut verdict = Ok(());
+    let mut verdict = None;
     match &feed {
         Feed::Direct(..) => {}
         Feed::Folded(folding) => {
@@ -2810,14 +2810,15 @@ fn drive(job: Drive<'_>) -> Result<()> {
                 },
                 overlay.block as f64 / f64::from(sample_rate),
             );
-            if let Some(path) = &config.overlaying.passages {
+            let listed = config.overlaying.passages.as_ref().map_or(Ok(()), |path| {
                 overlay::write_passages(
                     overlaid,
                     overlay.block as f64 / f64::from(sample_rate),
+                    at as f64 / f64::from(sample_rate),
                     path,
-                )?;
-            }
-            verdict = Err(remarks);
+                )
+            });
+            verdict = Some((remarks, listed));
         }
     }
     iamf::report_loudness(loudness);
@@ -2844,8 +2845,8 @@ fn drive(job: Drive<'_>) -> Result<()> {
     // The guards' verdict last, as `encode` gives it: a caller reading the
     // tail of a log should find the answer there.
     match verdict {
-        Ok(()) => Ok(()),
-        Err(remarks) => overlay::verdict(&remarks, &config.out),
+        None => Ok(()),
+        Some((remarks, listed)) => overlay::verdict(&remarks, &config.out, listed),
     }
 }
 
