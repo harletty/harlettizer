@@ -231,15 +231,20 @@ fn nothing_the_encode_reads_is_overwritten() {
             let before = fs::read(input).unwrap();
             let hard = dir.join("hard.tsv");
             fs::hard_link(input, &hard).unwrap();
-            let mut names = vec![input.clone(), hard.clone()];
+            #[cfg(unix)]
+            let link = dir.join("link.tsv");
             #[cfg(unix)]
             {
-                let link = dir.join("link.tsv");
                 let _ = fs::remove_file(&link);
                 std::os::unix::fs::symlink(input, &link).unwrap();
-                names.push(link);
             }
-            for path in &names {
+            let names = [
+                input,
+                &hard,
+                #[cfg(unix)]
+                &link,
+            ];
+            for path in names {
                 for flag in ["--overlay-passages", "--overlay-report"] {
                     let output = run_with(
                         &settings,
