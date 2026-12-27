@@ -95,6 +95,20 @@ redefines it is asking the renderer to choose. The renderer said so:
 common-definition element"*. Minted identifiers now start above the reserved
 range.
 
+## What a block states
+
+A `gain` is a linear factor, or decibels with `gainUnit="dB"`, where `-inf` is
+silence. A Cartesian position may leave out Z, which is then 0, and a polar one
+its distance, which is then 1.
+
+Refused as the file is read, by every command: any other `gainUnit`; a value
+that is not a finite number, or an `importance` that is not a whole one, wherever
+it is stated and even where a later one replaces it; and a position with neither
+X and Y nor azimuth and elevation, which would otherwise leave its object silent.
+So is a file whose samples stop before the size it states, except by
+`cargo xtask adm`, which reads the description all the same and says that the
+file is cut short.
+
 ## Polar positions convert now
 
 BS.2127-0 §10, in `hz-core::coords`. It looks like a spherical-to-rectangular

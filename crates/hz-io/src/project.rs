@@ -212,6 +212,21 @@ pub fn to_adm(
         .zip(1..)
         .map(|(element, track)| Ids::new(element.type_definition(), track))
         .collect();
+    // Such a position would be none, and its object silent.
+    let short = events.events.iter().find(|event| {
+        presentation.objects.iter().any(|o| Some(o.id) == event.id)
+            && event.pos.as_ref().is_some_and(|pos| pos.len() != 3)
+    });
+    if let Some(event) = short {
+        return Err(Error::malformed(
+            path,
+            format!(
+                "the position at sample {} is not three coordinates",
+                event.sample_pos.unwrap_or(0)
+            ),
+        ));
+    }
+
     let mut blocks_of = blocks_of(&elements, &ids_of, &by_object, frames, sample_rate, threads);
 
     for (index, element) in elements.iter().enumerate() {
@@ -882,6 +897,22 @@ mod tests {
 
     fn path() -> &'static Path {
         Path::new("t.atmos")
+    }
+
+    /// Projected, such a position would be none, and its object silent.
+    #[test]
+    fn a_position_that_is_not_three_coordinates_is_refused() {
+        let (config, mut events) = master();
+        let object = config.presentations[0].objects[0].id;
+        let channels = elements(&config.presentations[0]).len() as u32;
+        let event = events
+            .events
+            .iter_mut()
+            .find(|event| event.id == Some(object))
+            .unwrap();
+        event.pos = Some(vec![Num(0.0), Num(0.0)]);
+        let said = to_adm(path(), &config, 0, &events, channels, 48_000, 48_000).unwrap_err();
+        assert!(said.to_string().contains("three coordinates"), "{said}");
     }
 
     fn master() -> (Config, EventStream) {

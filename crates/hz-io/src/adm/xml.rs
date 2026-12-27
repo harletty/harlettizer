@@ -350,15 +350,19 @@ fn read_block_format(
     // set that arrives says which system is in use.
     let mut cartesian = [None; 3];
     let mut polar = [None; 3];
+    let mut positioned = false;
+    let mut unit_error = None;
     let mut jump_flag = None;
     let mut jump_length: Option<Time> = None;
     let mut jump_length_error = None;
+    let mut not_a_number = None;
 
     read_children(path, reader, parsed, |name, attrs, text| {
         match name {
             "cartesian" => block.cartesian = Some(text.trim() == "1" || text.trim() == "true"),
             "position" => {
-                let value = text.trim().parse::<f64>().ok();
+                positioned = true;
+                let value = finite(name, text, &mut not_a_number);
                 match attrs.get("coordinate").as_str() {
                     "X" => cartesian[0] = value,
                     "Y" => cartesian[1] = value,
@@ -369,12 +373,16 @@ fn read_block_format(
                     _ => return Ok(false),
                 }
             }
-            "gain" => block.gain = text.trim().parse().ok(),
-            "width" => block.width = text.trim().parse().ok(),
-            "height" => block.height = text.trim().parse().ok(),
-            "depth" => block.depth = text.trim().parse().ok(),
-            "diffuse" => block.diffuse = text.trim().parse().ok(),
-            "importance" => block.importance = text.trim().parse().ok(),
+            "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
+                None | Some("linear") => block.gain = finite(name, text, &mut not_a_number),
+                Some("dB") => block.gain = decibels(name, text, &mut not_a_number),
+                Some(unit) => unit_error = Some(unit.to_string()),
+            },
+            "width" => block.width = finite(name, text, &mut not_a_number),
+            "height" => block.height = finite(name, text, &mut not_a_number),
+            "depth" => block.depth = finite(name, text, &mut not_a_number),
+            "diffuse" => block.diffuse = finite(name, text, &mut not_a_number),
+            "importance" => block.importance = stated(name, text, &mut not_a_number),
             "speakerLabel" => block.speaker_label = Some(text.trim().to_string()),
             "jumpPosition" => {
                 jump_flag = Some(text.trim() == "1" || text.trim() == "true");
@@ -393,6 +401,18 @@ fn read_block_format(
         Ok(true)
     })?;
 
+    if let Some((name, bad)) = not_a_number {
+        return Err(Error::malformed(
+            path,
+            format!("{name} `{bad}` in a block is no number of its kind"),
+        ));
+    }
+    if let Some(unit) = unit_error {
+        return Err(Error::malformed(
+            path,
+            format!("gainUnit `{unit}` in a block is neither `linear` nor `dB`"),
+        ));
+    }
     if let Some(bad) = jump_length_error {
         return Err(Error::malformed(
             path,
@@ -408,6 +428,19 @@ fn read_block_format(
             // Distance is optional and defaults to the unit sphere.
             distance: distance.unwrap_or(1.0),
         }),
+        // So is the height of a position on the floor plan.
+        ([Some(x), Some(y), None], _) => Some(Position::Cartesian { x, y, z: 0.0 }),
+        // No position at all is a block that states none; a part of one is
+        // not, and read as none it would leave its object silent.
+        _ if positioned => {
+            return Err(Error::malformed(
+                path,
+                format!(
+                    "the position in block `{}` needs X and Y, or azimuth and elevation",
+                    block.id
+                ),
+            ));
+        }
         _ => None,
     };
     if let Some(flag) = jump_flag {
@@ -418,6 +451,43 @@ fn read_block_format(
     }
 
     Ok(block)
+}
+
+/// What a block states for a value: nothing where it is empty, and told in
+/// `bad` where it cannot be read, which would pass for nothing stated.
+fn stated<T: std::str::FromStr>(
+    name: &str,
+    text: &str,
+    bad: &mut Option<(String, String)>,
+) -> Option<T> {
+    let text = text.trim();
+    let value = text.parse().ok();
+    if value.is_none() && !text.is_empty() {
+        *bad = Some((name.to_string(), text.to_string()));
+    }
+    value
+}
+
+/// [`stated`] of a number, which is finite: `NaN` and `inf` parse as one.
+fn finite(name: &str, text: &str, bad: &mut Option<(String, String)>) -> Option<f64> {
+    let value = stated::<f64>(name, text, bad);
+    if value.is_some_and(|value| !value.is_finite()) {
+        *bad = Some((name.to_string(), text.trim().to_string()));
+    }
+    value
+}
+
+/// [`finite`] of a gain stated in decibels, as the linear factor the model
+/// holds. `-inf` is silence.
+fn decibels(name: &str, text: &str, bad: &mut Option<(String, String)>) -> Option<f64> {
+    let db = stated::<f64>(name, text, bad)?;
+    let linear = 10f64.powf(db / 20.0);
+    // Zero of `-inf`; no number of `NaN`, and none of more decibels than a
+    // factor holds.
+    if !linear.is_finite() {
+        *bad = Some((name.to_string(), text.trim().to_string()));
+    }
+    Some(linear)
 }
 
 fn read_stream_format(
@@ -1003,6 +1073,8 @@ fn parse_interpolation_length(text: &str) -> Option<Time> {
     text.trim()
         .parse::<f64>()
         .ok()
+        // Cast, any of these would read as a jump or as a ramp for ever.
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .map(|seconds| Time::Decimal {
             nanos: (seconds * 1e9).round() as u64,
         })
@@ -1166,6 +1238,121 @@ mod tests {
             .jump_position
             .unwrap();
         assert_eq!(jump.interpolation_length.unwrap().to_samples(48_000), 1151);
+    }
+
+    #[test]
+    fn a_ramp_length_that_is_no_length_is_not_read() {
+        for text in ["NaN", "inf", "-1"] {
+            assert_eq!(parse_interpolation_length(text), None, "{text}");
+        }
+        assert!(parse_interpolation_length("0.5").is_some());
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_read_is_not_taken_for_none() {
+        let text = to_xml(&sample());
+        let at = "</audioBlockFormat>";
+        assert!(text.contains(at));
+        for value in [
+            "<importance>NaN</importance>",
+            "<importance>2.5</importance>",
+            "<gain>loud</gain>",
+        ] {
+            let broken = text.replacen(at, &format!("{value}{at}"), 1);
+            assert!(parse(Path::new("axml"), &broken).is_err(), "{value}");
+        }
+    }
+
+    /// A document of one object block holding `body`.
+    fn block_of(body: &str) -> Result<AudioBlockFormat> {
+        let xml = format!(
+            "<audioFormatExtended><audioChannelFormat \
+             audioChannelFormatID=\"AC_00031001\" audioChannelFormatName=\"o\" \
+             typeLabel=\"0003\"><audioBlockFormat audioBlockFormatID=\"AB_1\">{body}\
+             </audioBlockFormat></audioChannelFormat></audioFormatExtended>"
+        );
+        let parsed = parse(Path::new("t.wav"), &xml)?;
+        Ok(parsed.adm.channel_formats[0].blocks[0].clone())
+    }
+
+    fn at(coordinates: &[(&str, &str)]) -> String {
+        coordinates
+            .iter()
+            .map(|(axis, value)| format!("<position coordinate=\"{axis}\">{value}</position>"))
+            .collect()
+    }
+
+    #[test]
+    fn a_gain_is_read_in_its_unit() {
+        let gain = |attribute: &str, value: &str| {
+            block_of(&format!("<gain{attribute}>{value}</gain>")).map(|b| b.gain.unwrap())
+        };
+        assert_eq!(gain("", "0.5").unwrap(), 0.5);
+        assert_eq!(gain(" gainUnit=\"linear\"", "0").unwrap(), 0.0);
+        assert_eq!(gain(" gainUnit=\"dB\"", "0").unwrap(), 1.0);
+        assert!((gain(" gainUnit=\"dB\"", "-20").unwrap() - 0.1).abs() < 1e-15);
+        assert_eq!(gain(" gainUnit=\"dB\"", "-inf").unwrap(), 0.0);
+        for unit in ["db", "percent", ""] {
+            let said = gain(&format!(" gainUnit=\"{unit}\""), "1").unwrap_err();
+            assert!(said.to_string().contains("gainUnit"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_height_left_out_is_the_floor_and_any_other_gap_is_refused() {
+        let block = block_of(&at(&[("X", "0.5"), ("Y", "-1")])).unwrap();
+        assert_eq!(
+            block.position,
+            Some(Position::Cartesian {
+                x: 0.5,
+                y: -1.0,
+                z: 0.0
+            })
+        );
+        let block = block_of(&at(&[("azimuth", "30"), ("elevation", "0")])).unwrap();
+        assert!(matches!(
+            block.position,
+            Some(Position::Polar { distance: 1.0, .. })
+        ));
+        assert_eq!(block_of("").unwrap().position, None);
+        for part in [
+            &[("X", "0")][..],
+            &[("Y", "0")],
+            &[("Z", "0")],
+            &[("X", "0"), ("Z", "0")],
+            &[("X", "0"), ("Y", "")],
+            &[("azimuth", "0")],
+            &[("elevation", "0"), ("distance", "1")],
+            &[("distance", "1")],
+            &[("x", "0"), ("y", "0")],
+        ] {
+            let said = block_of(&at(part)).expect_err("a part of a position was read");
+            assert!(said.to_string().contains("needs X and Y"), "{said}");
+        }
+    }
+
+    /// Wherever it is stated, whether or not anything is made of it.
+    #[test]
+    fn a_value_that_is_not_finite_is_refused_where_it_is_stated() {
+        let floor = at(&[("X", "0"), ("Y", "0")]);
+        let mut bodies = vec![
+            at(&[("X", "NaN"), ("Y", "0")]),
+            at(&[("X", "0"), ("Y", "0"), ("Z", "NaN"), ("Z", "0")]),
+            at(&[("X", "0"), ("Y", "0"), ("Z", "0"), ("azimuth", "inf")]),
+            format!("{floor}{}", at(&[("distance", "-inf")])),
+            format!("{floor}<gain>-inf</gain>"),
+            format!("{floor}<gain>NaN</gain><gain>1</gain>"),
+            format!("{floor}<gain gainUnit=\"dB\">NaN</gain>"),
+            format!("{floor}<gain gainUnit=\"dB\">inf</gain>"),
+            format!("{floor}<gain gainUnit=\"dB\">99999</gain>"),
+        ];
+        for name in ["width", "height", "depth", "diffuse"] {
+            bodies.push(format!("{floor}<{name}>inf</{name}><{name}>0</{name}>"));
+        }
+        for body in bodies {
+            let said = block_of(&body).expect_err(&body);
+            assert!(said.to_string().contains("is no number"), "{said}");
+        }
     }
 
     /// The first edition wrote a bare number of seconds there. Still read.
