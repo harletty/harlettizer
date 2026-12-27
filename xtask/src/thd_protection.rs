@@ -73,6 +73,7 @@ pub fn run(options: Options) -> Result<()> {
 fn overwrite(stream: &mut [u8]) -> std::result::Result<Summary, String> {
     let mut summary = Summary::default();
     let (mut at, mut substreams, mut evolution) = (0, 0, false);
+    let mut integrity = thd::Integrity::default();
     while at < stream.len() {
         let index = summary.units;
         let unit = reader::access_unit(&stream[at..], substreams, evolution)
@@ -81,7 +82,7 @@ fn overwrite(stream: &mut [u8]) -> std::result::Result<Summary, String> {
         if let Some(sync) = &unit.major_sync {
             evolution = sync.flags & (1 << 12) != 0;
         }
-        let faults = thd::faults(&unit);
+        let faults = integrity.faults(&unit);
         if !faults.is_empty() {
             return Err(format!(
                 "access unit {index} at byte {at} is already damaged: {}",
@@ -162,6 +163,11 @@ mod tests {
         if let Some(key) = key {
             encoder.set_evolution_key(key);
         }
+        // A gain restated every eight units, on every substream.
+        for substream in 0..hz_mlp::format::MAX_SUBSTREAMS {
+            let gain = hz_mlp::format::DynamicRange::from_db(-3.0, 3).unwrap();
+            encoder.set_dynamic_range(substream, Some(gain));
+        }
         let samples = encoder.frame_size() * CHANNELS;
         let mut seed = 7u32;
         let mut stream = Vec::new();
@@ -228,6 +234,24 @@ mod tests {
         }
     }
 
+    /// A fault no single unit shows: one unit twice, so that the next gain
+    /// comes a unit later than the last one said it would stand.
+    #[test]
+    fn a_stream_whose_gain_lapses_is_refused() {
+        let mut stream = encode(None);
+        let (_, first) = two_units();
+        let second =
+            reader::access_unit(&stream[first.bytes..], first.directory.len(), true).unwrap();
+        assert!(second.directory.iter().all(|entry| !entry.extra_word));
+        assert!(overwrite(&mut stream).is_ok());
+
+        let again = first.bytes..first.bytes + second.bytes;
+        let again = stream[again].to_vec();
+        stream.splice(first.bytes..first.bytes, again);
+        let why = overwrite(&mut stream).unwrap_err();
+        assert!(why.contains("restated its gain after 9 units"), "{why}");
+    }
+
     #[test]
     fn a_stream_that_stops_inside_a_unit_is_refused() {
         let (mut stream, _) = two_units();
@@ -257,7 +281,7 @@ mod tests {
             restate_parity(block);
             let unit = reader::access_unit(&stream, 0, false).unwrap();
             assert_eq!(unit.evolution.as_ref().unwrap().declared_bytes, declared);
-            assert_eq!(thd::faults(&unit), Vec::<String>::new());
+            assert!(thd::Integrity::default().faults(&unit).is_empty());
             assert_eq!(overwrite(&mut stream).is_ok(), fits, "{declared} bytes");
         }
     }
