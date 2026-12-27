@@ -31,6 +31,7 @@ mod overlay_check;
 mod roundtrip;
 mod speech;
 mod thd;
+mod thd_protection;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -743,6 +744,19 @@ enum Command {
         config: Option<PathBuf>,
     },
 
+    /// Overwrite a TrueHD stream's protection fields with the constant an
+    /// encode without a key writes, and change nothing else.
+    ///
+    /// For finding out whether a receiver checks them: play a stream it is
+    /// known to play, then the result. No key is read or needed.
+    ThdProtection {
+        input: PathBuf,
+
+        /// Where to write the changed stream.
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+    },
+
     /// Check that streams are ones every player can open: count each
     /// substream's matrices against what a decoder reads, and decode the
     /// whole stream with FFmpeg, failing on any line it prints.
@@ -1212,6 +1226,9 @@ fn main() -> ExitCode {
             all,
             config,
         }),
+        Command::ThdProtection { input, out } => {
+            thd_protection::run(thd_protection::Options { input, out })
+        }
         Command::FfmpegCheck { inputs } => ffmpeg_check::run(ffmpeg_check::Options { inputs }),
         Command::MakeMaster {
             output,
