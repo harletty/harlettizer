@@ -45,6 +45,45 @@ fn cpu_is_the_default_even_without_a_visible_device() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// How a front end learns the backends of a build, on any machine: by the
+/// exit status, of every command that takes one.
+#[test]
+fn a_backend_is_asked_for_with_help_and_only_the_builds_own_is_offered() {
+    let built = [
+        ("hip", cfg!(feature = "hip")),
+        ("cuda", cfg!(feature = "cuda")),
+    ];
+    for command in ["encode", "dts", "ac3"] {
+        for (backend, has) in built {
+            let out = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+                .args([command, "--gpu", backend, "--help"])
+                .output()
+                .unwrap();
+            let status = if has { 0 } else { 2 };
+            assert_eq!(out.status.code(), Some(status), "{command} {backend}");
+        }
+        let help = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8_lossy(&help.stdout).into_owned();
+        let line = help.lines().find(|l| l.contains("Explicit GPU backend"));
+        let line = line.expect("--gpu is always described");
+        for (backend, has) in built {
+            assert_eq!(line.contains(backend), has, "{line}");
+        }
+        let refused = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+            .args([command, "--gpu", "vulkan", "in.atmos", "--out", "out"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(said.contains("unknown GPU backend"), "{said}");
+        for (backend, has) in built {
+            assert_eq!(said.contains(backend), has, "{said}");
+        }
+    }
+}
+
 #[cfg(hz_gpu)]
 #[test]
 #[ignore = "requires a GPU matching the selected backend"]

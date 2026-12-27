@@ -53,8 +53,7 @@ struct Cli {
 // Keep the parser present on CPU-only builds for an actionable error.
 #[derive(Debug, Clone, Copy, Default, clap::Args)]
 struct Acceleration {
-    /// Explicit GPU backend for this encode (hip or cuda). AC-3 requires --eac3 --joc.
-    #[arg(long, value_name="BACKEND", value_parser=parse_backend)]
+    #[arg(long, value_name = "BACKEND", value_parser = parse_backend, help = gpu_help())]
     gpu: Option<Backend>,
     /// Compare intermediate GPU results with the CPU (slow).
     #[arg(long, requires = "gpu")]
@@ -69,18 +68,44 @@ enum Backend {
     Cuda,
 }
 
-fn parse_backend(name: &str) -> Result<Backend, String> {
-    match name {
-        #[cfg(feature = "hip")]
-        "hip" => Ok(Backend::Hip),
-        #[cfg(not(feature = "hip"))]
-        "hip" => Err("HIP was not compiled in. Rebuild hz-cli with --features hip".into()),
-        #[cfg(feature = "cuda")]
-        "cuda" => Ok(Backend::Cuda),
-        #[cfg(not(feature = "cuda"))]
-        "cuda" => Err("CUDA was not compiled in. Rebuild hz-cli with --features cuda".into()),
-        _ => Err(format!("unknown GPU backend '{name}' (choose hip or cuda)")),
+/// The backends of this build, by the names `--gpu` takes: the only ones the
+/// help and the errors offer.
+const BACKENDS: &[(&str, Backend)] = &[
+    #[cfg(feature = "hip")]
+    ("hip", Backend::Hip),
+    #[cfg(feature = "cuda")]
+    ("cuda", Backend::Cuda),
+];
+
+/// What this build has, in words.
+fn compiled() -> String {
+    if BACKENDS.is_empty() {
+        return "no GPU backend".into();
     }
+    let names: Vec<_> = BACKENDS.iter().map(|(name, _)| *name).collect();
+    names.join(" or ")
+}
+
+fn gpu_help() -> String {
+    format!(
+        "Explicit GPU backend for this encode; this build has {}. AC-3 requires --eac3 --joc",
+        compiled()
+    )
+}
+
+// `--gpu NAME --help` is how a front end asks for a backend: a name this
+// refuses fails before the help is printed. `docs/gpu.md` promises it.
+fn parse_backend(name: &str) -> Result<Backend, String> {
+    if let Some((_, backend)) = BACKENDS.iter().find(|(known, _)| *known == name) {
+        return Ok(*backend);
+    }
+    let has = compiled();
+    Err(match name {
+        "hip" | "cuda" => format!(
+            "this build has {has}; {name} takes one built with --features {name} (docs/gpu.md)"
+        ),
+        _ => format!("unknown GPU backend; this build has {has}"),
+    })
 }
 
 impl Acceleration {
