@@ -455,10 +455,15 @@ not.
 ### Spare elements
 
 A stream carries sixteen elements, and a master that brings fewer leaves room
-for a source to take an element of its **own** instead of being panned —
-exactly what a plain encode would have written for it, carried bit for bit
-and costing nothing at all. It also makes the stream wider than the original:
-a twelve-element master re-voiced with four sources would ship as sixteen.
+for a source to take an element of its **own** instead of being panned: its
+audio carried bit for bit, and its metadata the master's, stated in the access
+unit the master moved it in like a kept element's
+(`a_source_in_a_spare_element_moves_when_the_master_moves_it`). A payload has
+one ramp for all it states, and it is the longest the kept elements ask for:
+the sources' own ramps count only with `--curves`. As when any element moves
+while another is on its way, that ramp starts again for all of them. A spare
+element also makes the stream wider than the original: a twelve-element master
+re-voiced with four sources would ship as sixteen.
 
 That is not the default. **A re-voiced programme keeps the original's width**:
 the stream carries exactly the elements the master brought, and every source

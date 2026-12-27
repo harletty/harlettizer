@@ -73,9 +73,9 @@ all of them at the same moments. Either way its path is the same.
 | `ac3 --eac3 --joc` | A payload a syncframe, where each object is at its end, as without the option |
 
 So give `--curves` again to `encode` a file or a set that was converted with
-it. Without the option `encode` writes what it always has: each payload has the
-longest ramp asked for, 2047 samples at most, and an object that was to take
-longer arrives early and waits, a staircase again.
+it. Without the option each payload `encode` writes has the longest ramp asked
+for, 2047 samples at most and a source in a spare element not counted, and an
+object that was to take longer arrives early and waits, a staircase again.
 
 An object with a block that gives no position is left as it is by `convert`,
 long ramps and all: there is no path to restate.
