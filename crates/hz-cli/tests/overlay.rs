@@ -267,6 +267,96 @@ fn nothing_the_encode_reads_is_overwritten() {
     }
 }
 
+/// What `HZ_IAMF_TRACE` writes is written while the encode runs, beside its
+/// outputs: none of them may be one of its files, whether or not they, or
+/// the trace's directory, are there yet.
+#[test]
+fn no_output_is_a_file_of_the_trace() {
+    let dir = fixtures::scratch("overlay", "trace");
+    let master = fixtures::master_with(&dir, 4800, OBJECTS);
+    let settings = dir.join("settings.yaml");
+    let trace = dir.join("trace");
+    let run = |overlay: &[&str], out: &Path, extra: &[&str]| {
+        fs::write(&settings, "evolution_key: null\n").unwrap();
+        Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+            .env("HZ_IAMF_TRACE", &trace)
+            .args(["iamf", "--objects"])
+            .args(overlay)
+            .args(extra)
+            .arg("--config")
+            .arg(&settings)
+            .arg(&master)
+            .arg("--out")
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    let overlay = [&["--overlay", "2", "--overlay-cost", "0"], &DECLINED[..]].concat();
+    let out = dir.join("out.iamf");
+
+    // Beside them, it is written as it always was.
+    let list = dir.join("passages.tsv");
+    let apart = ["--overlay-passages", list.to_str().unwrap()];
+    let output = run(&overlay, &out, &apart);
+    assert!(output.status.success(), "{}", said(&output));
+    let last = fs::read_dir(&trace).unwrap().count() - 2;
+    let files = [
+        "element-0.f32",
+        &format!("element-{last}.f32"),
+        "positions.csv",
+    ]
+    .map(|file| trace.join(file));
+    assert!(files.iter().all(|file| file.exists()), "{files:?}");
+
+    for file in &files {
+        for before in [None, Some(&b"what was there"[..])] {
+            for (overlay, flag) in [
+                (&[][..], "--out"),
+                (&overlay, "--out"),
+                (&overlay, "--overlay-report"),
+                (&overlay, "--overlay-passages"),
+            ] {
+                let _ = fs::remove_dir_all(&trace);
+                let _ = fs::remove_file(&out);
+                if let Some(before) = before {
+                    fs::create_dir(&trace).unwrap();
+                    fs::write(file, before).unwrap();
+                }
+                let output = if flag == "--out" {
+                    run(overlay, file, &[])
+                } else {
+                    run(overlay, &out, &[flag, file.to_str().unwrap()])
+                };
+                let said = said(&output);
+                let case = format!("{overlay:?} {flag} {}", file.display());
+                assert!(!output.status.success(), "{case}");
+                assert!(said.contains("the same file"), "{case}: {said}");
+                assert_eq!(fs::read(file).ok().as_deref(), before, "{case}");
+                assert!(!out.exists(), "{case}: the stream was opened");
+            }
+        }
+    }
+
+    // Nor is it written over what the encode reads.
+    let audio = dir.join("m.atmos.audio");
+    let before = fs::read(&audio).unwrap();
+    let _ = fs::remove_dir_all(&trace);
+    fs::create_dir(&trace).unwrap();
+    fs::hard_link(&audio, &files[0]).unwrap();
+    let output = run(&[], &out, &[]);
+    assert!(
+        fs::read(&audio).unwrap() == before,
+        "the input was overwritten"
+    );
+    assert!(
+        said(&output).contains("which this reads"),
+        "{}",
+        said(&output)
+    );
+    assert!(!out.exists(), "the stream was opened");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A programme that ends part way through a block ends its last passage
 /// there: at `--frames`, and at its own end.
 #[test]

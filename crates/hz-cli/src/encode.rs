@@ -522,8 +522,17 @@ impl Session {
 fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     let mut source = Source::open(&config.input, config.mono_prefix.as_deref())?;
     // Creating the output truncates it, and every file of the input is still
-    // to be read: refuse one that is the input, before any work is done.
-    hz_io::paths::refuse_inputs(source.files(), &config.out)?;
+    // to be read: refuse one that is the input, before any work is done. Or
+    // that is the settings, which hold a key there may be no other copy of.
+    // Named as a device, there are none: Windows calls its own a file, but
+    // has no path to it.
+    let settings = config
+        .settings
+        .from
+        .iter()
+        .filter(|from| from.canonicalize().is_ok_and(|at| at.is_file()));
+    let read: Vec<_> = source.files().iter().chain(settings).cloned().collect();
+    hz_io::paths::refuse_inputs(&read, &config.out)?;
     if config.cluster.is_some() && config.overlay.is_some() {
         return Err(Error::unsupported(
             &config.input,
@@ -693,10 +702,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     ));
                 }
                 let options = &config.overlaying;
-                // The settings are read too, and hold a key there may be no
-                // other copy of. Named as a device, there are none.
-                let settings = config.settings.from.iter().filter(|from| from.is_file());
-                let read: Vec<_> = source.files().iter().chain(settings).cloned().collect();
                 options.check(&config.input, &read, &config.out)?;
                 let slots = spare_slots(&parts, element_parts, sources, options.spare);
                 let width = element_parts + slots.len();

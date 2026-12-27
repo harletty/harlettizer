@@ -44,7 +44,8 @@
 //! every 256 samples of every unit on the sequence's timeline, and
 //! `element-<n>.f32`, the samples of channel `n` of a pushed frame as coded —
 //! the bed element's channels first, in its layout's order, then one per
-//! object element. A decoder's output is checked against them.
+//! object element. A decoder's output is checked against them. An encode one
+//! of whose outputs would be one of these files is refused.
 //!
 //! # What does not survive
 //!
@@ -196,30 +197,57 @@ struct Trace {
 }
 
 impl Trace {
-    /// A trace into `$HZ_IAMF_TRACE`, if it is set: one sample file for each
-    /// of `channels`.
-    fn open(channels: usize) -> Result<Option<Self>> {
-        let Some(dir) = std::env::var_os("HZ_IAMF_TRACE") else {
-            return Ok(None);
-        };
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-        let file = |name: String| {
-            let at = dir.join(name);
-            std::fs::File::create(&at)
+    /// Where a trace goes: `$HZ_IAMF_TRACE`, if it is set.
+    fn wanted() -> Option<std::path::PathBuf> {
+        std::env::var_os("HZ_IAMF_TRACE").map(Into::into)
+    }
+
+    /// The files of a trace into `dir`: the positions, and the samples of
+    /// each of `channels`.
+    fn files(
+        dir: &std::path::Path,
+        channels: usize,
+    ) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+        let samples = (0..channels).map(|e| dir.join(format!("element-{e}.f32")));
+        (dir.join("positions.csv"), samples.collect())
+    }
+
+    /// Make `dir`, and refuse a trace there when one of its files is one the
+    /// encode reads, or writes beside it: before any of them is opened. The
+    /// directory comes first, since a name in one that is not there yet is
+    /// compared with nothing.
+    fn check(
+        dir: &std::path::Path,
+        channels: usize,
+        config: &Config,
+        source: &Source,
+    ) -> Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        let (positions, samples) = Self::files(dir, channels);
+        let mut written = config.overlaying.written(&config.out);
+        for file in std::iter::once(positions).chain(samples) {
+            hz_io::paths::refuse_inputs(source.files(), &file)?;
+            written.push(("HZ_IAMF_TRACE", file));
+        }
+        hz_io::paths::refuse_shared(&written)
+    }
+
+    /// A trace into `dir`, which [`Self::check`] made.
+    fn open(dir: std::path::PathBuf, channels: usize) -> Result<Self> {
+        let file = |at: &std::path::PathBuf| {
+            std::fs::File::create(at)
                 .map(std::io::BufWriter::new)
-                .map_err(|e| Error::io(&at, e))
+                .map_err(|e| Error::io(at, e))
         };
-        let mut positions = file("positions.csv".into())?;
+        let (positions, samples) = Self::files(&dir, channels);
+        let mut positions = file(&positions)?;
         writeln!(positions, "unit,offset,element,x,y,z").map_err(|e| Error::io(&dir, e))?;
-        let samples = (0..channels)
-            .map(|e| file(format!("element-{e}.f32")))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(Self {
+        let samples = samples.iter().map(file).collect::<Result<Vec<_>>>()?;
+        Ok(Self {
             dir,
             positions,
             samples,
-        }))
+        })
     }
 
     fn position(&mut self, unit: u64, offset: usize, element: usize, p: [f64; 3]) -> Result<()> {
@@ -2403,6 +2431,10 @@ fn drive(job: Drive<'_>) -> Result<()> {
         Feed::Overlaid(state) => Some(&mut state.overlaid),
         _ => None,
     };
+    let traced = Trace::wanted();
+    if let Some(dir) = &traced {
+        Trace::check(dir, width, config, &source)?;
+    }
     let writer =
         iamf::open_presenting(config, sample_rate, elements.clone(), presentation, overlay)?
             .with_opus_batch(iamf::coding_threads(threads), config.opus_batch);
@@ -2476,7 +2508,7 @@ fn drive(job: Drive<'_>) -> Result<()> {
     let mut raw = Vec::with_capacity(frame * source.channels());
     let mut filling = Filling::new(feed, source, scale, frame, threads);
     let mut account = Account::default();
-    let mut trace = Trace::open(width)?;
+    let mut trace = traced.map(|dir| Trace::open(dir, width)).transpose()?;
     let mut trace_input = Vec::new();
     let mut one = Vec::new();
 
