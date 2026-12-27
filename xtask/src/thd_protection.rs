@@ -13,8 +13,10 @@
 //!
 //! No key is read or needed: the fields are overwritten, never computed.
 
+use crate::thd;
 use hz_core::{Error, Result};
 use hz_meta::emdf::PROTECTION_BYTE;
+use hz_mlp::protection::FRAME_HEADER_BYTES;
 use hz_mlp::reader;
 use std::path::PathBuf;
 
@@ -79,20 +81,25 @@ fn overwrite(stream: &mut [u8]) -> std::result::Result<Summary, String> {
         if let Some(sync) = &unit.major_sync {
             evolution = sync.flags & (1 << 12) != 0;
         }
+        let faults = thd::faults(&unit);
+        if !faults.is_empty() {
+            return Err(format!(
+                "access unit {index} at byte {at} is already damaged: {}",
+                faults.join(", ")
+            ));
+        }
         if let Some(extra) = &unit.evolution {
-            if !(extra.frame_ok && extra.parity_ok && extra.check_nibble_ok) {
-                return Err(format!(
-                    "access unit {index} at byte {at}: its extra data is already damaged"
-                ));
-            }
             let start = at + unit.bytes - unit.extra_data;
             let block = &mut stream[start..start + extra.bytes];
             // The secondary field follows the primary with nothing between.
             let bits = (extra.protection.0 + extra.protection.1) as usize;
-            let parity_at = extra.bytes - 1;
-            if extra.protection_at + bits > parity_at * 8 {
+            // The reader does not hold the frame to the length it declares.
+            let frame_end = FRAME_HEADER_BYTES + extra.declared_bytes;
+            if frame_end >= extra.bytes || extra.protection_at + bits > frame_end * 8 {
                 return Err(format!(
-                    "access unit {index} at byte {at}: its Evolution frame overruns its block"
+                    "access unit {index} at byte {at}: its Evolution frame does not fit the {} \
+                     bytes it declares, in a block of {}",
+                    extra.declared_bytes, extra.bytes
                 ));
             }
             if bits > 0 {
@@ -100,10 +107,7 @@ fn overwrite(stream: &mut [u8]) -> std::result::Result<Summary, String> {
                 for bit in (extra.protection_at..extra.protection_at + bits).step_by(8) {
                     folded |= put_byte(block, bit, PROTECTION_BYTE);
                 }
-                // The writer's fold, over all but the length word and itself.
-                block[parity_at] = block[2..parity_at]
-                    .iter()
-                    .fold(0xa9, |parity, byte| parity ^ byte);
+                restate_parity(block);
                 summary.fields += 1;
                 summary.changed += usize::from(folded != 0);
             }
@@ -112,6 +116,14 @@ fn overwrite(stream: &mut [u8]) -> std::result::Result<Summary, String> {
         summary.units += 1;
     }
     Ok(summary)
+}
+
+/// Fold a block's parity byte again, as its writer does: over everything but
+/// the length word and itself.
+fn restate_parity(block: &mut [u8]) {
+    if let [_, _, body @ .., parity] = block {
+        *parity = body.iter().fold(0xa9, |parity, byte| parity ^ byte);
+    }
 }
 
 /// Write eight bits from bit `at` of `bytes`, aligned or not, leaving the bits
@@ -190,20 +202,64 @@ mod tests {
         assert!(stream == unsigned);
     }
 
-    /// Damage that was there before is refused rather than carried into the
-    /// comparison, and so is a stream that stops inside an access unit.
-    #[test]
-    fn a_stream_that_does_not_read_cleanly_is_refused() {
-        let stream = encode(None);
+    /// The first two access units of an unsigned stream: one with a major sync
+    /// and an Evolution frame, one with neither.
+    fn two_units() -> (Vec<u8>, reader::AccessUnit) {
+        let mut stream = encode(None);
         let first = reader::access_unit(&stream, 0, false).unwrap();
-        assert!(first.evolution.is_some());
+        let second =
+            reader::access_unit(&stream[first.bytes..], first.directory.len(), true).unwrap();
+        assert!(first.major_sync.is_some() && first.evolution.is_some());
+        assert!(second.major_sync.is_none() && second.evolution.is_none());
+        stream.truncate(first.bytes + second.bytes);
+        assert_eq!(overwrite(&mut stream).unwrap().units, 2);
+        (stream, first)
+    }
 
-        let mut damaged = stream.clone();
-        damaged[first.bytes - 1] ^= 1;
-        assert!(overwrite(&mut damaged).unwrap_err().contains("damaged"));
+    /// Damage that was there before is refused rather than carried into the
+    /// comparison, wherever it is: any one bit of either unit.
+    #[test]
+    fn a_stream_with_any_bit_flipped_is_refused() {
+        let (mut stream, _) = two_units();
+        for bit in 0..stream.len() * 8 {
+            stream[bit / 8] ^= 0x80 >> (bit % 8);
+            assert!(overwrite(&mut stream).is_err(), "bit {bit} went through");
+            stream[bit / 8] ^= 0x80 >> (bit % 8);
+        }
+    }
 
-        let mut cut = stream[..stream.len() - 2].to_vec();
-        assert!(overwrite(&mut cut).is_err());
+    #[test]
+    fn a_stream_that_stops_inside_a_unit_is_refused() {
+        let (mut stream, _) = two_units();
+        stream.truncate(stream.len() - 2);
+        assert!(overwrite(&mut stream).is_err());
+    }
+
+    /// A frame that needs more room than it declares, or declares more than
+    /// its block has, is refused though every check in the unit verifies.
+    #[test]
+    fn a_frame_that_does_not_fit_its_declared_length_is_refused() {
+        let (stream, first) = two_units();
+        let extra = first.evolution.as_ref().unwrap();
+        let start = first.bytes - first.extra_data;
+        let field_end = (extra.protection_at + 8).div_ceil(8) - FRAME_HEADER_BYTES;
+        let room = extra.bytes - 1 - FRAME_HEADER_BYTES;
+        for (declared, fits) in [
+            (field_end - 1, false),
+            (field_end, true),
+            (room, true),
+            (room + 1, false),
+            (extra.declared_bytes + 32, false),
+        ] {
+            let mut stream = stream.clone();
+            let block = &mut stream[start..start + extra.bytes];
+            block[2..4].copy_from_slice(&(declared as u16).to_be_bytes());
+            restate_parity(block);
+            let unit = reader::access_unit(&stream, 0, false).unwrap();
+            assert_eq!(unit.evolution.as_ref().unwrap().declared_bytes, declared);
+            assert_eq!(thd::faults(&unit), Vec::<String>::new());
+            assert_eq!(overwrite(&mut stream).is_ok(), fits, "{declared} bytes");
+        }
     }
 
     #[test]

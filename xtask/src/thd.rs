@@ -105,26 +105,12 @@ pub fn run(options: Options) -> Result<()> {
                 drc_due[which] = Some((0, 1u64 << entry.drc_time_update));
             }
         }
-        if !unit.parity_nibble_ok {
-            bad.push(format!("unit {count}: access unit parity"));
-        }
-        if let Some(sync) = &unit.major_sync
-            && !sync.checksum_ok
-        {
-            bad.push(format!("unit {count}: major sync checksum"));
-        }
+        bad.extend(
+            faults(&unit)
+                .into_iter()
+                .map(|fault| format!("unit {count}: {fault}")),
+        );
         if let Some(extra) = &unit.evolution {
-            if !extra.check_nibble_ok {
-                bad.push(format!("unit {count}: extra data check nibble"));
-            }
-            if !extra.parity_ok {
-                bad.push(format!("unit {count}: extra data parity"));
-            }
-            if !extra.frame_ok {
-                bad.push(format!(
-                    "unit {count}: extra data evolution frame unreadable"
-                ));
-            }
             if extra.frame_ok && !extra.protection_bytes.is_empty() {
                 protected += 1;
             }
@@ -138,20 +124,6 @@ pub fn run(options: Options) -> Result<()> {
                 }
             }
         }
-        for (index, substream) in unit.substreams.iter().enumerate() {
-            if !substream.parity_ok {
-                bad.push(format!("unit {count}: substream {index} parity"));
-            }
-            if !substream.checksum_ok {
-                bad.push(format!("unit {count}: substream {index} checksum"));
-            }
-            if let Some(restart) = &substream.restart
-                && !restart.checksum_ok
-            {
-                bad.push(format!("unit {count}: substream {index} restart checksum"));
-            }
-        }
-
         at += unit.bytes;
         count += 1;
     }
@@ -208,6 +180,45 @@ pub fn run(options: Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Every check a unit carries that does not verify. The reader reports them
+/// and reads on, so a unit that parses is not yet one that arrived whole.
+pub fn faults(unit: &reader::AccessUnit) -> Vec<String> {
+    let mut faults = Vec::new();
+    if !unit.parity_nibble_ok {
+        faults.push("access unit parity".to_string());
+    }
+    if let Some(sync) = &unit.major_sync
+        && !sync.checksum_ok
+    {
+        faults.push("major sync checksum".to_string());
+    }
+    if let Some(extra) = &unit.evolution {
+        if !extra.check_nibble_ok {
+            faults.push("extra data check nibble".to_string());
+        }
+        if !extra.parity_ok {
+            faults.push("extra data parity".to_string());
+        }
+        if !extra.frame_ok {
+            faults.push("extra data evolution frame unreadable".to_string());
+        }
+    }
+    for (index, substream) in unit.substreams.iter().enumerate() {
+        if !substream.parity_ok {
+            faults.push(format!("substream {index} parity"));
+        }
+        if !substream.checksum_ok {
+            faults.push(format!("substream {index} checksum"));
+        }
+        if let Some(restart) = &substream.restart
+            && !restart.checksum_ok
+        {
+            faults.push(format!("substream {index} restart checksum"));
+        }
+    }
+    faults
 }
 
 /// What the object audio metadata says, in the master format's own frame so
