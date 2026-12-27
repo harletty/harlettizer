@@ -486,30 +486,45 @@ fn a_source_in_a_spare_element_has_its_ramps() {
     }
 }
 
+/// An update whose position a payload states as it is.
+fn on_a_step(sample_pos: u64, x: f64, y: f64, ramp_samples: u32) -> Keyframe {
+    Keyframe {
+        sample_pos,
+        position: Position::from_master([x, y, 0.0]).to_master(),
+        ramp_samples,
+        ..Keyframe::default()
+    }
+}
+
+/// A master to overlay two sources of: fourteen elements beside the low
+/// frequency one, which leaves one spare, all still but the `last`; then the
+/// source `behind`, which is panned, and the one in `front`, which takes the
+/// spare element when it may.
+fn revoiced(
+    last: Vec<Keyframe>,
+    behind: Vec<Keyframe>,
+    front: Vec<Keyframe>,
+) -> Vec<Vec<Keyframe>> {
+    let mut objects: Vec<_> = (0..13)
+        .map(|k| vec![on_a_step(0, k as f64 * 4.0 / 31.0 - 1.0, 1.0, 0)])
+        .collect();
+    objects.extend([last, behind, front]);
+    objects
+}
+
 /// Without `--curves` too, a source in a spare element is where the master
 /// has it from the sample the master moved it at, though it is not the first
 /// of the sources and nothing else moves: not from the next refresh on.
 #[test]
 fn a_source_in_a_spare_element_moves_when_the_master_moves_it() {
     let dir = fixtures::scratch("curves", "spare-moves");
-    let at = |sample_pos: u64, x: f64, y: f64| Keyframe {
-        sample_pos,
-        position: Position::from_master([x, y, 0.0]).to_master(),
-        ..Keyframe::default()
-    };
-    // Fourteen elements kept beside the low frequency one, which leaves one
-    // spare; the source behind is panned, and the one in front takes it.
-    let mut objects: Vec<_> = (0..14)
-        .map(|k| vec![at(0, k as f64 * 4.0 / 31.0 - 1.0, 1.0)])
-        .collect();
-    objects.push(vec![at(0, 1.0, -1.0)]);
     // Jumps, a few samples into a unit and no two of them a refresh apart.
     let moves = 40;
-    objects.push(
-        (0..moves)
-            .map(|k| at(k * 4_013, k as f64 / 31.0 - 0.6, 1.0))
-            .collect(),
-    );
+    let front = (0..moves)
+        .map(|k| on_a_step(k * 4_013, k as f64 / 31.0 - 0.6, 1.0, 0))
+        .collect();
+    let still = |x: f64, y: f64| vec![on_a_step(0, x, y, 0)];
+    let objects = revoiced(still(21.0 / 31.0, 1.0), still(1.0, -1.0), front);
     let input = stated(&dir, &objects);
     let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
     let stream = written(&dir, &input, "encode", &how);
@@ -523,6 +538,100 @@ fn a_source_in_a_spare_element_moves_when_the_master_moves_it() {
     let after = SAMPLES - (moves as usize - 1) * 4_013;
     let said = payloads(&stream).len();
     assert_eq!(said, moves as usize + after / 40 / 128);
+}
+
+/// What an overlay states takes effect at the sample the master moved it at,
+/// whatever a source it pans, and does not state, does in the same unit.
+#[test]
+fn a_panned_source_does_not_move_when_a_payload_takes_effect() {
+    let dir = fixtures::scratch("curves", "panned-moves");
+    // One move every 4 000 samples, so many samples into its unit.
+    let moving = |into: u64, y: f64| -> Vec<Keyframe> {
+        let moves = (1..40).map(|k| on_a_step(k * 4_000 + into, k as f64 / 31.0 - 0.6, y, 0));
+        std::iter::once(on_a_step(0, -1.0, y, 0))
+            .chain(moves)
+            .collect()
+    };
+    let still = |x: f64, y: f64| vec![on_a_step(0, x, y, 0)];
+    // The source in the spare element moves; and, where there is none, the
+    // last of those kept does and both of the sources are panned.
+    let spare = revoiced(still(21.0 / 31.0, 1.0), moving(5, -1.0), moving(30, 1.0));
+    let none = revoiced(moving(30, 1.0), moving(5, -1.0), moving(5, 0.5));
+    for (name, objects, option, first, seen) in [
+        ("spare", spare, "--overlay-spare", 14, [13, 15]),
+        ("none", none, "", 13, [12, 13]),
+    ] {
+        let input = stated(&dir, &objects);
+        let how = format!("--fast --overlay 2 {option} {UNGUARDED}");
+        let stream = written(&dir, &input, "encode", &how);
+        let played = played_from(&stream, true, first);
+        let out = furthest(&seen.map(|object| objects[object].clone()), &played);
+        assert!(out < 1e-6, "{name}: {out} steps out");
+    }
+}
+
+/// Without `--curves` too, a source in a spare element takes the time the
+/// master gives it to arrive. A payload has one ramp for all it states, so an
+/// element kept that jumps meanwhile arrives when the source does; and one
+/// that jumps when the source has arrived jumps.
+#[test]
+fn a_source_in_a_spare_element_ramps_without_curves() {
+    let dir = fixtures::scratch("curves", "spare-ramps");
+    let moving = |into: u64, y: f64, ramp: u32| -> Vec<Keyframe> {
+        let moves = (1..40).map(|k| on_a_step(k * 4_000 + into, k as f64 / 31.0 - 0.6, y, ramp));
+        std::iter::once(on_a_step(0, -1.0, y, 0))
+            .chain(moves)
+            .collect()
+    };
+    let still = || vec![on_a_step(0, 1.0, -1.0, 0)];
+    // The ramp the source asks for and the one a payload can state of it, how
+    // long after the source starts the kept element jumps, and the ramp that
+    // gives the jump.
+    for (asked, said, later, slides) in [
+        (1_500, 1_500, 0, 1_500),
+        (1_500, 1_500, 700, 800),
+        (1_500, 1_500, 1_500, 0),
+        (1_500, 1_500, 2_500, 0),
+        (3_000, 2_047, 2_500, 0),
+    ] {
+        let source = 30;
+        let objects = revoiced(
+            moving(source + later, 0.5, 0),
+            still(),
+            moving(source, 1.0, asked),
+        );
+        let input = stated(&dir, &objects);
+        let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
+        let stream = written(&dir, &input, "encode", &how);
+        let played = played_from(&stream, true, 14);
+        let want = [
+            moving(source + later, 0.5, slides),
+            moving(source, 1.0, said),
+        ];
+        let out = furthest(&want, &played);
+        assert!(out < 1e-6, "asked {asked}, {later} later: {out} steps out");
+    }
+}
+
+/// A source in a spare element that is never moved asks no time of the others,
+/// though its updates ask for ramps to where it is already.
+#[test]
+fn a_source_that_stands_still_slows_nothing_down() {
+    let dir = fixtures::scratch("curves", "spare-still");
+    let [without, with] = [0, 1_500].map(|ramp| {
+        let last = (0..40)
+            .map(|k| on_a_step(k * 4_000, k as f64 / 31.0 - 0.6, 0.5, 0))
+            .collect();
+        // The kept element's jumps fall in the ramps, the first one's too.
+        let front = (0..40)
+            .map(|k| on_a_step((k * 4_000u64).saturating_sub(300), 0.0, 1.0, ramp))
+            .collect();
+        let objects = revoiced(last, vec![on_a_step(0, 1.0, -1.0, 0)], front);
+        let input = stated(&dir, &objects);
+        let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
+        written(&dir, &input, "encode", &how)
+    });
+    assert!(with == without, "a ramp to where a source is was stated");
 }
 
 /// A clustering reads where an object is sent as a block ends, so one that
