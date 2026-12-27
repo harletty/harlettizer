@@ -35,12 +35,25 @@ const DECLINED: [&str; 10] = [
 ];
 
 fn run(command: &[&str], master: &Path, out: &Path, extra: &[&str]) -> Output {
+    // Settings that set nothing, whatever this machine has.
+    let settings = master.with_file_name("settings.yaml");
+    fs::write(&settings, "evolution_key: null\n").unwrap();
+    run_with(&settings, command, master, out, extra)
+}
+
+fn run_with(
+    settings: &Path,
+    command: &[&str],
+    master: &Path,
+    out: &Path,
+    extra: &[&str],
+) -> Output {
     Command::new(env!("CARGO_BIN_EXE_harlettizer"))
         .args(command)
         .args(["--overlay", "2"])
         .args(extra)
         .arg("--config")
-        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .arg(settings)
         .arg(master)
         .arg("--out")
         .arg(out)
@@ -105,6 +118,29 @@ fn outputs_that_are_one_file_are_refused_before_any_is_opened() {
             ],
             &other,
         );
+        // Two names for a file yet to be made are one on a volume that does
+        // not tell their case apart, which nothing says beforehand.
+        let shouted = dir.join(stream.to_uppercase());
+        for flag in ["--overlay-passages", "--overlay-report"] {
+            for path in [&out, &other] {
+                let _ = fs::remove_file(path);
+            }
+            let output = run(command, &master, &out, &[flag, shouted.to_str().unwrap()]);
+            assert!(said(&output).contains("the same file"), "{name} {flag}");
+            assert!(!out.exists() && !shouted.exists(), "{name} {flag}");
+        }
+
+        // A second name of its own, for a file that is there.
+        fs::write(&out, "what was there").unwrap();
+        let hard = dir.join("hard.tsv");
+        fs::hard_link(&out, &hard).unwrap();
+        for flag in ["--overlay-passages", "--overlay-report"] {
+            let output = run(command, &master, &out, &[flag, hard.to_str().unwrap()]);
+            assert!(said(&output).contains("the same file"), "{name} {flag}");
+            assert_eq!(fs::read(&out).unwrap(), b"what was there");
+        }
+        fs::remove_file(&hard).unwrap();
+
         #[cfg(unix)]
         {
             // Through a link to a file that may not be there yet.
@@ -112,28 +148,68 @@ fn outputs_that_are_one_file_are_refused_before_any_is_opened() {
             std::os::unix::fs::symlink(stream, &link).unwrap();
             refused(&[("--overlay-passages", &link)], &out);
 
-            // And under a second name of its own.
-            let _ = fs::remove_file(&out);
-            fs::write(&out, "what was there").unwrap();
-            let hard = dir.join("hard.tsv");
-            fs::hard_link(&out, &hard).unwrap();
-            let output = run(
-                command,
-                &master,
-                &out,
-                &["--overlay-passages", hard.to_str().unwrap()],
-            );
-            assert!(said(&output).contains("the same file"), "{name}");
-            assert_eq!(fs::read(&out).unwrap(), b"what was there");
-            fs::remove_file(&hard).unwrap();
-
-            // A device keeps nothing to overwrite.
+            // A device keeps nothing to overwrite, the settings' own included.
             let mut args = DECLINED.to_vec();
             args.extend(["--overlay-cost", "0"]);
             args.extend(["--overlay-passages", "/dev/null"]);
             args.extend(["--overlay-report", "/dev/null"]);
-            let output = run(command, &master, &out, &args);
+            let output = run_with(Path::new("/dev/null"), command, &master, &out, &args);
             assert!(output.status.success(), "{name}: {}", said(&output));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Neither the list nor the block report is written over anything the encode
+/// reads — the master's config, metadata and audio, and the settings — under
+/// its own name or another, and no output is opened before that is known.
+#[test]
+fn nothing_the_encode_reads_is_overwritten() {
+    for (name, command, stream) in COMMANDS {
+        let dir = fixtures::scratch("overlay", &format!("inputs-{name}"));
+        let master = fixtures::master_with(&dir, 4800, OBJECTS);
+        let settings = dir.join("settings.yaml");
+        fs::write(&settings, "evolution_key: null\n").unwrap();
+        let mut inputs = vec![
+            master.clone(),
+            dir.join("m.atmos.metadata"),
+            dir.join("m.atmos.audio"),
+        ];
+        // Only `encode` signs what it writes, and so reads them.
+        if name == "encode" {
+            inputs.push(settings.clone());
+        }
+        let out = dir.join(stream);
+        for input in &inputs {
+            let before = fs::read(input).unwrap();
+            let hard = dir.join("hard.tsv");
+            fs::hard_link(input, &hard).unwrap();
+            let mut names = vec![input.clone(), hard.clone()];
+            #[cfg(unix)]
+            {
+                let link = dir.join("link.tsv");
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(input, &link).unwrap();
+                names.push(link);
+            }
+            for path in &names {
+                for flag in ["--overlay-passages", "--overlay-report"] {
+                    let output = run_with(
+                        &settings,
+                        command,
+                        &master,
+                        &out,
+                        &[flag, path.to_str().unwrap()],
+                    );
+                    let said = said(&output);
+                    let case = format!("{name} {flag} {}", path.display());
+                    assert!(fs::read(input).unwrap() == before, "{case}: overwritten");
+                    assert!(!output.status.success(), "{case}");
+                    assert!(said.contains("which this reads"), "{case}: {said}");
+                    assert!(!out.exists(), "{case}: the stream was opened");
+                }
+            }
+            fs::remove_file(&hard).unwrap();
         }
         fs::remove_dir_all(dir).unwrap();
     }

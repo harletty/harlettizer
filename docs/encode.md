@@ -349,8 +349,10 @@ bound that is declined is not measured, and `--overlay-wobble` has no
 passages: it is judged on the movement over the programme.
 
 The list is a file of its own: the encode does not start if it is the stream's
-or `--overlay-report`'s, however the path is spelt. A list that cannot be
-written fails the encode, and a refusal is said all the same.
+or `--overlay-report`'s, or one the encode reads, however the path is spelt.
+Two new names that differ by case alone count as one, as they are on some
+volumes. A list that cannot be written fails the encode, and a refusal is said
+all the same.
 
 It changes nothing about the refusal. A caller that would rather keep the
 stream and say where to listen takes the refusal for a warning, and reads this.

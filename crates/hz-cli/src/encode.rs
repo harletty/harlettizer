@@ -693,7 +693,11 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                     ));
                 }
                 let options = &config.overlaying;
-                options.check(&config.input, &config.out)?;
+                // The settings are read too, and hold a key there may be no
+                // other copy of. Named as a device, there are none.
+                let settings = config.settings.from.iter().filter(|from| from.is_file());
+                let read: Vec<_> = source.files().iter().chain(settings).cloned().collect();
+                options.check(&config.input, &read, &config.out)?;
                 let slots = spare_slots(&parts, element_parts, sources, options.spare);
                 let width = element_parts + slots.len();
                 let channels = (0..element_parts)

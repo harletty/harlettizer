@@ -20,6 +20,7 @@ use hz_cluster::Clustering;
 use hz_cluster::mix::Limiter;
 use hz_cluster::scene::Scene;
 use hz_core::{Error, Result};
+use hz_io::paths::{aliases, refuse_inputs};
 use hz_render::Keyframe;
 use hz_render::Mode;
 use std::path::{Path, PathBuf};
@@ -199,8 +200,10 @@ impl Options {
     ///
     /// Nor may two of what the encode writes — the stream at `out`, the block
     /// report and the list of passages — be one file: the list is written
-    /// last, over a stream that took hours.
-    pub fn check(&self, input: &Path, out: &Path) -> Result<()> {
+    /// last, over a stream that took hours. And neither of the last two may
+    /// be one of `read`, every file the encode reads, the stream being
+    /// checked against them as any command's is.
+    pub fn check(&self, input: &Path, read: &[PathBuf], out: &Path) -> Result<()> {
         if self.beds_asked < 0.0 {
             return Err(Error::unsupported(
                 input,
@@ -211,6 +214,9 @@ impl Options {
                 ),
             ));
         }
+        for path in [&self.report, &self.passages].into_iter().flatten() {
+            refuse_inputs(read, path)?;
+        }
         let written = [
             ("--out", Some(out)),
             ("--overlay-report", self.report.as_deref()),
@@ -219,7 +225,7 @@ impl Options {
         for (index, (flag, path)) in written.iter().enumerate() {
             for (other, beside) in &written[..index] {
                 if let (Some(path), Some(beside)) = (path, beside)
-                    && one_file(path, beside)
+                    && one_file(path, beside)?
                 {
                     return Err(Error::unsupported(
                         *path,
@@ -237,34 +243,19 @@ impl Options {
 /// Whether writing to `a` and to `b` would write to one file, whether or not
 /// it is there yet. Something that is there and keeps nothing — `/dev/null`,
 /// a pipe — is not a file to overwrite.
-fn one_file(a: &Path, b: &Path) -> bool {
+///
+/// Two new names in one directory that differ by case alone are taken for
+/// one: they are on a volume that does not tell case apart, any system mounts
+/// such volumes, and nothing says so before a file is made. Nobody is known
+/// to want a stream and its list told apart by that. Files that are there are
+/// compared as the files they are.
+fn one_file(a: &Path, b: &Path) -> Result<bool> {
     let (a, b) = (destination(a), destination(b));
-    match (std::fs::metadata(&a), std::fs::metadata(&b)) {
-        (Ok(there), Ok(beside)) => there.is_file() && (a == b || linked(&there, &beside)),
-        (Err(_), Err(_)) => {
-            // Neither is there to be compared. These systems do not tell
-            // two names that differ by case apart, as a rule.
-            if cfg!(any(windows, target_os = "macos")) {
-                a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-            } else {
-                a == b
-            }
-        }
-        _ => false,
+    if a.exists() && b.exists() {
+        return Ok(a.is_file() && aliases(&a, &b)?);
     }
-}
-
-/// Whether two files that are there are one, under two names.
-#[cfg(unix)]
-fn linked(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-/// The standard library does not say, elsewhere.
-#[cfg(not(unix))]
-fn linked(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    false
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    Ok(!a.exists() && !b.exists() && a.parent() == b.parent() && name(&a) == name(&b))
 }
 
 /// The file that creating `path` would write to: through its links, the last

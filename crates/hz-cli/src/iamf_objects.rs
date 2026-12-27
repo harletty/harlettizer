@@ -910,7 +910,7 @@ fn run_overlay(
             ),
         ));
     }
-    options.check(path, &config.out)?;
+    options.check(path, source.files(), &config.out)?;
 
     // The bed element, from the kept bed channels; a source is never a bed.
     let (bed, left) = plan_bed(&parts[..kept]);
