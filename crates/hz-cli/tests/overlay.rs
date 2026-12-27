@@ -160,6 +160,53 @@ fn outputs_that_are_one_file_are_refused_before_any_is_opened() {
     }
 }
 
+/// One directory under two paths no link explains — a bind mount here, the
+/// case of a directory's name on a volume that does not tell it — is one
+/// directory: two new names in it are compared as in any other.
+///
+/// The mount is in a namespace of the test's own, which takes no privilege
+/// but which a system may refuse: the test then says so and passes.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_directory_under_two_paths_is_one_directory() {
+    for (name, command, stream) in COMMANDS {
+        let dir = fixtures::scratch("overlay", &format!("two-paths-{name}"));
+        let master = fixtures::master_with(&dir, 4800, OBJECTS);
+        let (here, there) = (dir.join("here"), dir.join("there"));
+        fs::create_dir(&here).unwrap();
+        fs::create_dir(&there).unwrap();
+        let mounted = |then: &[&str]| {
+            Command::new("unshare")
+                .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+                .arg("mount --bind \"$1\" \"$2\" || exit 99; shift 2; exec \"$@\"")
+                .arg("sh")
+                .args([&here, &there])
+                .args(then)
+                .output()
+        };
+        if !mounted(&["true"]).is_ok_and(|output| output.status.success()) {
+            eprintln!("no mount namespace to be had: not tested");
+            return;
+        }
+        let out = here.join(stream);
+        for beside in [stream.to_string(), stream.to_uppercase()] {
+            for flag in ["--overlay-passages", "--overlay-report"] {
+                let mut args = vec![env!("CARGO_BIN_EXE_harlettizer")];
+                args.extend(command);
+                args.extend(["--config", "/dev/null", "--overlay", "2", flag]);
+                let beside = there.join(&beside);
+                args.extend([&beside, &master].map(|path| path.to_str().unwrap()));
+                args.extend(["--out", out.to_str().unwrap()]);
+                let output = mounted(&args).unwrap();
+                let said = said(&output);
+                assert!(said.contains("the same file"), "{name} {flag}: {said}");
+                assert_eq!(fs::read_dir(&here).unwrap().count(), 0, "{name} {flag}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// Neither the list nor the block report is written over anything the encode
 /// reads — the master's config, metadata and audio, and the settings — under
 /// its own name or another, and no output is opened before that is known.

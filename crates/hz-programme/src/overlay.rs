@@ -254,8 +254,18 @@ fn one_file(a: &Path, b: &Path) -> Result<bool> {
     if a.exists() && b.exists() {
         return Ok(a.is_file() && aliases(&a, &b)?);
     }
+    if a.exists() || b.exists() {
+        return Ok(false);
+    }
+    // The directory is there, or nothing is written: the file it is, since
+    // its own name may be spelt two ways too.
     let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    Ok(!a.exists() && !b.exists() && a.parent() == b.parent() && name(&a) == name(&b))
+    Ok(match (a.parent(), b.parent()) {
+        (Some(dir), Some(beside)) if dir.exists() && beside.exists() => {
+            name(&a) == name(&b) && aliases(dir, beside)?
+        }
+        _ => false,
+    })
 }
 
 /// The file that creating `path` would write to: through its links, the last
