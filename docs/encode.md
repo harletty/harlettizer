@@ -333,8 +333,8 @@ stretch. `--overlay-passages <PATH>` writes all of them, a line each, in the
 order they began, whether or not the encode is refused:
 
 ```text
-bound  source  from      to        past   worst   at        limit
-drift  4       5084.613  5088.907  3.413  47.120  5086.213  30
+bound  source  from         to           past      worst              at           limit
+drift  4       5084.613333  5088.906667  3.413333  47.12041530822718  5086.213333  30
 ```
 
 The columns are separated by tabs. `source` counts from one among the sources,
@@ -342,8 +342,8 @@ and is `-` for the level, which is measured on all of them at once. `from`,
 `to` and `at`, where it was worst, are seconds of the programme, and `past` is
 how much of the stretch was past the bound: stretches less than a second apart
 are one passage, and none ends later than the programme. Sources past a bound
-at the same time have a line each. `worst` and `limit` are in the bound's own
-unit. A source
+at the same time have a line each. Times are to the microsecond, finer than a
+sample. `worst` and `limit` are in the bound's own unit, in full. A source
 with no element to carry it is `stranded`, with no measure and no limit. A
 bound that is declined is not measured, and `--overlay-wobble` has no
 passages: it is judged on the movement over the programme.

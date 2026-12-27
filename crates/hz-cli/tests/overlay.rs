@@ -287,15 +287,61 @@ fn a_passage_ends_no_later_than_the_programme() {
                 .iter()
                 .map(|line| line[3].parse::<f64>().unwrap())
                 .fold(0.0, f64::max);
-            assert!((last - end).abs() < 6e-4, "{name}: to {last}, not {end}");
+            assert!((last - end).abs() < 1e-6, "{name}: to {last}, not {end}");
             for line in &lines {
                 let [from, to, past, at] =
                     [2, 3, 4, 6].map(|field: usize| line[field].parse::<f64>().unwrap());
-                assert!(past <= to - from + 1.1e-3, "{name}: {line:?}");
+                assert!(past <= to - from + 2e-6, "{name}: {line:?}");
                 assert!(from <= at && at < to, "{name}: {line:?}");
             }
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+/// The list contradicts nothing it is about: a passage of ten samples lasts
+/// ten samples, and what was measured past a bound reads as past it, however
+/// close the two are.
+#[test]
+fn a_passage_reads_as_long_and_as_far_as_it_was() {
+    for (name, command, stream) in COMMANDS {
+        let dir = fixtures::scratch("overlay", &format!("precision-{name}"));
+        let list = dir.join("passages.tsv");
+        let lines = |samples: usize, cost: &str| {
+            let master = fixtures::master_with(&dir, samples, OBJECTS);
+            let mut args = DECLINED.to_vec();
+            args.extend(["--overlay-cost", cost]);
+            args.extend(["--overlay-passages", list.to_str().unwrap()]);
+            run(command, &master, &dir.join(stream), &args);
+            listed(&list)
+        };
+        let ten = lines(10, "0.000001");
+        assert!(!ten.is_empty(), "{name}");
+        for line in &ten {
+            let samples = |field: usize| (line[field].parse::<f64>().unwrap() * 48_000.0).round();
+            assert_eq!(
+                [2, 3, 4].map(samples),
+                [0.0, 10.0, 10.0],
+                "{name}: {line:?}"
+            );
+        }
+
+        // A bound a hair under what was measured, which three decimals would
+        // write as the lesser of the two.
+        let measured = |line: &Vec<String>| line[5].parse::<f64>().unwrap();
+        let (rounded, worst) = lines(4800, "0.000001")
+            .iter()
+            .map(|line| ((measured(line) * 1000.0).round() / 1000.0, measured(line)))
+            .find(|(rounded, worst)| rounded < worst)
+            .expect("a measure that rounds down");
+        let limit = (rounded + worst) / 2.0;
+        let close = lines(4800, &limit.to_string());
+        assert!(close.iter().any(|line| measured(line) == worst), "{name}");
+        for line in &close {
+            assert_eq!(line[7].parse::<f64>().unwrap(), limit, "{name}");
+            assert!(measured(line) > limit, "{name}: {line:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -338,7 +384,10 @@ fn every_source_past_the_cost_is_listed() {
         run(command, &master, &dir.join(stream), &args);
         let lines = listed(&list);
         let told: Vec<_> = lines.iter().map(|line| line[..5].join(" ")).collect();
-        let whole = ["cost 1 0.000 0.100 0.073", "cost 2 0.000 0.100 0.100"];
+        let whole = [
+            "cost 1 0.000000 0.100000 0.073333",
+            "cost 2 0.000000 0.100000 0.100000",
+        ];
         assert_eq!(told, whole, "{name}");
         fs::remove_dir_all(dir).unwrap();
     }

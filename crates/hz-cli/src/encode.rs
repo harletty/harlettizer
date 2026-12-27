@@ -722,6 +722,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                             report: options.report.as_deref(),
                             seconds_a_block: BLOCK_UNITS as f64
                                 * unit_seconds(source.sample_rate()),
+                            passages: options.passages.is_some(),
                         },
                     )?)),
                     ..blank_fold(&config, f64::from(source.sample_rate()), width)?
@@ -3184,6 +3185,7 @@ mod tests {
                         beds_first: Some(hz_cluster::overlay::BEDS_FIRST),
                         report: None,
                         seconds_a_block: BLOCK_UNITS as f64 * unit_seconds(48_000),
+                        passages: true,
                     },
                 )
                 .expect("an overlay"),
@@ -4145,10 +4147,9 @@ mod tests {
         let Shape::Overlaid(overlaid) = &fold.shape else {
             panic!("an overlay")
         };
+        let passages = overlaid.passages.as_ref().expect("asked for").list();
         let of = |bound| {
-            overlaid
-                .passages
-                .list()
+            passages
                 .iter()
                 .filter(move |passage| passage.bound == bound)
         };
@@ -4170,14 +4171,14 @@ mod tests {
             lines.next(),
             Some("bound\tsource\tfrom\tto\tpast\tworst\tat\tlimit")
         );
-        assert_eq!(lines.count(), overlaid.passages.list().len());
+        assert_eq!(lines.count(), passages.len());
         let last = text
             .lines()
             .rfind(|line| line.starts_with("drift"))
             .expect("a drift passage");
         let fields: Vec<&str> = last.split('\t').collect();
-        assert_eq!(fields[1..5], ["1", "1.120", "1.147", "0.027"]);
-        assert_eq!(fields[6..], ["1.120", "30"]);
+        assert_eq!(fields[1..5], ["1", "1.120000", "1.146667", "0.026667"]);
+        assert_eq!(fields[6..], ["1.120000", "30"]);
     }
 
     /// What the drift guard refuses, if anything: the remarks on where a

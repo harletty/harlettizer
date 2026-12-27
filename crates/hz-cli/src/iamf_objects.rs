@@ -1013,6 +1013,7 @@ fn run_overlay(
             // The writer opens both outputs after validating all encoders.
             report: None,
             seconds_a_block: block as f64 / f64::from(sample_rate),
+            passages: options.passages.is_some(),
         },
     )?;
 

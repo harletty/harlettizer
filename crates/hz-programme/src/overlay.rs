@@ -429,6 +429,9 @@ pub struct Setup<'a> {
     pub report: Option<&'a Path>,
     /// How long one block lasts, for the ruler that measures movement.
     pub seconds_a_block: f64,
+    /// Whether to keep every passage past a bound ([`Overlaid::passages`]),
+    /// which costs a little every block and room for as long as it runs.
+    pub passages: bool,
 }
 
 /// One block, as the writer hands it over.
@@ -604,8 +607,11 @@ pub struct Overlaid {
     pub worst_cost: f64,
     pub worst_cost_where: String,
     /// Every passage a source was past a bound in, the shares and the longest
-    /// run above being what they add up to.
-    pub passages: Passages,
+    /// run above being what they add up to; `None` unless asked for
+    /// ([`Setup::passages`]).
+    pub passages: Option<Passages>,
+    /// What each panned source's fold cost in a block, for the passages.
+    fared: Vec<Option<f64>>,
     /// Where the carriers actually put each source, block after block, and
     /// what of that movement nobody asked for — `hz_cluster::motion`. The
     /// sources are static, so all of it is invented.
@@ -685,6 +691,7 @@ impl Overlaid {
             beds_first,
             report,
             seconds_a_block,
+            passages,
         } = setup;
         let width = elements + slots.len();
         debug_assert_eq!(channels.len(), width);
@@ -742,7 +749,8 @@ impl Overlaid {
             worst_level: 0.0,
             worst_cost: 0.0,
             worst_cost_where: String::new(),
-            passages: Passages::new(seconds_a_block),
+            passages: passages.then(|| Passages::new(seconds_a_block)),
+            fared: Vec::new(),
             motion: hz_cluster::motion::Motion::new(hz_cluster::motion::HEARING, seconds_a_block),
             resultants: Vec::new(),
             energies: Vec::new(),
@@ -1025,8 +1033,13 @@ impl Overlaid {
                     }
                     if past && exposed {
                         self.over_drift += 1;
-                        self.passages
-                            .note(Bound::Drift, Some(index), self.reported_blocks, at);
+                        note(
+                            &mut self.passages,
+                            Bound::Drift,
+                            Some(index),
+                            self.reported_blocks,
+                            at,
+                        );
                         if self.run[index] == 0 {
                             self.run_from[index] = self.reported_blocks;
                         }
@@ -1066,8 +1079,13 @@ impl Overlaid {
                         // the source back in place, so the run it is in holds.
                         self.run[index] = 0;
                         self.over_stranded += 1;
-                        self.passages
-                            .note(Bound::Stranded, Some(index), self.reported_blocks, 0.0);
+                        note(
+                            &mut self.passages,
+                            Bound::Stranded,
+                            Some(index),
+                            self.reported_blocks,
+                            0.0,
+                        );
                         if self.stranded_run[index] == 0 {
                             self.stranded_from[index] = self.reported_blocks;
                         }
@@ -1092,7 +1110,8 @@ impl Overlaid {
             }
             if exposed && self.bounds.spread > 0.0 && spread.strongest < self.bounds.spread {
                 self.over_spread += 1;
-                self.passages.note(
+                note(
+                    &mut self.passages,
                     Bound::Spread,
                     Some(index),
                     self.reported_blocks,
@@ -1139,8 +1158,17 @@ impl Overlaid {
         self.judged.weights.truncate(judged);
         if !self.carriers.is_empty()
             && !self.panned.is_empty()
-            && let Ok(report) =
+            && let Ok(report) = if self.passages.is_some() {
+                hz_cluster::metric::error_of_each(
+                    &self.panned,
+                    &self.judged,
+                    renderers,
+                    floor,
+                    &mut self.fared,
+                )
+            } else {
                 hz_cluster::metric::error_with(&self.panned, &self.judged, renderers, floor)
+            }
         {
             cost = Some((report.mean, report.worst));
             if report.worst > self.worst_cost {
@@ -1176,10 +1204,15 @@ impl Overlaid {
                 // The metric counts the panned sources alone: back to each
                 // source's own index, past the ones that took an element.
                 let panned = (0..self.sources).filter(|index| !self.slotted[*index]);
-                for (source, fared) in panned.zip(&report.fared) {
+                for (source, fared) in panned.zip(&self.fared) {
                     if let Some(cost) = fared.filter(|cost| *cost > self.bounds.cost) {
-                        self.passages
-                            .note(Bound::Cost, Some(source), self.reported_blocks, cost);
+                        note(
+                            &mut self.passages,
+                            Bound::Cost,
+                            Some(source),
+                            self.reported_blocks,
+                            cost,
+                        );
                     }
                 }
             }
@@ -1199,8 +1232,13 @@ impl Overlaid {
             self.worst_level = self.worst_level.max(strayed);
             if self.bounds.level > 0.0 && strayed > self.bounds.level {
                 self.over_level += 1;
-                self.passages
-                    .note(Bound::Level, None, self.reported_blocks, strayed);
+                note(
+                    &mut self.passages,
+                    Bound::Level,
+                    None,
+                    self.reported_blocks,
+                    strayed,
+                );
             }
         }
         // Where the carriers put the sources, block after block. The sources are
@@ -1632,6 +1670,19 @@ impl Passages {
     }
 }
 
+/// Note a block in the passages, if they are asked for ([`Passages::note`]).
+fn note(
+    passages: &mut Option<Passages>,
+    bound: Bound,
+    source: Option<usize>,
+    block: u64,
+    value: f64,
+) {
+    if let Some(passages) = passages {
+        passages.note(bound, source, block, value);
+    }
+}
+
 /// Write every passage past a bound to `path`, a line each, in the order they
 /// began — `--overlay-passages`.
 ///
@@ -1648,7 +1699,9 @@ impl Passages {
 /// and is `-` where the bound is not one source's; `from`, `to` and `at`,
 /// where it was worst, are seconds of the programme; `past` is how many
 /// seconds of the stretch were past the bound; `worst` and `limit` are in the
-/// bound's own unit.
+/// bound's own unit. The times are to the microsecond, which tells any two
+/// samples apart, and the other two in full: read back, `worst` is past
+/// `limit` as it was here.
 ///
 /// `duration` is how many seconds were encoded: the programme may end part way
 /// through its last block, and a passage that reaches it ends there too.
@@ -1659,7 +1712,7 @@ pub fn write_passages(
     path: &Path,
 ) -> Result<()> {
     let mut text = String::from("bound\tsource\tfrom\tto\tpast\tworst\tat\tlimit\n");
-    for passage in overlaid.passages.list() {
+    for passage in overlaid.passages.iter().flat_map(Passages::list) {
         let source = passage
             .source
             .map_or_else(|| "-".to_string(), |index| (index + 1).to_string());
@@ -1667,7 +1720,7 @@ pub fn write_passages(
         let to = seconds(passage.last + 1);
         let unencoded = (to - duration).max(0.0);
         text.push_str(&format!(
-            "{}\t{source}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
+            "{}\t{source}\t{:.6}\t{:.6}\t{:.6}\t{}\t{:.6}\t{}\n",
             passage.bound.name(),
             seconds(passage.first),
             to - unencoded,
