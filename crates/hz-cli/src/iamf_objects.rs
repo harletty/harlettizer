@@ -2810,6 +2810,13 @@ fn drive(job: Drive<'_>) -> Result<()> {
                 },
                 overlay.block as f64 / f64::from(sample_rate),
             );
+            if let Some(path) = &config.overlaying.passages {
+                overlay::write_passages(
+                    overlaid,
+                    overlay.block as f64 / f64::from(sample_rate),
+                    path,
+                )?;
+            }
             verdict = Err(remarks);
         }
     }

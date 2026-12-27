@@ -185,6 +185,9 @@ pub struct Options {
     pub spare: bool,
     /// Where the block-by-block account goes — see [`Setup::report`].
     pub report: Option<PathBuf>,
+    /// Where the list of the passages past a bound goes — see
+    /// [`write_passages`].
+    pub passages: Option<PathBuf>,
 }
 
 impl Options {
@@ -523,6 +526,9 @@ pub struct Overlaid {
     pub worst_level: f64,
     pub worst_cost: f64,
     pub worst_cost_where: String,
+    /// Every passage a source was past a bound in, the shares and the longest
+    /// run above being what they add up to.
+    pub passages: Passages,
     /// Where the carriers actually put each source, block after block, and
     /// what of that movement nobody asked for — `hz_cluster::motion`. The
     /// sources are static, so all of it is invented.
@@ -659,6 +665,7 @@ impl Overlaid {
             worst_level: 0.0,
             worst_cost: 0.0,
             worst_cost_where: String::new(),
+            passages: Passages::new(seconds_a_block),
             motion: hz_cluster::motion::Motion::new(hz_cluster::motion::HEARING, seconds_a_block),
             resultants: Vec::new(),
             energies: Vec::new(),
@@ -941,6 +948,8 @@ impl Overlaid {
                     }
                     if past && exposed {
                         self.over_drift += 1;
+                        self.passages
+                            .note(Bound::Drift, Some(index), self.reported_blocks, at);
                         if self.run[index] == 0 {
                             self.run_from[index] = self.reported_blocks;
                         }
@@ -980,6 +989,8 @@ impl Overlaid {
                         // the source back in place, so the run it is in holds.
                         self.run[index] = 0;
                         self.over_stranded += 1;
+                        self.passages
+                            .note(Bound::Stranded, Some(index), self.reported_blocks, 0.0);
                         if self.stranded_run[index] == 0 {
                             self.stranded_from[index] = self.reported_blocks;
                         }
@@ -1004,6 +1015,12 @@ impl Overlaid {
             }
             if exposed && self.bounds.spread > 0.0 && spread.strongest < self.bounds.spread {
                 self.over_spread += 1;
+                self.passages.note(
+                    Bound::Spread,
+                    Some(index),
+                    self.reported_blocks,
+                    spread.strongest,
+                );
             }
         }
 
@@ -1077,6 +1094,15 @@ impl Overlaid {
             }
             if self.bounds.cost > 0.0 && report.worst > self.bounds.cost {
                 self.over_cost += 1;
+                // The metric counts the panned sources alone: back to the
+                // source's own index, past the ones that took an element.
+                let source = report.worst_of.and_then(|worst| {
+                    (0..self.sources)
+                        .filter(|index| !self.slotted[*index])
+                        .nth(worst)
+                });
+                self.passages
+                    .note(Bound::Cost, source, self.reported_blocks, report.worst);
             }
             // The level on the *worst* presentation and not the mean of them: a
             // voice that survives 7.1.4 and vanishes in stereo has vanished.
@@ -1094,6 +1120,8 @@ impl Overlaid {
             self.worst_level = self.worst_level.max(strayed);
             if self.bounds.level > 0.0 && strayed > self.bounds.level {
                 self.over_level += 1;
+                self.passages
+                    .note(Bound::Level, None, self.reported_blocks, strayed);
             }
         }
         // Where the carriers put the sources, block after block. The sources are
@@ -1379,6 +1407,178 @@ fn clock(seconds: f64) -> String {
         tenths / 10 % 60,
         tenths % 10
     )
+}
+
+/// A bound that is judged block by block, and so can say where it was
+/// exceeded. [`Bounds::wobble`] is not one: it is judged on windows of
+/// movement, over the programme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// [`Bounds::drift`], in degrees.
+    Drift,
+    /// A source with no element to carry it, which no flag declines and
+    /// which has no measure: it is so or it is not.
+    Stranded,
+    /// [`Bounds::spread`], the fraction the strongest element held.
+    Spread,
+    /// [`Bounds::level`], in decibels.
+    Level,
+    /// [`Bounds::cost`], as a fraction of the source's own gains.
+    Cost,
+}
+
+impl Bound {
+    /// Its name in the list of passages, which is its flag's.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Drift => "drift",
+            Self::Stranded => "stranded",
+            Self::Spread => "spread",
+            Self::Level => "level",
+            Self::Cost => "cost",
+        }
+    }
+
+    /// What it is set to in `bounds`.
+    fn limit(self, bounds: &Bounds) -> f64 {
+        match self {
+            Self::Drift => bounds.drift,
+            Self::Stranded => 0.0,
+            Self::Spread => bounds.spread,
+            Self::Level => bounds.level,
+            Self::Cost => bounds.cost,
+        }
+    }
+
+    /// Whether `value` is further past the bound than `than`: under it for
+    /// the spread, which is a least, and over it for the others.
+    fn worse(self, value: f64, than: f64) -> bool {
+        match self {
+            Self::Spread => value < than,
+            _ => value > than,
+        }
+    }
+}
+
+/// A stretch of the programme in which one source was past one bound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Passage {
+    pub bound: Bound,
+    /// Whose it is, by its index among the sources; `None` for the level,
+    /// which is measured on all of them at once.
+    pub source: Option<usize>,
+    /// Its first block and its last, counted from the programme's first.
+    pub first: u64,
+    pub last: u64,
+    /// How many of its blocks were past the bound: fewer than it spans when
+    /// two stretches a pause apart were joined.
+    pub blocks: u64,
+    /// The furthest past the bound it went, and the block it did in.
+    pub worst: f64,
+    pub worst_at: u64,
+}
+
+/// How long a source has to be back inside a bound, or silent, for what
+/// follows to be another passage, in seconds.
+///
+/// This decides how the list reads and nothing else: the guards count blocks
+/// and runs of their own. A second is a breath between two phrases, and a
+/// listener sent to one hears the other.
+pub const PASSAGE_GAP: f64 = 1.0;
+
+/// Every passage past a bound, in the order they began.
+#[derive(Debug, Clone, Default)]
+pub struct Passages {
+    list: Vec<Passage>,
+    /// The latest passage of each bound and source, by its index in `list`.
+    latest: Vec<usize>,
+    gap: u64,
+}
+
+impl Passages {
+    pub fn new(seconds_a_block: f64) -> Self {
+        Self {
+            gap: (PASSAGE_GAP / seconds_a_block).round() as u64,
+            ..Self::default()
+        }
+    }
+
+    pub fn list(&self) -> &[Passage] {
+        &self.list
+    }
+
+    /// `source` was past `bound` in `block`, by `value`. Blocks come in
+    /// order.
+    fn note(&mut self, bound: Bound, source: Option<usize>, block: u64, value: f64) {
+        let latest = self.latest.iter_mut().find(|at| {
+            let passage = &self.list[**at];
+            passage.bound == bound && passage.source == source
+        });
+        if let Some(at) = &latest {
+            let passage = &mut self.list[**at];
+            if block - passage.last <= self.gap {
+                passage.last = block;
+                passage.blocks += 1;
+                if bound.worse(value, passage.worst) {
+                    passage.worst = value;
+                    passage.worst_at = block;
+                }
+                return;
+            }
+        }
+        let next = self.list.len();
+        match latest {
+            Some(at) => *at = next,
+            None => self.latest.push(next),
+        }
+        self.list.push(Passage {
+            bound,
+            source,
+            first: block,
+            last: block,
+            blocks: 1,
+            worst: value,
+            worst_at: block,
+        });
+    }
+}
+
+/// Write every passage past a bound to `path`, a line each, in the order they
+/// began — `--overlay-passages`.
+///
+/// A share says how much of a programme is past a bound and a refusal names
+/// one stretch; a caller that keeps the stream, or wants to listen to what is
+/// wrong with it, needs all of them. Tab-separated, after a line naming the
+/// columns:
+///
+/// ```text
+/// bound  source  from  to  past  worst  at  limit
+/// ```
+///
+/// `bound` is [`Bound::name`]; `source` counts from one, among the sources,
+/// and is `-` where the bound is not one source's; `from`, `to` and `at`,
+/// where it was worst, are seconds of the programme; `past` is how many
+/// seconds of the stretch were past the bound; `worst` and `limit` are in the
+/// bound's own unit.
+pub fn write_passages(overlaid: &Overlaid, seconds_a_block: f64, path: &Path) -> Result<()> {
+    let mut text = String::from("bound\tsource\tfrom\tto\tpast\tworst\tat\tlimit\n");
+    for passage in overlaid.passages.list() {
+        let source = passage
+            .source
+            .map_or_else(|| "-".to_string(), |index| (index + 1).to_string());
+        let seconds = |block: u64| block as f64 * seconds_a_block;
+        text.push_str(&format!(
+            "{}\t{source}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
+            passage.bound.name(),
+            seconds(passage.first),
+            seconds(passage.last + 1),
+            seconds(passage.blocks),
+            passage.worst,
+            seconds(passage.worst_at),
+            passage.bound.limit(&overlaid.bounds),
+        ));
+    }
+    std::fs::write(path, text).map_err(|e| Error::io(path, e))
 }
 
 /// One thing the guards found, and how seriously.
@@ -1885,6 +2085,39 @@ mod tests {
         assert!((bounds(10.0).masked_under() - 0.1).abs() < 1e-12);
         assert_eq!(bounds(0.0).masked_under(), 0.0);
         assert_eq!(Bounds::default().masking, OVERLAY_MASKING);
+    }
+
+    /// Stretches less than a second apart are one passage and further apart
+    /// two, each source and each bound has its own, and a passage keeps the
+    /// furthest it went: the most of a drift, the least of a spread.
+    #[test]
+    fn passages_are_joined_over_a_breath_and_keep_their_worst() {
+        let mut passages = Passages::new(0.1);
+        for (block, value) in [(10, 31.0), (11, 47.0), (15, 35.0), (25, 33.0)] {
+            passages.note(Bound::Drift, Some(3), block, value);
+        }
+        passages.note(Bound::Spread, Some(3), 25, 0.4);
+        passages.note(Bound::Spread, Some(3), 26, 0.3);
+        passages.note(Bound::Drift, Some(1), 26, 60.0);
+        passages.note(Bound::Drift, Some(3), 36, 32.0);
+        let passage = |bound, source, first, last, blocks, worst, worst_at| Passage {
+            bound,
+            source: Some(source),
+            first,
+            last,
+            blocks,
+            worst,
+            worst_at,
+        };
+        assert_eq!(
+            passages.list(),
+            [
+                passage(Bound::Drift, 3, 10, 25, 4, 47.0, 11),
+                passage(Bound::Spread, 3, 25, 26, 2, 0.3, 26),
+                passage(Bound::Drift, 1, 26, 26, 1, 60.0, 26),
+                passage(Bound::Drift, 3, 36, 36, 1, 32.0, 36),
+            ]
+        );
     }
 
     /// A run is named the way a player shows where it is, so that the

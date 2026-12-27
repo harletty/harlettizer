@@ -769,6 +769,19 @@ struct OverlayArgs {
     /// the stream is.
     #[arg(long, value_name = "PATH")]
     overlay_report: Option<PathBuf>,
+
+    /// Write every passage a source was past a bound in, one a line: which
+    /// bound and which source, from when to when, how far it went, and the
+    /// bound.
+    ///
+    /// A refusal says how much of the programme is wrong and names one
+    /// stretch; this is all of them, for a caller that keeps the stream and
+    /// has to say where to listen. It is written whether or not the encode is
+    /// refused, and refuses nothing itself. A bound that is declined is not
+    /// measured, and movement nobody asked for (`--overlay-wobble`) has no
+    /// passages. See `docs/encode.md`.
+    #[arg(long, value_name = "PATH")]
+    overlay_passages: Option<PathBuf>,
 }
 
 /// What a mix does to the elements it makes: how a block's power is weighed,
@@ -900,6 +913,7 @@ impl OverlayArgs {
             },
             spare: self.overlay_spare,
             report: self.overlay_report,
+            passages: self.overlay_passages,
         }
     }
 }

@@ -326,6 +326,29 @@ listen to what it stopped.
 | `--overlay-cost` | the worst a source's fold may cost, as a fraction of its own gains | 0.5 |
 | `--overlay-masking` | decibels under the block's loudest object past which a source is not judged on drift, spread or stranding | 20 |
 
+### Where it went past a bound
+
+A refusal says how much of the programme is past a bound and names one
+stretch. `--overlay-passages <PATH>` writes all of them, a line each, in the
+order they began, whether or not the encode is refused:
+
+```text
+bound  source  from      to        past   worst   at        limit
+drift  4       5084.613  5088.907  3.413  47.120  5086.213  30
+```
+
+The columns are separated by tabs. `source` counts from one among the sources,
+and is `-` for the level, which is measured on all of them at once. `from`,
+`to` and `at`, where it was worst, are seconds of the programme, and `past` is
+how much of the stretch was past the bound: stretches less than a second apart
+are one passage. `worst` and `limit` are in the bound's own unit. A source
+with no element to carry it is `stranded`, with no measure and no limit. A
+bound that is declined is not measured, and `--overlay-wobble` has no
+passages: it is judged on the movement over the programme.
+
+It changes nothing about the refusal. A caller that would rather keep the
+stream and say where to listen takes the refusal for a warning, and reads this.
+
 ### Why `--overlay-cost` defaults to a half, and what it assumes
 
 A source **at a speaker's place costs exactly nothing** — it lands on that

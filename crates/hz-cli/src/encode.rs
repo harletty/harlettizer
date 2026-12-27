@@ -1794,6 +1794,13 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             },
             BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
         );
+        if let Some(path) = &config.overlaying.passages {
+            overlay::write_passages(
+                overlaid,
+                BLOCK_UNITS as f64 * unit_seconds(source.sample_rate()),
+                path,
+            )?;
+        }
         overlay::verdict(&remarks, &config.out)?;
     }
     if config.strict_presentations && !refused_folds.is_empty() {
@@ -4060,6 +4067,54 @@ mod tests {
                 last: 2
             })
         );
+    }
+
+    /// The passages say what the guards counted, block for block, whose it
+    /// was and how far it went, and are written in the programme's seconds.
+    #[test]
+    fn every_passage_past_a_bound_is_written() {
+        // Two blocks adrift, forty silent, one adrift: more than a second
+        // apart, so two passages.
+        let mut blocks = vec![(1.0, HARD_RIGHT); 2];
+        blocks.extend(std::iter::repeat_n((0.0, HARD_RIGHT), 40));
+        blocks.push((1.0, HARD_RIGHT));
+        let (fold, _) = fold_adrift(&blocks, overlay::OVERLAY_MASKING);
+        let Shape::Overlaid(overlaid) = &fold.shape else {
+            panic!("an overlay")
+        };
+        let of = |bound| {
+            overlaid
+                .passages
+                .list()
+                .iter()
+                .filter(move |passage| passage.bound == bound)
+        };
+        let drift: Vec<_> = of(overlay::Bound::Drift)
+            .map(|passage| (passage.source, passage.first, passage.last))
+            .collect();
+        assert_eq!(drift, [(Some(0), 0, 1), (Some(0), 42, 42)]);
+        let counted = |bound| of(bound).map(|passage| passage.blocks).sum::<u64>();
+        assert_eq!(counted(overlay::Bound::Drift), overlaid.over_drift);
+        assert_eq!(counted(overlay::Bound::Cost), overlaid.over_cost);
+        assert!(of(overlay::Bound::Cost).all(|passage| passage.source == Some(0)));
+
+        let path = crate::fixtures::scratch("encode", "overlay-passages").join("passages.tsv");
+        let block = BLOCK_UNITS as f64 * unit_seconds(48_000);
+        overlay::write_passages(overlaid, block, &path).expect("the list is written");
+        let text = std::fs::read_to_string(&path).expect("the list is read");
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("bound\tsource\tfrom\tto\tpast\tworst\tat\tlimit")
+        );
+        assert_eq!(lines.count(), overlaid.passages.list().len());
+        let last = text
+            .lines()
+            .rfind(|line| line.starts_with("drift"))
+            .expect("a drift passage");
+        let fields: Vec<&str> = last.split('\t').collect();
+        assert_eq!(fields[1..5], ["1", "1.120", "1.147", "0.027"]);
+        assert_eq!(fields[6..], ["1.120", "30"]);
     }
 
     /// What the drift guard refuses, if anything: the remarks on where a
