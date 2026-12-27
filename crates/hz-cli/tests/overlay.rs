@@ -337,6 +337,39 @@ fn no_output_is_a_file_of_the_trace() {
         }
     }
 
+    // An output through the trace's directory names the master once the
+    // directory is made, and nothing before.
+    let config = fs::read(&master).unwrap();
+    let through = trace.join("..").join(master.file_name().unwrap());
+    let through = through.to_str().unwrap();
+    for (overlay, flag) in [
+        (&[][..], "--out"),
+        (&overlay, "--out"),
+        (&overlay, "--overlay-report"),
+        (&overlay, "--overlay-passages"),
+    ] {
+        let _ = fs::remove_dir_all(&trace);
+        let _ = fs::remove_file(&out);
+        let output = if flag == "--out" {
+            run(overlay, Path::new(through), &[])
+        } else {
+            run(overlay, &out, &[flag, through])
+        };
+        let case = format!("{overlay:?} {flag}");
+        assert!(fs::read(&master).unwrap() == config, "{case}: overwritten");
+        assert!(said(&output).contains("which this reads"), "{case}");
+        assert!(!out.exists(), "{case}: the stream was opened");
+    }
+
+    // Without an overlay its accounts are not written, whatever they name.
+    for flag in ["--overlay-report", "--overlay-passages"] {
+        for unwritten in [&out, &files[0]] {
+            let output = run(&[], &out, &[flag, unwritten.to_str().unwrap()]);
+            assert!(output.status.success(), "{flag}: {}", said(&output));
+        }
+    }
+    fs::remove_file(&out).unwrap();
+
     // Nor is it written over what the encode reads.
     let audio = dir.join("m.atmos.audio");
     let before = fs::read(&audio).unwrap();

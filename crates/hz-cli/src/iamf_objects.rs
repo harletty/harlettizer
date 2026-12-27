@@ -55,6 +55,7 @@
 
 use crate::iamf::{self, Config, Measure, Measurer, Measuring, Output};
 use crate::lane::{LANE_DEPTH, Lane, Stage};
+use crate::trace;
 use hz_cluster::Clustering;
 use hz_cluster::scene::Source as SceneSource;
 use hz_core::{Error, Result, speakers};
@@ -202,44 +203,14 @@ impl Trace {
         std::env::var_os("HZ_IAMF_TRACE").map(Into::into)
     }
 
-    /// The files of a trace into `dir`: the positions, and the samples of
-    /// each of `channels`.
-    fn files(
-        dir: &std::path::Path,
-        channels: usize,
-    ) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
-        let samples = (0..channels).map(|e| dir.join(format!("element-{e}.f32")));
-        (dir.join("positions.csv"), samples.collect())
-    }
-
-    /// Make `dir`, and refuse a trace there when one of its files is one the
-    /// encode reads, or writes beside it: before any of them is opened. The
-    /// directory comes first, since a name in one that is not there yet is
-    /// compared with nothing.
-    fn check(
-        dir: &std::path::Path,
-        channels: usize,
-        config: &Config,
-        source: &Source,
-    ) -> Result<()> {
-        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-        let (positions, samples) = Self::files(dir, channels);
-        let mut written = config.overlaying.written(&config.out);
-        for file in std::iter::once(positions).chain(samples) {
-            hz_io::paths::refuse_inputs(source.files(), &file)?;
-            written.push(("HZ_IAMF_TRACE", file));
-        }
-        hz_io::paths::refuse_shared(&written)
-    }
-
-    /// A trace into `dir`, which [`Self::check`] made.
+    /// A trace into `dir`, which [`trace::check`] made.
     fn open(dir: std::path::PathBuf, channels: usize) -> Result<Self> {
         let file = |at: &std::path::PathBuf| {
             std::fs::File::create(at)
                 .map(std::io::BufWriter::new)
                 .map_err(|e| Error::io(at, e))
         };
-        let (positions, samples) = Self::files(&dir, channels);
+        let (positions, samples) = trace::files(&dir, channels);
         let mut positions = file(&positions)?;
         writeln!(positions, "unit,offset,element,x,y,z").map_err(|e| Error::io(&dir, e))?;
         let samples = samples.iter().map(file).collect::<Result<Vec<_>>>()?;
@@ -2433,7 +2404,12 @@ fn drive(job: Drive<'_>) -> Result<()> {
     };
     let traced = Trace::wanted();
     if let Some(dir) = &traced {
-        Trace::check(dir, width, config, &source)?;
+        // An overlay's accounts are written by an overlay alone.
+        let written = match &overlay {
+            Some(_) => config.overlaying.written(&config.out),
+            None => vec![("--out", config.out.clone())],
+        };
+        trace::check("HZ_IAMF_TRACE", dir, width, source.files(), written)?;
     }
     let writer =
         iamf::open_presenting(config, sample_rate, elements.clone(), presentation, overlay)?
