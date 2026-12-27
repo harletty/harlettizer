@@ -148,6 +148,14 @@ mod tests {
     }
 
     #[test]
+    fn a_description_before_samples_cut_short_is_read() {
+        let (chna, adm) = description();
+        let bytes = write(&chunks(&chna, &adm));
+        let read = read_back(bytes[..bytes.len() - 5].to_vec());
+        assert_eq!(read.unwrap().unwrap().adm(), &adm);
+    }
+
+    #[test]
     fn a_plain_wav_is_not_an_error() {
         assert_eq!(read_back(write(&[])).unwrap(), None);
     }

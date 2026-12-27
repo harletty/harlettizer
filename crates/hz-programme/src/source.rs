@@ -115,6 +115,7 @@ impl Source {
                 ));
             }
             let reader = WavReader::open(path)?;
+            reader.check_whole()?;
             let description = bw64::read(path, &reader)?
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
             let format = reader.format().pcm;

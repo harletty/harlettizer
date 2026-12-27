@@ -29,6 +29,9 @@ pub fn run(options: Options) -> Result<()> {
             reader.format().pcm.bits_per_channel,
             reader.frames(),
         );
+        if let Err(cut) = reader.check_whole() {
+            println!("  CUT SHORT    {cut}");
+        }
 
         let Some(description) = bw64::read(file, &reader)? else {
             println!("  no ADM\n");

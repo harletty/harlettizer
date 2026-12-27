@@ -276,6 +276,9 @@ pub struct WavReader<R: Read + Seek> {
     format: WavFormat,
     frames: u64,
     frames_read: u64,
+    /// The size the data chunk states and what the file has of it, where that
+    /// is less.
+    cut: Option<(u64, u64)>,
     staging: Vec<u8>,
     layout: Vec<Slot>,
 }
@@ -320,7 +323,7 @@ impl<R: Read + Seek> WavReader<R> {
         let mut layout = Vec::new();
         let mut offset = 12u64;
 
-        while offset + 8 <= file_length {
+        while offset.saturating_add(8) <= file_length {
             inner
                 .seek(SeekFrom::Start(offset))
                 .map_err(|e| Error::io(path, e))?;
@@ -383,13 +386,18 @@ impl<R: Read + Seek> WavReader<R> {
             }
 
             // Chunks are word-aligned, and the pad byte is not in the size.
-            offset = body + size + (size & 1);
+            offset = body.saturating_add(size).saturating_add(size & 1);
         }
 
         let format = format.ok_or_else(|| Error::malformed(path, "no fmt chunk"))?;
         let (data_start, data_size) =
             data.ok_or_else(|| Error::malformed(path, "no data chunk"))?;
-        let frames = data_size / format.pcm.bytes_per_frame() as u64;
+        // What the chunks before it say can still be read of a file cut short,
+        // or of one whose size was never true. Its samples cannot, and nobody
+        // is to make room for more of them than there are.
+        let there = file_length.saturating_sub(data_start);
+        let cut = (data_size > there).then_some((data_size, there));
+        let frames = data_size.min(there) / format.pcm.bytes_per_frame() as u64;
 
         inner
             .seek(SeekFrom::Start(data_start))
@@ -402,6 +410,7 @@ impl<R: Read + Seek> WavReader<R> {
             format,
             frames,
             frames_read: 0,
+            cut,
             staging: Vec::new(),
             layout,
         })
@@ -415,8 +424,21 @@ impl<R: Read + Seek> WavReader<R> {
         &self.format
     }
 
+    /// The frames that are in the file, whatever its header says.
     pub fn frames(&self) -> u64 {
         self.frames
+    }
+
+    /// Refuse a file that has less data than it states. Reading a sample does
+    /// too; this is for who writes something, or counts on the frames, first.
+    pub fn check_whole(&self) -> Result<()> {
+        match self.cut {
+            None => Ok(()),
+            Some((size, there)) => Err(Error::malformed(
+                &self.path,
+                format!("a data chunk of {size} bytes, with {there} left in the file"),
+            )),
+        }
     }
 
     /// The file's chunk order, so a rewrite can reproduce it.
@@ -434,12 +456,19 @@ impl<R: Read + Seek> WavReader<R> {
 
     /// Fill `out` with interleaved samples, returning how many frames landed.
     pub fn read_frames(&mut self, out: &mut [i32]) -> Result<usize> {
-        let channels = self.format.pcm.channels as usize;
-        let wanted = (out.len() / channels).min((self.frames - self.frames_read) as usize);
-        if wanted == 0 {
-            return Ok(0);
-        }
+        let format = self.format.pcm;
+        let channels = format.channels as usize;
+        let bytes = self.read_bytes(out.len() / channels)?;
+        let read = bytes.len() / format.bytes_per_frame();
+        pcm::decode(bytes, &format, &mut out[..read * channels]);
+        Ok(read)
+    }
 
+    /// The bytes of the next frames, as many as there are up to `most`.
+    fn read_bytes(&mut self, most: usize) -> Result<&[u8]> {
+        self.check_whole()?;
+        let left = self.frames - self.frames_read;
+        let wanted = usize::try_from(left).map_or(most, |left| most.min(left));
         let bytes = wanted * self.format.pcm.bytes_per_frame();
         if self.staging.len() < bytes {
             self.staging.resize(bytes, 0);
@@ -447,14 +476,8 @@ impl<R: Read + Seek> WavReader<R> {
         self.inner
             .read_exact(&mut self.staging[..bytes])
             .map_err(|e| Error::io(&self.path, e))?;
-
-        pcm::decode(
-            &self.staging[..bytes],
-            &self.format.pcm,
-            &mut out[..wanted * channels],
-        );
         self.frames_read += wanted as u64;
-        Ok(wanted)
+        Ok(&self.staging[..bytes])
     }
 }
 
@@ -865,6 +888,62 @@ mod tests {
         let length = bytes.len() as u64;
         let reader = WavReader::new(Cursor::new(bytes), Path::new("t.wav"), length).unwrap();
         assert_eq!(reader.layout(), layout);
+    }
+
+    /// Of a file cut short, or whose size was never true, what comes before
+    /// the samples is read. The samples are refused, before anything is made as
+    /// large as the size says.
+    #[test]
+    fn data_that_is_not_in_the_file_is_refused_and_the_rest_read() {
+        let format = WavFormat::plain(PcmFormat::wav(48000.0, 1, 16));
+        for kind in [RiffKind::Riff, RiffKind::Rf64, RiffKind::Bw64] {
+            let mut layout = default_layout(kind);
+            layout.insert(
+                layout.len() - 1,
+                Slot::Other(Chunk {
+                    kind: *b"axml",
+                    body: b"<x/>".to_vec(),
+                }),
+            );
+            let mut buffer = Cursor::new(Vec::new());
+            let mut writer =
+                WavWriter::with_layout(&mut buffer, Path::new("t.wav"), kind, format, &layout)
+                    .unwrap();
+            writer.write_frames(&[1, 2, 3, 4]).unwrap();
+            writer.finish().unwrap();
+            let whole = buffer.into_inner();
+            let open = |bytes: &[u8]| {
+                let length = bytes.len() as u64;
+                WavReader::new(Cursor::new(bytes.to_vec()), Path::new("t.wav"), length).unwrap()
+            };
+            let mut reader = open(&whole);
+            assert_eq!(reader.frames(), 4);
+            assert!(reader.check_whole().is_ok());
+            assert_eq!(reader.read_frames(&mut [0; 8]).unwrap(), 4);
+
+            let refused = |bytes: &[u8], frames: u64| {
+                let mut reader = open(bytes);
+                assert_eq!(reader.chunk(b"axml").unwrap().body, b"<x/>");
+                assert_eq!(reader.frames(), frames);
+                assert!(reader.check_whole().is_err());
+                // Not even none of them: a copy would end up empty and whole.
+                assert!(reader.read_frames(&mut [0; 8]).is_err());
+                assert!(reader.read_frames(&mut []).is_err());
+            };
+            for (cut, frames) in [(1, 3), (2, 3), (7, 0), (8, 0)] {
+                refused(&whole[..whole.len() - cut], frames);
+            }
+            if kind.is_64_bit() {
+                // The size of the data, in ds64.
+                let at = 12 + 8 + 8;
+                for size in [9, 1 << 62, u64::MAX] {
+                    let mut wrong = whole.clone();
+                    assert_eq!(wrong[at..at + 8], 8u64.to_le_bytes());
+                    wrong[at..at + 8].copy_from_slice(&size.to_le_bytes());
+                    refused(&wrong, 4);
+                }
+            }
+        }
     }
 
     #[test]

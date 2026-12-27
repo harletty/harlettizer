@@ -88,6 +88,13 @@ impl PcmFormat {
         if self.channels == 0 {
             return Err(Error::malformed(path, "no channels"));
         }
+        // Times are divided by the rate, which a header can state as anything.
+        if !(1.0..=f64::from(u32::MAX)).contains(&self.sample_rate.round()) {
+            return Err(Error::malformed(
+                path,
+                format!("a sample rate of {} Hz", self.sample_rate),
+            ));
+        }
         let ok = match self.sample_format {
             SampleFormat::Integer => matches!(self.bits_per_channel, 16 | 24 | 32),
             SampleFormat::Float => self.bits_per_channel == 32,
@@ -273,6 +280,20 @@ mod tests {
         let mut out = vec![0i32; samples.len()];
         decode(&bytes, &format, &mut out);
         out
+    }
+
+    #[test]
+    fn a_rate_that_nothing_can_be_timed_at_is_refused() {
+        for rate in [0.0, 0.4, -48_000.0, f64::NAN, f64::INFINITY, 1e10] {
+            let format = PcmFormat::master(rate, 2);
+            let said = format.check_supported(Path::new("t.caf")).unwrap_err();
+            assert!(said.to_string().contains("sample rate"), "{said}");
+        }
+        assert!(
+            PcmFormat::master(44_100.0, 2)
+                .check_supported(Path::new("t.caf"))
+                .is_ok()
+        );
     }
 
     #[test]
