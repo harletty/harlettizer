@@ -9,7 +9,7 @@
 
 pub mod bands;
 pub mod drc;
-mod fft;
+pub mod fft;
 pub mod kweighting;
 pub mod loudness;
 pub mod partial;
