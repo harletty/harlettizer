@@ -232,6 +232,7 @@ dependencies = [
 name = "hz-ac4"
 version = "0.2.0"
 dependencies = [
+ "hz-analysis",
  "hz-core",
 ]
 

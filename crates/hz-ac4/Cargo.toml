@@ -10,4 +10,5 @@ authors.workspace = true
 
 # Never an AC-4 decoder, not even as a dev-dependency: see LEGAL.md §2.
 [dependencies]
+hz-analysis.workspace = true
 hz-core.workspace = true

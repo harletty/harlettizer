@@ -77,3 +77,24 @@ to keep in mind.
 without the byte, `pres_bytes` is the same under either meaning. *Shared.* Seen:
 MacinDecode finds the box consistent with the table of contents. Every MP4 made
 by others that was looked at has the byte. The bit rate is given as unknown.
+
+## Transform
+
+**Full scale is 32768** at the output of the inverse transform (part 1
+pseudocodes 60 to 64). The standard gives no level. *Shared.* Seen.
+
+**The window's kernel is taken at `n = N` too** (part 1 §5.5.3, where it is
+defined up to N − 1 and summed up to N). Without it the overlap would not be
+exact. *Shared.* Seen.
+
+**The forward transform** is not in the standard: ours is what makes its inverse
+give the signal back. *Ours.* The encoder needs the next frame to know how the
+last block of one ends, and gives it two frames late.
+
+**Blocks shorter than the frame** are written with every pair of lengths table
+187 allows, windows, groups and the order of lines as pseudocodes 3, 4, 25 and 60
+to 64 have them. *Ours.* Seen: baka-ac4 gives what the encoder reconstructs to
+132 dB; MacinDecode parses them. But **baka-ac4 loses a group** of several blocks
+whose first one follows a shorter block, in the same frame or the one before.
+Nothing in the text has grouping change a window; since no decoder of others
+confirms it, it is not written.
