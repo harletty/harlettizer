@@ -34,17 +34,23 @@ mod asf_tables;
 mod aspx_tables;
 pub mod dsi;
 pub mod frame;
+mod framing;
 mod huffman;
+mod masking;
+mod mdct;
 pub mod oamd;
 pub mod presentation;
 mod qmf_tables;
 mod reserve;
 mod shape;
 mod tables;
+mod temporal;
 #[cfg(test)]
 mod testing;
 pub mod toc;
+mod wide;
 
+pub use mdct::DELAY;
 pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
 
 /// Something the shape of stream written here cannot carry, and why.
