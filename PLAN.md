@@ -72,6 +72,7 @@ crates/
   hz-mlp        MLP / TrueHD lossless encoder + immersive extension
   hz-dca        DTS core, EXSS and XLL writers + the DTS:X extension
   hz-ac4        AC-4, built on oxideav-ac4
+  hz-mp4        the MP4 file around one audio track, for AC-4
   hz-iamf       IAMF sequences: OBUs, layouts, FLAC / LPCM / Opus, Matroska
   hz-programme  what every writer does before its own format: the master's
                 tracks and object paths, renders, fold / overlay mixing,
@@ -1524,7 +1525,7 @@ in the table rather than as a surprise months later.
 | Joint object coding parameter estimation | Same | Sequence it after Track A so the project has already shipped something useful |
 | The E-AC-3 Evolution frame's 32 + 8 protection bits: their computation is unknown, and no public decoder checks them | A receiver that checks them may refuse our objects while every offline check passes | Find out on hardware first — B2 re-encodes a reference stream's core and carries its payloads over, before any parameter is estimated. If a receiver refuses, only a trace of a **licensed** encoder can answer it (LEGAL.md §3.1) |
 | Patent exposure | Legal, not technical | Publish the notice, take the posture of comparable projects |
-| Scope drift into container/muxing/IMF work | Never finishes | Out of scope: use FFmpeg/mkvmerge for muxing. This project produces elementary streams and master files only |
+| Scope drift into container/muxing/IMF work | Never finishes | Out of scope: use FFmpeg/mkvmerge for muxing. This project produces elementary streams and master files only, but for the few containers a format's own writer needs (Matroska for IAMF and DTS, MP4 for AC-4) |
 | A measurement taken from an unlicensed run of the reference engine | Fatal, project-ending | Written rule in LEGAL.md §3.1; nothing enters the repository from one |
 | DTS:X fields pinned to the values observed (the prefix wrapper, the navigation markers, the object grammar) | Every offline check passes and a licensed receiver refuses or ignores the extension | Play C3 on hardware before C6 is built on it; never vary a field that is not read |
 | A DTS core ported from `dcaenc` is modest at 1.5 Mb/s | Legacy playback sounds worse than a reference stream's | The core is the compatibility layer, not the product; a better one is a separate job after C3 |

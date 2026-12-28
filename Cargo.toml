@@ -2,8 +2,8 @@
 #
 # Crates are added phase by phase (see PLAN.md). The dependency rule is that
 # the codec crates (hz-ac3, hz-mlp, hz-dca, hz-ac4, hz-iamf) never depend on each other; they
-# all sit on hz-core / hz-analysis / hz-render (and hz-matroska, the container
-# a codec's frames go into, which knows none of them), and only hz-cli knows
+# all sit on hz-core / hz-analysis / hz-render (and hz-matroska and hz-mp4, the
+# containers a codec's frames go into, which know none of them), and only hz-cli knows
 # all of them. What every writer does before its own format — reading a master,
 # its tracks and paths, rendering, mixing, overlaying — is hz-programme, which
 # knows no codec crate either.
@@ -22,6 +22,7 @@ members = [
     "crates/hz-matroska",
     "crates/hz-meta",
     "crates/hz-mlp",
+    "crates/hz-mp4",
     "crates/hz-opus",
     "crates/hz-programme",
     "crates/hz-render",
