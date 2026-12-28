@@ -30,12 +30,17 @@
 // Until the encoder that calls all of it is here.
 #![allow(dead_code)]
 
+mod asf_tables;
+mod aspx_tables;
 pub mod dsi;
 pub mod frame;
+mod huffman;
 pub mod oamd;
 pub mod presentation;
+mod qmf_tables;
 mod reserve;
 mod shape;
+mod tables;
 #[cfg(test)]
 mod testing;
 pub mod toc;
