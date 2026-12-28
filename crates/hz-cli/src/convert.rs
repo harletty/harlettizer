@@ -543,14 +543,12 @@ mod tests {
         let source = Source::open(&set, None).unwrap();
         let parts = parts_of(&set, &source).unwrap();
         let mut objects = parts.iter().filter_map(|part| match part {
-            Part::Object {
-                keyframes, slides, ..
-            } => Some((keyframes, slides)),
+            Part::Object { keyframes, .. } => Some(keyframes),
             _ => None,
         });
-        let (keyframes, slides) = objects.next().unwrap();
+        let keyframes = objects.next().unwrap();
         assert!(keyframes.iter().all(|k| k.ramp_samples <= 2047));
-        assert!(slides);
+        assert!(hz_programme::cadence::glides(keyframes));
         let last = keyframes.last().unwrap();
         assert_eq!((last.sample_pos, last.ramp_samples), (9610, 480));
         assert_eq!(last.position[0], 0.0);

@@ -18,6 +18,24 @@ const START: u64 = 2560;
 const STEP: u64 = 1280;
 const STEPS: u64 = 4;
 
+/// Two sources, wherever they end up.
+const OVERLAY: [&str; 14] = [
+    "--overlay",
+    "2",
+    "--overlay-cost",
+    "0",
+    "--overlay-drift",
+    "0",
+    "--overlay-spread",
+    "0",
+    "--overlay-wobble",
+    "0",
+    "--overlay-level",
+    "0",
+    "--overlay-masking",
+    "0",
+];
+
 /// From the left wall at a gain of 1 to the right one at 0.25.
 fn block(start: u64, length: u64, way: f64, gain: f64) -> AudioBlockFormat {
     AudioBlockFormat {
@@ -102,26 +120,10 @@ fn a_slide_is_mixed_as_it_goes() {
     let spelled = file("spelled.wav", &spelled, &faded);
     let jumped = file("jumped.wav", &jumped, &loud);
 
-    let overlay = [
-        "--overlay",
-        "2",
-        "--overlay-cost",
-        "0",
-        "--overlay-drift",
-        "0",
-        "--overlay-spread",
-        "0",
-        "--overlay-wobble",
-        "0",
-        "--overlay-level",
-        "0",
-        "--overlay-masking",
-        "0",
-    ];
     for args in [
         &["encode", "--cluster", "12"][..],
-        &[&["encode"][..], &overlay].concat(),
-        &[&["iamf", "--objects"][..], &overlay].concat(),
+        &[&["encode"][..], &OVERLAY].concat(),
+        &[&["iamf", "--objects"][..], &OVERLAY].concat(),
     ] {
         let written = |input: &Path| {
             let out = input.with_extension("out");
@@ -175,8 +177,8 @@ fn a_slide_is_mixed_as_it_goes() {
         let at_once = file("at-once.wav", &at_once, &loud);
         for args in [
             &["encode", "--cluster", "12"][..],
-            &[&["encode"][..], &overlay].concat(),
-            &[&["iamf", "--objects"][..], &overlay].concat(),
+            &[&["encode"][..], &OVERLAY].concat(),
+            &[&["iamf", "--objects"][..], &OVERLAY].concat(),
         ] {
             let [direct, converted, at_once] = [&input, &set, &at_once].map(|input| {
                 let out = dir.join("out");
@@ -245,4 +247,175 @@ fn a_slide_that_is_over_is_over_in_a_master_too() {
     let [direct, converted] = file("over.wav", true);
     assert!(direct == converted);
     assert!(file("said.wav", false) == [direct, converted]);
+}
+
+/// Loud enough for a mix to weigh, and different at every sample.
+fn noise(n: u64) -> i32 {
+    (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 42) as i32 - (1 << 21)
+}
+
+fn at_once(block: AudioBlockFormat) -> AudioBlockFormat {
+    AudioBlockFormat {
+        jump_position: Some(JumpPosition {
+            flag: true,
+            interpolation_length: None,
+        }),
+        ..block
+    }
+}
+
+/// An object that is silent up to a sample, or from it on, is so up to that sample,
+/// wherever a block of the mix ends, and whether it has a place before it or not:
+/// the same bytes as of an object that is always as loud and has silence in its
+/// samples. It does not move, so no slide is what does it.
+#[test]
+fn an_object_is_loud_from_the_sample_that_says_so() {
+    let dir = fixtures::scratch("slides", "silent");
+    let master = fixtures::master_with(&dir, SAMPLES, 6);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let all = SAMPLES as u64;
+    let file = |name: &str, blocks: &[AudioBlockFormat], heard: &dyn Fn(u64) -> bool| {
+        fixtures::bw64_with(
+            &converted,
+            name,
+            |adm| adm.channel_formats[OBJECT].blocks = blocks.to_vec(),
+            |n, channel, sample| match channel == OBJECT {
+                true if heard(n) => noise(n),
+                true => 0,
+                false => sample,
+            },
+        )
+    };
+    let whole = [at_once(block(0, all, 0.0, 1.0))];
+    for (index, (change, before, after, placed)) in [
+        (1000, 0.0, 1.0, false),
+        (1000, 1.0, 0.0, false),
+        (1000, 0.0, 1.0, true),
+        (1000, 1.0, 0.0, true),
+        (6000, 0.0, 1.0, true),
+        (6000, 1.0, 0.0, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut first = at_once(block(0, change, 0.0, before));
+        if !placed {
+            first.position = None;
+        }
+        let then = at_once(block(change, all - change, 0.0, after));
+        let said = file(&format!("said-{index}.wav"), &[first, then], &|_| true);
+        let baked = file("baked.wav", &whole, &|n| (n >= change) == (after > 0.0));
+        let set = dir.join(format!("said-{index}.atmos"));
+        harlettizer(&["convert"], &said, &[&set]);
+        let back = dir.join(format!("back-{index}.wav"));
+        harlettizer(&["convert"], &set, &[&back]);
+        for args in [
+            &["encode", "--cluster", "12"][..],
+            &[&["encode"][..], &OVERLAY].concat(),
+            &[&["iamf", "--objects"][..], &OVERLAY].concat(),
+        ] {
+            let [baked, said, set, back] = [&baked, &said, &set, &back].map(|input| {
+                let out = dir.join("out");
+                harlettizer(args, input, &[Path::new("--out"), &out]);
+                fs::read(out).unwrap()
+            });
+            let what = format!("{change}, {before} to {after}, {placed}: {args:?}");
+            assert!(said == baked, "{what}");
+            assert!(set == baked, "{what}: converted");
+            assert!(back == baked, "{what}: and back");
+        }
+    }
+}
+
+/// A fade that a payload has no step for is on the samples of a source all the
+/// same, whether the source could have had an element of its own or not.
+#[test]
+fn asking_for_spare_elements_that_there_are_not_changes_nothing() {
+    let dir = fixtures::scratch("slides", "spare");
+    // As many as a stream has, and two sources.
+    let master = fixtures::master_with(&dir, SAMPLES, 10);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let source = 8 + 9;
+    let file = |name: &str, gain: f64| {
+        fixtures::bw64_with(
+            &converted,
+            name,
+            |adm| {
+                adm.channel_formats[source].blocks = vec![
+                    block(0, START, 0.0, 1.0),
+                    block(START, 10_240, 0.0, gain),
+                    block(START + 10_240, SAMPLES as u64 - START - 10_240, 0.0, gain),
+                ];
+            },
+            |n, channel, sample| match channel == source {
+                true => noise(n),
+                false => sample,
+            },
+        )
+    };
+    let written = |input: &Path, more: &[&str]| {
+        let out = dir.join("out");
+        let args = [&["encode"][..], &OVERLAY, more].concat();
+        harlettizer(&args, input, &[Path::new("--out"), &out]);
+        fs::read(out).unwrap()
+    };
+    let fades = file("fades.wav", 10f64.powf(-0.4 / 20.0));
+    let plain = written(&fades, &[]);
+    assert!(plain == written(&fades, &["--overlay-spare"]));
+    assert!(plain != written(&file("stays.wav", 1.0), &[]));
+}
+
+/// The account of an overlay says how loud a source is at each sample of a block:
+/// the samples it was given, times that, are what was mixed.
+#[test]
+fn the_account_says_how_a_source_fades() {
+    let dir = fixtures::scratch("slides", "account");
+    let master = fixtures::master_with(&dir, SAMPLES, 6);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let end = START + 5120;
+    let fades = fixtures::bw64_with(
+        &converted,
+        "fades.wav",
+        |adm| {
+            adm.channel_formats[OBJECT].blocks = vec![
+                block(0, START, 0.0, 1.0),
+                block(START, 5120, 0.0, 0.25),
+                block(end, SAMPLES as u64 - end, 0.0, 0.25),
+            ];
+        },
+        |_, _, sample| sample,
+    );
+    let report = dir.join("report.txt");
+    let told = format!("--overlay-report={}", report.display());
+    let args = [&["encode"][..], &OVERLAY, &[&told[..]]].concat();
+    harlettizer(&args, &fades, &[Path::new("--out"), &dir.join("out")]);
+    let report = fs::read_to_string(report).unwrap();
+    let (mut at, mut fading, mut seen) = (0, false, 0);
+    for line in report.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let number = |index: usize| words[index].parse::<f64>().unwrap();
+        match words[0] {
+            "block" => at = number(2) as u64,
+            // The second of the two sources: the first stays as it is.
+            "g" => {
+                fading = words[1] == "1";
+                assert!(!fading || number(2) == 1.0, "{line}");
+            }
+            "f" => {
+                assert!(fading, "{line}");
+                let (first, frames) = (number(2) as u64, number(3) as u64);
+                for (sample, gain) in [(first, number(4)), (first + frames, number(5))] {
+                    let gone = (at + sample).clamp(START, end) - START;
+                    let wanted = 1.0 - 0.75 * gone as f64 / 5120.0;
+                    assert!((gain - wanted).abs() < 1e-9, "{at}: {line}");
+                }
+                seen += frames;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen, SAMPLES as u64);
 }

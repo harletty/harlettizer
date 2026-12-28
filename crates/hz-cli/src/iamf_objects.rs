@@ -61,7 +61,7 @@ use hz_cluster::scene::Source as SceneSource;
 use hz_core::{Error, Result, speakers};
 use hz_iamf::{Animation, Element, PositionBlock, PositionKind, Subblock};
 use hz_io::container::SampleFormat;
-use hz_programme::cadence::{SPAN, short_ramps};
+use hz_programme::cadence::{SPAN, in_blocks, short_ramps};
 use hz_programme::fold::{Folder, Member, Mix, Reader};
 use hz_programme::follow::Following;
 use hz_programme::mix::{Mixer, Mixing};
@@ -1072,23 +1072,18 @@ fn run_overlay(
     // which with `--curves`, or for an object that slides, is where the
     // element then is, whoever drew it.
     let mut parts = parts;
-    let sliding = parts.iter().enumerate().map(|(index, part)| match part {
+    let fading = parts.iter().enumerate().map(|(index, part)| match part {
         // The kept elements have theirs in `gains`.
-        Part::Object {
-            keyframes,
-            slides: true,
-            ..
-        } if index >= kept => Some(Path::new(keyframes)),
+        Part::Object { keyframes, .. } if index >= kept => Some(&keyframes[..]),
         _ => None,
     });
-    let sliding = Gains::new(sliding);
+    let fading = Gains::new(fading);
     for part in &mut parts {
-        if let Part::Object {
-            keyframes, slides, ..
-        } = part
-            && (config.curves || *slides)
-        {
-            *keyframes = short_ramps(keyframes, SPAN, source.frames());
+        if let Part::Object { keyframes, .. } = part {
+            *keyframes = match config.curves {
+                true => short_ramps(keyframes, SPAN, source.frames()),
+                false => in_blocks(keyframes, source.frames()),
+            };
         }
     }
     let feed = Feed::Overlaid(Box::new(Overlay {
@@ -1103,7 +1098,7 @@ fn run_overlay(
         overlaid,
         parts,
         gains,
-        sliding,
+        fading,
         to_channel,
         first,
         block,
@@ -1565,9 +1560,9 @@ struct Overlay {
     /// for a bed channel, which carries none — over the kept elements and
     /// then the spare slots.
     gains: Vec<Option<(Path, usize)>>,
-    /// The gains of the sources that slide, on their samples as they are mixed:
-    /// the others are as loud all through a block as at its end.
-    sliding: Gains,
+    /// The gains of the sources, of those that do not keep one, on their samples
+    /// as they are mixed.
+    fading: Gains,
     /// Each element's channel in a pushed frame.
     to_channel: Vec<usize>,
     /// One when the first element is the LFE.
@@ -1651,7 +1646,7 @@ impl Overlay {
             let channel = self.parts[part_index].channel();
             let signal = &mut self.mixer.signals[object];
             signal.clear();
-            let mut gain = self.sliding.of(part_index, at);
+            let mut gain = self.fading.of(part_index, at);
             signal.extend((0..frames).map(|n| {
                 let gain = gain.as_mut().map_or(1.0, |gain| gain(n));
                 (f64::from(self.raw[n * stride + channel]) * scale.input * gain) as f32
@@ -3532,7 +3527,6 @@ mod tests {
         Part::Object {
             channel,
             keyframes: vec![keyframe(0, 0.0, 1.0, 0)],
-            slides: false,
         }
     }
 
@@ -3605,7 +3599,6 @@ mod tests {
                     ..Keyframe::default()
                 })
                 .collect(),
-            slides: false,
         }
     }
 

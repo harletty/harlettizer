@@ -249,7 +249,8 @@ The summary says how much came through untouched:
 
 `--overlay-report <path>` writes the account behind those figures, block by
 block: which master channel each element's own audio is, which elements were
-copied and which mixed, and the weights and gains each block mixed with. It is
+copied and which mixed, and the weights and gains each block mixed with, those of
+a source that fades in the straight lines they go in within the block. It is
 what `cargo xtask overlay-check` replays against the decoded stream — the
 checker does not derive the weights itself, since a checker that re-derived
 the fit would be checking the fit against itself — and it is the only place

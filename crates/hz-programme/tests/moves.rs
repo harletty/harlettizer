@@ -227,10 +227,7 @@ fn followed(keyframes: &[Keyframe]) -> bool {
 
 /// Where a mix has the object, and how loud, as each of its blocks ends.
 fn mixed(keyframes: &[Keyframe], frames: u64) -> Vec<(u64, f64, f64)> {
-    let keyframes = match followed(keyframes) {
-        true => cadence::settled(&cadence::short_ramps(keyframes, SPAN, frames), frames),
-        false => keyframes.to_vec(),
-    };
+    let keyframes = cadence::in_blocks(keyframes, frames);
     let (mut next, mut state) = (0, path::start(&keyframes));
     let ends = (1..=frames / SPAN).map(|block| block * SPAN);
     ends.map(|end| {

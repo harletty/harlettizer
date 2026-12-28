@@ -272,8 +272,8 @@ struct Fold {
     /// blocks, and what the fold has cost so far over every presentation the
     /// stream will be played through — see [`Mixer`].
     mixer: Mixer,
-    /// The gains of the objects that have theirs on their samples, those that
-    /// slide: the others are as loud all through a block as at its end.
+    /// The gains of the objects that have theirs on their samples: those that do
+    /// not keep one.
     gains: Gains,
     /// The sample the next block starts at.
     at: u64,
@@ -554,16 +554,28 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     // a master wider than a plain encode would: a clustering because it folds
     // it down, an overlay because the sources ride after the elements.
     let folding = config.cluster.is_some() || config.overlay.is_some();
-    let (mut parts, slides) = parts_of(&config.input, &source, folding)?;
+    let mut parts = parts_of(&config.input, &source, folding)?;
+    if config.curves {
+        curve(&mut parts, source.sample_rate());
+    }
+    // How loud each object of a mix is, before its updates are restated for a
+    // payload. The elements an overlay keeps have theirs in their metadata.
+    let kept = match (config.cluster, config.overlay) {
+        (Some(_), _) => 0,
+        (None, sources) => parts.len().saturating_sub(sources.unwrap_or(0)),
+    };
+    let gains = Gains::new(parts.iter().enumerate().map(|(index, part)| match part {
+        Part::Object { keyframes, .. } if index >= kept => Some(&keyframes[..]),
+        _ => None,
+    }));
     let precision = if config.curves {
-        curve(&mut parts, &source, config.cluster.is_some());
+        in_step(&mut parts, &source, config.cluster.is_some());
         Precision::Extended
     } else {
-        in_steps(&mut parts, &slides, source.frames());
+        in_blocks(&mut parts, source.frames());
         Precision::Standard
     };
-    if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
-        let kept = parts.len().saturating_sub(sources);
+    if let (Some(_), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
         for part in &mut parts[kept..] {
             drop_still_ramps(part, precision);
         }
@@ -749,15 +761,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         },
     };
     if let Some(fold) = &mut folded {
-        // The elements an overlay keeps have theirs in their metadata.
-        let kept = config.overlay.map_or(0, |sources| parts.len() - sources);
-        let paths = parts.iter().zip(&slides).enumerate();
-        fold.gains = Gains::new(paths.map(|(index, (part, &slides))| match part {
-            Part::Object { keyframes, .. } if slides && index >= kept => {
-                Some(path::Path::new(keyframes))
-            }
-            _ => None,
-        }));
+        fold.gains = gains;
     }
     let elements = match &folded {
         Some(fold) => match &fold.shape {
@@ -1895,20 +1899,9 @@ impl Part {
 /// The low frequency channel goes first because the payload's own flag says it
 /// does: when a programme declares one, it is the first element and everything
 /// after it is a dynamic object.
-///
-/// With whether each slides: see [`hz_programme::Part::Object`].
-fn parts_of(
-    path: &std::path::Path,
-    source: &Source,
-    folding: bool,
-) -> Result<(Vec<Part>, Vec<bool>)> {
+fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Vec<Part>> {
     let mut parts = Vec::with_capacity(MIN_ELEMENTS);
-    let mut slides = Vec::with_capacity(MIN_ELEMENTS);
     for part in hz_programme::parts_of(path, source)? {
-        slides.push(matches!(
-            part,
-            hz_programme::Part::Object { slides: true, .. }
-        ));
         parts.push(match part {
             hz_programme::Part::Lfe { channel } => Part::Lfe {
                 source_channel: channel,
@@ -1964,25 +1957,36 @@ fn parts_of(
     while !folding && parts.len() < MIN_ELEMENTS {
         parts.push(Part::Absent);
     }
-    slides.resize(parts.len(), false);
-    Ok((parts, slides))
+    Ok(parts)
 }
 
-/// The objects that slide, in short ramps: a block is folded where its objects are
-/// as it ends, and a payload can say no longer ramp than [`cadence::LONGEST`].
-/// Once there they ask for no time, or every later jump of another object would
-/// take as long as the last of their ramps.
-fn in_steps(parts: &mut [Part], slides: &[bool], frames: u64) {
-    for (part, _) in parts.iter_mut().zip(slides).filter(|(_, slides)| **slides) {
+/// Every object as a block takes it: see [`cadence::in_blocks`].
+fn in_blocks(parts: &mut [Part], frames: u64) {
+    for part in parts {
         if let Part::Object { keyframes, .. } = part {
-            let short = cadence::short_ramps(keyframes, cadence::SPAN, frames);
-            *keyframes = cadence::settled(&short, frames);
+            *keyframes = cadence::in_blocks(keyframes, frames);
         }
     }
 }
 
-/// Every object's path redrawn as the movement behind it — see
-/// [`hz_programme::curve`] — and then stated as the encode can use it.
+/// Every object's path redrawn as the movement behind it: see
+/// [`hz_programme::curve`].
+fn curve(parts: &mut [Part], sample_rate: u32) {
+    let mut redrawn = Redrawn::default();
+    for part in parts {
+        if let Part::Object {
+            keyframes,
+            bed: None,
+            ..
+        } = part
+        {
+            redrawn.curve(keyframes, sample_rate);
+        }
+    }
+    eprintln!("note: {redrawn}");
+}
+
+/// The paths [`curve`] drew, stated as the encode can use them.
 ///
 /// A clustering reads where its objects are at the end of each block, and
 /// states nothing of theirs: they go in ramps that end there. Everything else
@@ -1992,24 +1996,19 @@ fn in_steps(parts: &mut [Part], slides: &[bool], frames: u64) {
 /// Whether or not anything was redrawn: a path that was redrawn before it got
 /// here is in lines as long, or in short ones that fall at a different moment
 /// for each object, and it needs both as much.
-fn curve(parts: &mut [Part], source: &Source, clustering: bool) {
+fn in_step(parts: &mut [Part], source: &Source, clustering: bool) {
     let (sample_rate, frames) = (source.sample_rate(), source.frames());
-    let mut redrawn = Redrawn::default();
-    for part in parts.iter_mut() {
-        if let Part::Object {
-            keyframes,
-            bed: None,
-            ..
-        } = part
-        {
-            redrawn.curve(keyframes, sample_rate);
-            if clustering {
+    if clustering {
+        for part in parts {
+            if let Part::Object {
+                keyframes,
+                bed: None,
+                ..
+            } = part
+            {
                 *keyframes = cadence::short_ramps(keyframes, cadence::SPAN, frames);
             }
         }
-    }
-    eprintln!("note: {redrawn}");
-    if clustering {
         return;
     }
     let paths: Vec<&[Keyframe]> = parts
@@ -2480,6 +2479,8 @@ fn overlay_span(
     let Fold {
         shape,
         mixer,
+        gains,
+        at,
         quantiser,
         levels,
         ..
@@ -2508,6 +2509,14 @@ fn overlay_span(
             .iter()
             .map(|(_, state)| overlay::Voice::of(state, stated_gain(state.gain))),
     );
+    overlaid.fades.clear();
+    if overlaid.report.is_some() {
+        let from = *at - frames as u64;
+        let sources = states[kept_elements..kept_elements + sources].iter();
+        overlaid
+            .fades
+            .extend(sources.map(|(part, _)| gains.fades(*part, from, frames).unwrap_or_default()));
+    }
     mixer
         .overlay(
             overlaid,
@@ -5206,10 +5215,10 @@ mod tests {
             bed: None,
         };
         let mut parts = vec![
-            object(vec![update(0, -1.0, 0), update(4800, 1.0, 1920)]),
+            object(vec![update(0, -1.0, 0), update(4800, 1.0, 2560)]),
             object(vec![update(0, 0.0, 0), update(20_000, 1.0, 0)]),
         ];
-        in_steps(&mut parts, &[true, false], 48_000);
+        in_blocks(&mut parts, 48_000);
         let mut live: Vec<Live> = (0..parts.len())
             .map(|part_index| Live {
                 part_index,
@@ -5224,9 +5233,9 @@ mod tests {
         assert_eq!(ramp_at(4799), (Ramp::None, -1.0));
         let (ramp, x) = ramp_at(5119);
         assert_eq!(ramp, Ramp::Samples(320));
-        assert!((x - (-1.0 + 2.0 * 320.0 / 1920.0)).abs() < 1e-12);
-        assert_eq!(ramp_at(6719).0, Ramp::Samples(320));
-        assert_eq!(ramp_at(6720), (Ramp::None, 1.0));
+        assert!((x - (-1.0 + 2.0 * 320.0 / 2560.0)).abs() < 1e-12);
+        assert_eq!(ramp_at(7359).0, Ramp::Samples(960));
+        assert_eq!(ramp_at(7360), (Ramp::None, 1.0));
         assert_eq!(ramp_at(20_000), (Ramp::None, 1.0));
     }
 

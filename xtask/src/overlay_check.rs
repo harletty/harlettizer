@@ -46,6 +46,7 @@
 use hz_core::{Error, Result};
 use hz_io::container::caf::CafReader;
 use hz_io::master::{Config, EventStream, MasterSet};
+use hz_programme::path::Fade;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -270,6 +271,9 @@ pub struct BlockReport {
     pub weights: Vec<(usize, usize, f64, f64)>,
     /// The source's own gain, applied before the weight.
     pub gains: BTreeMap<usize, f64>,
+    /// And what its samples are multiplied by before that, where its gain does
+    /// not stay the same: in the straight lines it goes in over the block.
+    pub fades: BTreeMap<usize, Vec<Fade>>,
 }
 
 fn read_report(path: &Path) -> Result<Account> {
@@ -335,6 +339,21 @@ fn read_report(path: &Path) -> Result<Account> {
                     .ok_or_else(|| Error::malformed(path, "a gain before any block"))?
                     .gains
                     .insert(source, gain);
+            }
+            ["f", source, first, frames, from, to] => {
+                let source = number(source)? as usize;
+                let fade = Fade {
+                    first: number(first)? as usize,
+                    frames: number(frames)? as usize,
+                    from: number(from)?,
+                    to: number(to)?,
+                };
+                out.last_mut()
+                    .ok_or_else(|| Error::malformed(path, "a gain before any block"))?
+                    .fades
+                    .entry(source)
+                    .or_default()
+                    .push(fade);
             }
             [] => {}
             _ => return Err(Error::malformed(path, format!("cannot read `{line}`"))),
@@ -522,9 +541,18 @@ pub fn compare(
                         } else {
                             first_source + row - 1
                         };
+                        let fades = row.checked_sub(1).and_then(|row| block.fades.get(&row));
+                        let gain = |frame: usize| {
+                            let on = |fades: &Vec<Fade>| {
+                                let on = fades.iter().rfind(|fade| fade.first <= frame);
+                                on.map_or(1.0, |fade| fade.at(frame))
+                            };
+                            fades.map_or(1.0, on)
+                        };
                         signal.clear();
                         signal.extend((0..frames).map(|frame| {
-                            (f64::from(input.at(start + frame, channel)) / FULL_SCALE) as f32
+                            let sample = f64::from(input.at(start + frame, channel)) / FULL_SCALE;
+                            (sample * gain(frame)) as f32
                         }));
                         // The element carries itself at unity and never ramps;
                         // a source carries its own gain.
@@ -921,6 +949,7 @@ mod tests {
                 copy_from: vec![Some(1), Some(0)],
                 weights: Vec::new(),
                 gains: BTreeMap::new(),
+                fades: BTreeMap::new(),
             }],
         };
         let input: Vec<i32> = vec![10, 20, 11, 21, 12, 22, 13, 23];
@@ -955,6 +984,7 @@ mod tests {
                 copy_from: vec![None, Some(1)],
                 weights: vec![(0, 0, 0.5, 0.5)],
                 gains: BTreeMap::from([(0, 1.0)]),
+                fades: BTreeMap::new(),
             }],
         };
         let mut input: Vec<i32> = Vec::new();
@@ -980,6 +1010,27 @@ mod tests {
         assert_eq!(caught.failures, 1, "a wrong weight went unnoticed");
     }
 
+    /// A source that fades has its gain on its samples, which the account says in
+    /// the lines it goes in: the sum is of those, and one at a gain that stayed the
+    /// same all through the block is caught.
+    #[test]
+    fn a_fade_is_checked_as_it_goes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-fixtures/xtask");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fade.txt");
+        // Silent for two samples, at once at 0.5, and up from there.
+        let said = "element 0 0\nblock 0 0 6 0\nmix 0\ng 0 1.0\nf 0 0 2 0.0 0.0\n\
+                    f 0 2 4 0.5 1.0\nw 0 0 1.0 1.0\n";
+        std::fs::write(&path, said).unwrap();
+        let account = read_report(&path).unwrap();
+        let input = [100, 1000].repeat(6);
+        let faded = [100, 100, 600, 725, 850, 975];
+        for (output, failures) in [(faded, 0), ([1100; 6], 1), ([600; 6], 1)] {
+            let report = compare(&account, &signals(&input, 2), &signals(&output, 1), 1, 24);
+            assert_eq!(report.unwrap().failures, failures, "{output:?}");
+        }
+    }
+
     /// An element mixed on every block is never copied, so no `copy` line
     /// names its channel. The previous checker recovered the mapping from
     /// copies, skipped such an element without a word, and called the result
@@ -996,6 +1047,7 @@ mod tests {
             copy_from: vec![None, Some(1)],
             weights: vec![(0, 0, 0.5, 0.5)],
             gains: BTreeMap::from([(0, 1.0)]),
+            fades: BTreeMap::new(),
         };
         let mut input: Vec<i32> = Vec::new();
         for _ in 0..4 {

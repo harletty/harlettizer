@@ -95,7 +95,6 @@ pub fn run(options: Options) -> Result<()> {
     }
     let master = MasterSet::open(&options.input)?;
     let (_, updates) = objects_of(&options.input)?;
-    let objects: Vec<Track> = updates.into_iter().map(Track::new).collect();
     let programme = &master.config.presentations[0];
     let audio = programme_audio(&master, 0)?;
     let sample_rate = audio.rate;
@@ -103,6 +102,10 @@ pub fn run(options: Options) -> Result<()> {
         Some(seconds) => ((seconds * f64::from(sample_rate)) as u64).min(audio.frames),
         None => audio.frames,
     };
+    let objects: Vec<Track> = updates
+        .into_iter()
+        .map(|updates| Track::new(updates, audio.frames))
+        .collect();
     let step = options.block.max(1);
     let blocks = frames.div_ceil(step);
 
@@ -288,6 +291,18 @@ impl Walk<'_> {
         sources
     }
 
+    /// The samples of entry `index` of [`Walk::sources`], from its `channel`, with
+    /// the gain on them that an object has there.
+    fn samples(&self, state: &mut [Track], index: usize, channel: usize, at: u64) -> Vec<f64> {
+        match index.checked_sub(self.bed.len()) {
+            Some(object) => {
+                let samples = state[object].samples_of(self.audio, channel, at, self.step);
+                samples.collect()
+            }
+            None => self.audio.samples_of(channel, at, self.step).collect(),
+        }
+    }
+
     /// The source channel of each entry of [`Walk::sources`].
     fn channels_of(&self) -> Vec<usize> {
         let mut channels: Vec<usize> = self.bed.iter().map(|(channel, _)| *channel).collect();
@@ -339,12 +354,9 @@ impl Walk<'_> {
             previous.resize_with(sources.len(), || vec![0.0f32; self.channels]);
             for (index, source) in sources.iter().enumerate() {
                 self.panner.gains(source.position, source.size, &mut now);
+                let samples = self.samples(&mut state, index, channels[index], at);
                 signal.clear();
-                signal.extend(
-                    self.audio
-                        .samples_of(channels[index], at, frames as u64)
-                        .map(|s| s as f32),
-                );
+                signal.extend(samples.iter().take(frames).map(|s| *s as f32));
                 signal.resize(frames, 0.0);
                 // The first block has nothing to ramp from and starts where it
                 // ends up.
@@ -418,12 +430,9 @@ impl Walk<'_> {
             gains.clear();
             for (index, source) in sources.iter().enumerate() {
                 let signal = &mut signals[index];
+                let samples = self.samples(&mut state, index, channels[index], at);
                 signal.clear();
-                signal.extend(
-                    self.audio
-                        .samples_of(channels[index], at, frames as u64)
-                        .map(|s| s as f32),
-                );
+                signal.extend(samples.iter().take(frames).map(|s| *s as f32));
                 signal.resize(frames, 0.0);
                 scene.push(source, signal.iter().map(|s| f64::from(*s)));
                 gains.push(source.gain);
@@ -439,10 +448,8 @@ impl Walk<'_> {
                 ahead.start();
                 let sources = self.sources(&mut state_ahead, later);
                 for (index, source) in sources.iter().enumerate() {
-                    ahead.push(
-                        source,
-                        self.audio.samples_of(channels[index], later, frames),
-                    );
+                    let samples = self.samples(&mut state_ahead, index, channels[index], later);
+                    ahead.push(source, samples.into_iter().take(frames as usize));
                 }
                 let read: Vec<f64> = ahead.finish().iter().map(|o| o.energy).collect();
                 smoother.record(&read);
@@ -668,7 +675,10 @@ mod tests {
         let panner = Panner::new(&layout).unwrap();
         let audio = full_scale();
         for (index, (events, first, last)) in CASES.into_iter().enumerate() {
-            let objects = [Track::new(updates(&format!("bench-{index}"), events))];
+            let objects = [Track::new(
+                updates(&format!("bench-{index}"), events),
+                FRAMES,
+            )];
             let walk = Walk {
                 objects: &objects,
                 audio: &audio,
@@ -712,7 +722,7 @@ mod tests {
             place("[0, -1, 1]"),
             place("[1, -1, 0]"),
         ]
-        .map(|events| Track::new(updates("bench-ends", &events)));
+        .map(|events| Track::new(updates("bench-ends", &events), 8000));
         let noise = |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 42) as i32 - (1 << 21);
         let audio = Audio {
             samples: (0..4 * 8000u64)
@@ -741,20 +751,17 @@ mod tests {
         [walk.reference(), fold.unwrap()]
     }
 
-    /// An update at the first sample of a block is that block's, for what is
-    /// folded and for what is weighed ahead of it, and one past the seconds
-    /// asked for is nobody's: the same comes out as when the audio itself is
-    /// silent until then.
+    /// An object is silent until it is said to be loud, within a block too, for
+    /// what is folded and for what is weighed ahead of it, and one that is after
+    /// the seconds asked for is never heard: the same comes out as when the audio
+    /// itself is silent until then.
     #[test]
-    fn a_block_is_what_its_last_sample_says() {
-        for sample in [1280, 2560, 3840, 5120, 6000] {
+    fn an_object_is_loud_from_the_sample_that_says_so() {
+        for sample in [1000, 1280, 2559, 2560, 3839, 3840, 5120, 5999, 6000] {
             assert!(
                 rendered(sample, false) == rendered(sample, true),
                 "{sample}"
             );
         }
-        // And within a block, that whole block has it.
-        assert!(rendered(3839, false) == rendered(2560, false));
-        assert!(rendered(5999, false) == rendered(5120, false));
     }
 }

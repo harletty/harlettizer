@@ -134,6 +134,23 @@ pub fn glides(keyframes: &[Keyframe]) -> bool {
     })
 }
 
+/// An object's updates as a mix takes them that has it, all through a block, where
+/// it is as the block ends. One that an update moves all the way to the next
+/// ([`glides`]), or for longer than a payload can say ([`too_long`]), would be there
+/// long before it is: its path is in short ramps, and it asks for no time once
+/// there, or every later jump of another object would take as long as the last of
+/// them. Any other is as the master has it.
+///
+/// Where it is only: how loud it is changes on its samples
+/// ([`crate::path::Gains`]). The programme is over at `end`.
+pub fn in_blocks(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+    if too_long(keyframes) || glides(keyframes) {
+        settled(&short_ramps(keyframes, SPAN, end), end)
+    } else {
+        keyframes.to_vec()
+    }
+}
+
 /// The longest ramp a payload of object metadata states outright.
 pub const LONGEST: u32 = 2047;
 

@@ -28,6 +28,8 @@ use hz_cluster::{Clusterer, Clustering, Object, Weighting, metric};
 use hz_core::{Error, Result};
 use hz_io::container::caf::CafReader;
 use hz_io::master::MasterSet;
+use hz_programme::cadence;
+use hz_programme::path::{self, Gains};
 use hz_render::{Keyframe, Mode};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -388,7 +390,10 @@ pub fn run(options: Options) -> Result<()> {
     // them.
     let first_object = audio.channels - ids.len();
 
-    let mut state: Vec<Track> = updates.into_iter().map(Track::new).collect();
+    let mut state: Vec<Track> = updates
+        .into_iter()
+        .map(|updates| Track::new(updates, audio.frames))
+        .collect();
     // The last block's answer, and what each of its elements carried.
     let mut previous: Option<(Clustering, Vec<f64>)> = None;
 
@@ -1083,7 +1088,7 @@ fn build(
         track.advance(end);
         scene.push(
             &track.source(),
-            audio.samples_of(first_object + index, at, step),
+            track.samples_of(audio, first_object + index, at, step),
         );
     }
 }
@@ -1095,46 +1100,61 @@ pub(crate) fn last_sample(at: u64, step: u64, frames: u64) -> u64 {
     at.saturating_add(step).min(frames).saturating_sub(1)
 }
 
-/// One object, walked forward through its updates as the encoders have them.
+/// One object, walked forward through its updates as the encoders have them, by
+/// what they prepare theirs with: where it is as a block ends
+/// ([`cadence::in_blocks`]), and its gain on its samples where that changes
+/// ([`Gains`]).
 #[derive(Clone)]
 pub(crate) struct Track {
     keyframes: Vec<Keyframe>,
     next: usize,
     state: Keyframe,
+    /// Its own, and no other.
+    gains: Gains,
 }
 
 impl Track {
     /// Where and as loud as its first update says until that comes, and silent
     /// if there is none: what [`hz_programme::follow`] and the paths of
-    /// [`hz_programme::path`] make of it.
-    pub(crate) fn new(mut keyframes: Vec<Keyframe>) -> Self {
+    /// [`hz_programme::path`] make of it. The programme has `frames` samples.
+    pub(crate) fn new(mut keyframes: Vec<Keyframe>, frames: u64) -> Self {
         keyframes.sort_by_key(|keyframe| keyframe.sample_pos);
-        let nowhere = Keyframe {
-            gain: 0.0,
-            ..Keyframe::default()
-        };
+        let gains = Gains::new([Some(&keyframes[..])]);
+        let keyframes = cadence::in_blocks(&keyframes, frames);
         Self {
-            state: keyframes.first().copied().unwrap_or(nowhere),
+            state: path::start(&keyframes),
             keyframes,
             next: 0,
+            gains,
         }
     }
 
     /// To its last update up to sample `at`, that one included.
     pub(crate) fn advance(&mut self, at: u64) {
-        while let Some(keyframe) = self.keyframes.get(self.next) {
-            if keyframe.sample_pos > at {
-                break;
-            }
-            self.state = *keyframe;
-            self.next += 1;
-        }
+        path::advance(&self.keyframes, &mut self.next, &mut self.state, at);
+    }
+
+    /// Its samples from `at`, `channel` of `audio`, with its gain on them if that
+    /// changes: [`Track::source`] then says one.
+    pub(crate) fn samples_of<'a>(
+        &'a mut self,
+        audio: &'a Audio,
+        channel: usize,
+        at: u64,
+        frames: u64,
+    ) -> impl Iterator<Item = f64> + 'a {
+        let mut gain = self.gains.of(0, at);
+        let samples = audio.samples_of(channel, at, frames).enumerate();
+        samples.map(move |(n, sample)| sample * gain.as_mut().map_or(1.0, |gain| gain(n)))
     }
 
     pub(crate) fn source(&self) -> Source {
         Source {
             position: self.state.position,
-            gain: self.state.gain,
+            gain: match self.gains.is_empty() {
+                true => self.state.gain,
+                false => 1.0,
+            },
             size: self.state.spread,
             importance: self.state.importance,
             pinned: None,
@@ -1328,7 +1348,7 @@ pub(crate) mod tests {
             format!("\n  - ID: 10\n    samplePos: {last}\n    pos: [1, 1, 0]\n    gain: 0");
         let updates = updates("cluster-last", &events);
         assert_eq!(updates[0].sample_pos, last);
-        let mut track = Track::new(updates);
+        let mut track = Track::new(updates, last);
         track.advance(last);
         assert_eq!(track.source().gain, 1.0);
     }
@@ -1376,16 +1396,17 @@ pub(crate) mod tests {
         for (index, (events, first, last)) in CASES.into_iter().enumerate() {
             let updates = updates(&format!("cluster-{index}"), events);
             let curve = Curve::new(&updates);
-            let mut state = [Track::new(updates)];
+            let mut state = [Track::new(updates, FRAMES)];
             for (at, gain) in [(0, first), (FRAMES - STEP, last)] {
                 state[0].advance(last_sample(at, STEP, FRAMES));
                 let source = state[0].source();
-                assert!((source.gain - gain).abs() < 1e-12, "{events} at {at}");
                 let theirs = curve.segment(at, &mut 0).at(at);
-                assert_eq!(
-                    (source.position, source.gain),
-                    (theirs.position, theirs.gain)
-                );
+                assert_eq!(source.position, theirs.position);
+                assert!((theirs.gain - gain).abs() < 1e-12, "{events} at {at}");
+                let mut samples = state[0].samples_of(&audio, 0, at, STEP);
+                let sample = samples.next().unwrap() * source.gain;
+                assert!((sample - 0.5 * gain).abs() < 1e-12, "{events} at {at}");
+                drop(samples);
 
                 let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
                 let beds = Placing { pin: true };
@@ -1393,6 +1414,45 @@ pub(crate) mod tests {
                 let heard = scene.finish()[0].energy > 0.0;
                 assert_eq!(heard, gain > 0.0, "{events} at {at}");
             }
+        }
+    }
+
+    /// An object that moves and fades for blocks is folded where it is as each of
+    /// them ends, and as loud as it is at each sample, as the encoders fold it: when
+    /// its ramp is long, and when it ends where an update asks for no time.
+    #[test]
+    fn an_object_is_folded_along_its_way() {
+        let audio = full_scale();
+        for (index, (length, after)) in [(2000, true), (5120, false)].into_iter().enumerate() {
+            let mut events = format!(
+                "\n  - ID: 10\n    samplePos: 0\n    pos: [-1, 1, 0]\n    gain: 0\n  \
+                 - ID: 10\n    samplePos: 40\n    pos: [1, 1, 0]\n    gain: -20\n    \
+                 rampLength: {length}"
+            );
+            if after {
+                events += &format!(
+                    "\n  - ID: 10\n    samplePos: {}\n    rampLength: 0",
+                    40 + length
+                );
+            }
+            let updates = updates(&format!("cluster-way-{index}"), &events);
+            let curve = Curve::new(&updates);
+            let mut track = Track::new(updates, FRAMES);
+            for at in (0..FRAMES).step_by(1280) {
+                let end = last_sample(at, 1280, FRAMES);
+                track.advance(end);
+                let source = track.source();
+                let there = curve.segment(end + 1, &mut 0).at(end + 1).position[0];
+                assert!(
+                    (source.position[0] - there).abs() < 1e-9,
+                    "{length} at {at}"
+                );
+                for (n, sample) in track.samples_of(&audio, 0, at, 1280).enumerate() {
+                    let gain = curve.gain(at + n as u64, &mut 0);
+                    assert!((sample * source.gain - 0.5 * gain).abs() < 1e-12);
+                }
+            }
+            assert!(track.source().position[0] > -0.3);
         }
     }
 
@@ -1408,7 +1468,10 @@ pub(crate) mod tests {
             (2047, [false, true]),
             (2048, [false, false]),
         ] {
-            let mut state = [Track::new(updates("cluster-ends", &louder_at(sample)))];
+            let mut state = [Track::new(
+                updates("cluster-ends", &louder_at(sample)),
+                2048,
+            )];
             let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
             let beds = Placing { pin: true };
             let read = [0, 1280].map(|at| {

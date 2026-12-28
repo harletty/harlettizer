@@ -182,16 +182,66 @@ impl Path {
     }
 }
 
-/// The gains of the objects of a programme that have a path here, a sample at a
-/// time. For a mix that takes one gain a block, which an object that fades for
-/// longer has on its samples instead.
+/// The gains of the objects of a programme that do not keep the one they start
+/// with, a sample at a time. A mix takes one gain a block, and an object is seldom
+/// silenced, or as loud as it gets, where a block ends: these have theirs on their
+/// samples instead, whether they move or not.
 #[derive(Debug, Clone, Default)]
 pub struct Gains(Vec<Option<(Path, usize)>>);
 
+/// A part of a block over which a gain goes in a straight line, from `from` at
+/// sample `first` of the block to `to`, `frames` samples later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    pub first: usize,
+    pub frames: usize,
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Fade {
+    /// The gain at sample `n` of the block, one of this part's.
+    pub fn at(&self, n: usize) -> f64 {
+        self.from + (self.to - self.from) * (n - self.first) as f64 / self.frames as f64
+    }
+}
+
 impl Gains {
-    /// By the number of each object, those without a path here too.
-    pub fn new(paths: impl IntoIterator<Item = Option<Path>>) -> Self {
-        Self(paths.into_iter().map(|path| Some((path?, 0))).collect())
+    /// By the number of each object, from its updates as the master has them:
+    /// before they are restated for whoever writes them. `None` for what has no
+    /// gain to be put on its samples.
+    pub fn new<'a>(objects: impl IntoIterator<Item = Option<&'a [Keyframe]>>) -> Self {
+        let changing = |keyframes| {
+            let path = Path::new(keyframes);
+            let first = path.segments[0].from.gain;
+            let changes = |s: &Segment| s.from.gain != first || s.to.gain != first;
+            path.segments.iter().any(changes).then_some((path, 0))
+        };
+        Self(objects.into_iter().map(|o| changing(o?)).collect())
+    }
+
+    /// The gain of object `index` over the `frames` samples from `at`, in the
+    /// straight lines it goes in: what [`Gains::of`] says of each, to write down.
+    pub fn fades(&self, index: usize, at: u64, frames: usize) -> Option<Vec<Fade>> {
+        let (path, _) = self.0.get(index)?.as_ref()?;
+        let end = at + frames as u64;
+        let first = path.segments.partition_point(|s| s.end <= at);
+        let within = path.segments[first..].iter().take_while(|s| s.start < end);
+        let fade = |s: &Segment| {
+            let (start, stop) = (s.start.max(at), s.end.min(end));
+            Fade {
+                first: (start - at) as usize,
+                frames: (stop - start) as usize,
+                from: s.at(start).gain,
+                to: s.at(stop).gain,
+            }
+        };
+        Some(within.map(fade).collect())
+    }
+
+    /// Whether no object has its gain here.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
     }
 
     /// The gain of object `index` so many samples after `at`.
@@ -293,6 +343,35 @@ mod tests {
         assert_eq!(x_at(&path, 1_000_000), 0.5);
         let gain = |t| path.segment(t, &mut 0).at(t).gain;
         assert!((gain(250) - 0.75).abs() < 1e-12);
+    }
+
+    /// Only what changes is on the samples, and what is written down of it is what
+    /// is on them.
+    #[test]
+    fn the_gains_that_change_are_on_the_samples() {
+        let fading = [
+            keyframe(0, 0.0, 0.0, 0),
+            keyframe(1000, 0.0, 1.0, 0),
+            keyframe(3000, 0.0, 0.25, 700),
+        ];
+        let still = [keyframe(0, 0.0, 0.5, 0), keyframe(1000, 1.0, 0.5, 700)];
+        let mut gains = Gains::new([None, Some(&still[..]), Some(&fading[..])]);
+        assert!(gains.of(0, 0).is_none() && gains.of(1, 0).is_none());
+        assert!(gains.fades(1, 0, 1280).is_none());
+        let path = Path::new(&fading);
+        for at in (0..5120).step_by(1280) {
+            let fades = gains.fades(2, at, 1280).unwrap();
+            assert_eq!(fades.iter().map(|f| f.frames).sum::<usize>(), 1280);
+            let mut gain = gains.of(2, at).unwrap();
+            for n in 0..1280 {
+                let written = fades.iter().rfind(|f| f.first <= n).unwrap().at(n);
+                let wanted = path.gain(at + n as u64, &mut 0);
+                assert_eq!(gain(n), wanted);
+                assert!((written - wanted).abs() < 1e-12, "{at} + {n}");
+            }
+        }
+        assert_eq!(gains.of(2, 0).unwrap()(999), 0.0);
+        assert_eq!(gains.of(2, 0).unwrap()(1000), 1.0);
     }
 
     /// Before its first update an object is where and as loud as that update

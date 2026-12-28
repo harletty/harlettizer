@@ -16,6 +16,7 @@
 //! for what it guarantees and why it refuses.
 
 use crate::part::Part;
+use crate::path::Fade;
 use hz_cluster::Clustering;
 use hz_cluster::mix::Limiter;
 use hz_cluster::scene::Scene;
@@ -622,6 +623,9 @@ pub struct Overlaid {
     /// see [`Overlaid::span`]. Filled by the caller and refilled every block.
     pub kept: Vec<Option<Kept>>,
     pub voices: Vec<Voice>,
+    /// How loud each source is over the block, where that is on its samples
+    /// already and its gain is one: for the account, and only filled for it.
+    pub fades: Vec<Vec<Fade>>,
 }
 
 impl Overlaid {
@@ -726,6 +730,7 @@ impl Overlaid {
             by_element: Vec::new(),
             kept: Vec::new(),
             voices: Vec::new(),
+            fades: Vec::new(),
         })
     }
 
@@ -1359,6 +1364,13 @@ impl Overlaid {
     ///                                     the block from `from` to `to`
     /// g <source> <gain>                   the source's own gain, applied before
     ///                                     the weight, as `hz_cluster::mix` does
+    /// f <source> <first> <frames> <from> <to>
+    ///                                     and what its samples had been
+    ///                                     multiplied by before that, where its
+    ///                                     gain does not stay the same: a straight
+    ///                                     line over this many samples of the
+    ///                                     block from its sample `first`, `to`
+    ///                                     being the gain of the sample after them
     /// ```
     #[allow(clippy::too_many_arguments)]
     fn write_report(
@@ -1382,6 +1394,7 @@ impl Overlaid {
             sources,
             slotted,
             channels,
+            fades,
             ..
         } = self;
         let Some(out) = report.as_mut() else {
@@ -1407,6 +1420,15 @@ impl Overlaid {
             }
             let row = carried + index;
             writeln!(out, "g {index} {:.17e}", gains[row])?;
+            for fade in fades.get(index).into_iter().flatten() {
+                let Fade {
+                    first,
+                    frames,
+                    from,
+                    to,
+                } = fade;
+                writeln!(out, "f {index} {first} {frames} {from:.17e} {to:.17e}")?;
+            }
             for (element, &to) in mix[row].iter().enumerate().take(elements) {
                 let was = from
                     .get(row)

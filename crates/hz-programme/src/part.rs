@@ -34,13 +34,6 @@ pub enum Part {
     Object {
         channel: usize,
         keyframes: Vec<Keyframe>,
-        /// Whether one of them moves it all the way to the next
-        /// ([`cadence::glides`]), or for longer than a payload can say
-        /// ([`cadence::too_long`]). What
-        /// places an object where an update sends it, as a fold does, has it
-        /// there long before it is: it wants the path in short ramps
-        /// ([`cadence::short_ramps`]).
-        slides: bool,
     },
 }
 
@@ -140,14 +133,10 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
                     position,
                 });
             }
-            TypeDefinition::Objects => {
-                let keyframes = keyframes_of(track.format, track.start, described.sample_rate);
-                rest.push(Part::Object {
-                    channel: track.source_channel,
-                    slides: cadence::too_long(&keyframes) || cadence::glides(&keyframes),
-                    keyframes,
-                })
-            }
+            TypeDefinition::Objects => rest.push(Part::Object {
+                channel: track.source_channel,
+                keyframes: keyframes_of(track.format, track.start, described.sample_rate),
+            }),
             other => eprintln!("note: track {} is `{other}` audio; left out", track.number),
         }
     }
@@ -437,14 +426,12 @@ mod tests {
         let object = Part::Object {
             channel: 2,
             keyframes: vec![first],
-            slides: false,
         };
         assert_eq!(object.initial(), first);
         assert_eq!(object.channel(), 2);
         let unplaced = Part::Object {
             channel: 2,
             keyframes: Vec::new(),
-            slides: false,
         };
         assert_eq!(unplaced.initial().gain, 0.0);
         assert_eq!(Part::Lfe { channel: 0 }.origin(), None);
