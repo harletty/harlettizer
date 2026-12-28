@@ -32,8 +32,10 @@
 
 mod asf;
 mod asf_tables;
+pub mod aspx;
 mod aspx_tables;
 pub mod dsi;
+pub mod extender;
 pub mod frame;
 mod framing;
 mod huffman;
@@ -41,6 +43,7 @@ mod masking;
 mod mdct;
 pub mod oamd;
 pub mod presentation;
+pub mod qmf;
 mod qmf_tables;
 mod reserve;
 mod shape;
