@@ -425,8 +425,8 @@ fn level_of(energy: f64) -> i8 {
 /// others of its group next to nothing, so that the group is too quiet by its
 /// width. The limiter then makes all of its own group, which is several of
 /// these, louder by one factor, up to what is wanted in all: the levels are
-/// what comes out right after it. A group in two of the limiter's counts in the
-/// first: with a crossover at 7500 or 7875 Hz only, and by 1.5 dB at most.
+/// what comes out right after it. One group is to be in one of the limiter's if
+/// there is a tone, see [`parted`]; otherwise that makes nothing louder.
 fn levels(
     slots: &[Slot],
     groups: &Groups,
@@ -471,6 +471,15 @@ fn levels(
         }
     }
     levels
+}
+
+/// Whether each group is in one of the limiter's. The finer ones are. With a
+/// crossover at 7500 or 7875 Hz one of the coarser is in two, and one level
+/// cannot make up for what the limiter does in the one and not in the other.
+fn parted(groups: &Groups, high: bool) -> bool {
+    let borders = groups.signal(high);
+    let limiter = groups.limiter();
+    limiter.iter().all(|border| borders.contains(border))
 }
 
 /// Pseudocode 83 the other way.
@@ -541,7 +550,7 @@ impl Signal {
         if effort == Effort::Nothing {
             return Interval::silent(one.0);
         }
-        let (framing, high) = match (effort, &mut draw) {
+        let (framing, mut high) = match (effort, &mut draw) {
             (Effort::Whole, Some(draw)) => {
                 let framing = draw.framing(start, open, closes);
                 let first = draw.below(2) == 0;
@@ -562,6 +571,9 @@ impl Signal {
         if effort == Effort::Whole {
             (whitening, floors[0], tones) = self.texture(groups, framing.span());
             floors[1] = floors[0];
+            if tones != 0 && draw.is_none() && !parted(groups, false) {
+                high = [true; MOST_ENVELOPES];
+            }
         }
         let envelopes: [Envelope; MOST_ENVELOPES] = std::array::from_fn(|index| {
             let levels = match index < framing.envelopes() {
@@ -1463,6 +1475,50 @@ mod tests {
         // No filter does for it here, after what a decoder has to take it from.
         let floor = interval.floors()[0].levels[1];
         assert!(floor < 7, "{interval:?}");
+    }
+
+    /// With each crossover there is, a level is of what one group of the limiter
+    /// has wherever there is a tone, and what is beside it as loud as it was.
+    #[test]
+    fn a_tone_makes_nothing_quiet_that_the_limiter_leaves() {
+        let mut coarse = Vec::new();
+        let mut crossovers: Vec<_> = (0..=24_000).step_by(100).map(Extension::above).collect();
+        crossovers.dedup_by_key(|extension| extension.crossover());
+        for extension in crossovers {
+            let groups = extension.groups();
+            assert!(parted(&groups, true), "{}", extension.crossover());
+            if !parted(&groups, false) {
+                coarse.push(extension);
+            }
+        }
+        let hertz: Vec<u32> = coarse.iter().map(Extension::crossover).collect();
+        assert_eq!(hertz, [7500, 7875]);
+        for extension in coarse {
+            let groups = extension.groups();
+            let tones = [17_062.5, 18_187.5].map(|hz| tone(hz, 0.1));
+            let mut source = noise(0.01);
+            let mut above = Above::new(extension, 1);
+            let mut extender = extender::Extender::new(&groups);
+            let (mut was, mut is) = (0.0, 0.0);
+            let mut played = Vec::new();
+            for frame in 0..FRAMES {
+                let sample = |n| source() + tones.iter().map(|tone| tone(n)).sum::<f32>();
+                let samples: Vec<f32> = (frame * FRAME..).take(FRAME).map(sample).collect();
+                above.code(&[&samples], true, true, usize::MAX);
+                let signal = &above.signals[0];
+                // What a decoder has, up to what it knows of the next frame.
+                let coded = &signal.slots[KNOWN - FRAME_SLOTS..KNOWN];
+                extender.frame(coded, Some(&signal.now), &mut played);
+                if frame >= 8 {
+                    assert_ne!(signal.now.tones, 0);
+                    let beside = 59..*groups.signal(true).last().unwrap();
+                    was += energy(&signal.slots[kept(0..SLOTS)], beside.clone());
+                    is += energy(&played, beside);
+                }
+            }
+            let off = 10.0 * (is / was).log10();
+            assert!(off.abs() < 1.5, "{}: {off}", extension.crossover());
+        }
     }
 
     /// Each group comes back as loud as it was, one with a tone and those that
