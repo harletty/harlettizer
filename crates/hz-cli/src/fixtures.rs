@@ -1,9 +1,9 @@
 //! What the tests encode: a small master written for them, and a place
 //! under `target/` to write it and their outputs.
 
-use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
 use hz_io::adm::model::AudioFormatExtended;
+use hz_io::adm::{bw64, xml};
 use hz_io::container::wav::{RiffKind, Slot, WavReader, WavWriter};
 use std::path::{Path, PathBuf};
 
@@ -221,10 +221,25 @@ pub(crate) fn bw64_with_tracks(
     edit: impl Fn(&mut Chna, &mut AudioFormatExtended),
     sound: impl Fn(u64, usize, i32) -> i32,
 ) -> PathBuf {
+    let written = |chna: &mut Chna, adm: &mut AudioFormatExtended| {
+        edit(chna, adm);
+        xml::to_xml(adm)
+    };
+    bw64_written(converted, name, written, sound)
+}
+
+/// [`bw64_with_tracks`], its description the text that `written` makes of it.
+pub(crate) fn bw64_written(
+    converted: &Path,
+    name: &str,
+    written: impl Fn(&mut Chna, &mut AudioFormatExtended) -> String,
+    sound: impl Fn(u64, usize, i32) -> i32,
+) -> PathBuf {
     let mut reader = WavReader::open(converted).unwrap();
     let mut description = bw64::read(converted, &reader).unwrap().unwrap();
-    edit(&mut description.chna, &mut description.parsed.adm);
-    let chunks = bw64::chunks(&description.chna, description.adm());
+    let text = written(&mut description.chna, &mut description.parsed.adm);
+    let mut chunks = bw64::chunks(&description.chna, description.adm());
+    chunks[1].body = text.into_bytes();
     let layout = [
         Slot::Ds64,
         Slot::Fmt,

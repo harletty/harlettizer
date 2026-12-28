@@ -283,12 +283,21 @@ fn read_object(
 ) -> Result<AudioObject> {
     let mut packs = Vec::new();
     let mut uids = Vec::new();
+    let importance = attrs.0.get("importance");
+    let mut overall: Vec<_> = importance
+        .map(|of| format!("importance {of}"))
+        .into_iter()
+        .collect();
     read_children(
         path,
         reader,
         parsed,
         &["audioPackFormatIDRef", "audioTrackUIDRef"],
-        |name, _, text| match name {
+        |name, attrs, text| match name {
+            "gain" | "mute" | "positionOffset" => {
+                overall.push(format!("{name} {:?} {text}", attrs.0));
+                Child::NotModelled
+            }
             "audioPackFormatIDRef" => {
                 packs.push(text.to_string());
                 Child::Read
@@ -307,6 +316,7 @@ fn read_object(
         duration: attrs.time(path, "duration")?,
         pack_format_refs: packs,
         track_uid_refs: uids,
+        overall,
     })
 }
 
@@ -1339,6 +1349,7 @@ mod tests {
                 duration: Some(Time::at_sample(96_000, 48_000)),
                 pack_format_refs: vec!["AP_00031001".into()],
                 track_uid_refs: vec!["ATU_00000001".into()],
+                overall: Vec::new(),
             }],
             pack_formats: vec![AudioPackFormat {
                 id: "AP_00031001".into(),
@@ -2167,11 +2178,15 @@ mod tests {
     #[test]
     fn an_unmodelled_element_is_reported_not_dropped_in_silence() {
         let xml = "<audioFormatExtended>\
-             <audioObject audioObjectID=\"AO_1001\" audioObjectName=\"o\">\
+             <audioObject audioObjectID=\"AO_1001\" audioObjectName=\"o\" importance=\"5\">\
              <gain>0.5</gain></audioObject>\
              <audioMatrixThing/></audioFormatExtended>";
         let parsed = parse(Path::new("t.wav"), xml).unwrap();
         assert_eq!(parsed.adm.objects.len(), 1);
+        assert_eq!(
+            parsed.adm.objects[0].overall,
+            ["importance 5", "gain {} 0.5"]
+        );
         assert_eq!(parsed.ignored.elements.get("gain"), Some(&1));
         assert_eq!(parsed.ignored.elements.get("audioMatrixThing"), Some(&1));
     }

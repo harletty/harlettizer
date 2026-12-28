@@ -195,9 +195,16 @@ BS.2127-0 § 6.5). Those times are added up as they are written and rounded to a
 sample once: 1001/30000 s after 1001/30000 s is sample 3203, and not twice 1602.
 What its tracks hold before that, or from the end of its
 `duration` on, is silence, to the sample: for every encoder and for `convert`,
-and for a bed as for an object. One that states neither sounds all through. A
-track of objects that sound at different times is refused: a stream has one
-element for it.
+and for a bed as for an object. One that states neither sounds all through.
+
+A track can be shared by several elements in ADM, and what is written has one
+for each. A file where that would lose one is refused, by every encoder and by
+`convert`, with the number of the track and the names of the two: objects that
+differ in where they are, how loud, or when, two speakers, a speaker and an
+object, or any that differ of another type. Those that all say the same are
+written once, which is 6 dB below the two of them added up. One that is silent
+all through is left out: an object with a gain of 0 or no position, or anything
+with no time in the file.
 
 A duration past the end of the file is to its end. So is one that is short of it
 by no more than five digits of a second can be, in a file that writes its times

@@ -225,7 +225,7 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         adm: description.parsed.adm,
         sample_rate,
     };
-    let sounds = Sounds::of(input, &described, source.pcm.channels, reader.frames())?;
+    let sounds = Sounds::of(input, &mut described, source.pcm.channels, reader.frames())?;
     if curves {
         let starts = starts(input, &mut described, source.pcm.channels as usize)?;
         curve(
@@ -324,8 +324,11 @@ fn report(notes: &[String]) {
 mod tests {
     use super::*;
     use crate::fixtures;
-    use hz_io::adm::chna::Chna;
-    use hz_io::adm::model::{JumpPosition, Position};
+    use hz_io::adm::chna::{AudioId, Chna};
+    use hz_io::adm::model::{
+        AudioChannelFormat, AudioObject, JumpPosition, Position, TypeDefinition,
+    };
+    use hz_io::adm::xml;
     use hz_programme::source::Source;
     use hz_programme::{Part, parts_of};
     use hz_render::Keyframe;
@@ -506,30 +509,259 @@ mod tests {
         assert!(heard(&set) == expected);
     }
 
-    /// Two that share a track are fine at the same time, and refused at others,
-    /// before anything is written.
+    /// A file with a second element on `track`, a copy of the one that is there which
+    /// `edit` has changed, or that one: `[theirs, copy]`, as object and format.
+    fn shared(
+        input: &Path,
+        track: usize,
+        edit: impl Fn([(&mut AudioObject, &mut AudioChannelFormat); 2]),
+    ) -> PathBuf {
+        let converted = input.with_file_name("converted.wav");
+        run(input, &converted, 0, false).unwrap();
+        let add = |chna: &mut Chna, adm: &mut AudioFormatExtended| {
+            let entry = chna.ids[track].clone();
+            let mut uid = adm.track_uids[track].clone();
+            let mut format = adm.channel_format_for_track(&uid.uid).unwrap().clone();
+            let of = |o: &AudioObject| o.track_uid_refs.contains(&uid.uid);
+            let theirs = adm.objects.iter().position(of).unwrap();
+            let mut object = adm.objects[theirs].clone();
+            let id = format.id.clone();
+            (object.id, object.name) = ("AO_1FFF".into(), "the second".into());
+            adm.objects[theirs].name = "the first".into();
+            format.id = format!("{}FFF", &id[..id.len() - 3]);
+            uid.uid = "ATU_00000FFF".into();
+            uid.channel_format_ref = Some(format.id.clone());
+            object.track_uid_refs = vec![uid.uid.clone()];
+            chna.ids.push(AudioId {
+                uid: uid.uid.clone(),
+                ..entry
+            });
+            let mine = adm.channel_formats.iter_mut().find(|f| f.id == id);
+            edit([
+                (&mut adm.objects[theirs], mine.unwrap()),
+                (&mut object, &mut format),
+            ]);
+            adm.objects.push(object);
+            adm.channel_formats.push(format);
+            adm.track_uids.push(uid);
+        };
+        fixtures::bw64_with_tracks(&converted, "shared.wav", add, |_, _, sample| sample)
+    }
+
+    /// Refused by what every encoder opens a file with, and by `convert`, with the
+    /// track and both names, and before anything is written.
+    fn refused(shared: &Path) {
+        let set = shared.with_file_name("shared.atmos");
+        for curves in [false, true] {
+            let errors = [
+                Source::open(shared, None).err().unwrap(),
+                run(shared, &set, 0, curves).unwrap_err(),
+            ];
+            for error in errors.map(|error| error.to_string()) {
+                for said in [
+                    "track 2 ",
+                    "`the first` (AO_",
+                    "`the second` (AO_1FFF, ATU_",
+                ] {
+                    assert!(error.contains(said), "{error}");
+                }
+            }
+            assert!(!set.exists());
+        }
+    }
+
+    /// Read, and converted, as the file `alone` is.
+    fn as_alone(shared: &Path, alone: &Path) {
+        assert!(heard(shared) == heard(alone));
+        let set = shared.with_file_name("shared.atmos");
+        run(shared, &set, 0, false).unwrap();
+        assert!(heard(&set) == heard(alone));
+        std::fs::remove_file(set).unwrap();
+    }
+
     #[test]
-    fn objects_that_share_a_track_at_different_times_are_refused() {
+    fn a_second_object_on_a_track_that_is_not_the_first_is_refused() {
+        type Edit = fn(&mut AudioObject, &mut AudioChannelFormat);
         let dir = fixtures::scratch("convert", "shared-track");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        let edits: [(&str, Edit); 8] = [
+            ("place", |_, format| {
+                let position = Position::Cartesian {
+                    x: 0.5,
+                    y: 0.0,
+                    z: 0.0,
+                };
+                format.blocks[4].position = Some(position);
+            }),
+            ("gain", |_, format| format.blocks[4].gain = Some(0.5)),
+            ("move", |_, format| format.blocks[4].jump_position = None),
+            ("width", |_, format| format.blocks[4].width = Some(0.5)),
+            ("importance", |_, format| {
+                format.blocks[4].importance = Some(5)
+            }),
+            ("a block less", |_, format| drop(format.blocks.remove(4))),
+            ("start", |object, _| object.start = at(4000)),
+            ("duration", |object, _| object.duration = at(4000)),
+        ];
+        for (what, edit) in edits {
+            println!("{what}");
+            refused(&shared(&input, 1, |[_, (object, format)]| {
+                edit(object, format)
+            }));
+        }
+    }
+
+    /// What an `audioObject` states for the whole of itself, which nothing is made of.
+    #[test]
+    fn objects_on_a_track_that_differ_as_a_whole_are_refused() {
+        let dir = fixtures::scratch("convert", "shared-overall");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        let same = shared(&input, 1, |_| ());
+        let with = |first: &str, second: &str| {
+            let text = |_: &mut Chna, adm: &mut AudioFormatExtended| {
+                let mut text = xml::to_xml(adm);
+                for (name, stated) in [("the first", first), ("the second", second)] {
+                    let named = text.find(&format!("audioObjectName=\"{name}\"")).unwrap();
+                    let end = named + text[named..].find('>').unwrap() + 1;
+                    text.insert_str(end, stated);
+                }
+                text
+            };
+            fixtures::bw64_written(&same, "overall.wav", text, |_, _, sample| sample)
+        };
+        let alone = input.with_file_name("converted.wav");
+        let quiet = "<gain>0.25</gain>";
+        as_alone(&with(quiet, quiet), &alone);
+        refused(&with("", quiet));
+        refused(&with(quiet, ""));
+        refused(&with("", "<gain gainUnit=\"dB\">-6</gain>"));
+        refused(&with("", "<mute>1</mute>"));
+        let offset = |axis| format!("<positionOffset coordinate=\"{axis}\">0.5</positionOffset>");
+        refused(&with(&offset("X"), &offset("Y")));
+    }
+
+    /// One after the other: each is heard, and there is one element for both.
+    #[test]
+    fn objects_in_turn_on_a_track_are_refused() {
+        let dir = fixtures::scratch("convert", "shared-in-turn");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        refused(&shared(&input, 1, |[(first, _), (second, _)]| {
+            first.duration = at(4000);
+            second.start = at(4000);
+        }));
+    }
+
+    #[test]
+    fn a_second_object_that_says_what_the_first_does_is_left_out() {
+        let dir = fixtures::scratch("convert", "shared-same");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        let shared = shared(&input, 1, |_| ());
+        as_alone(&shared, &input.with_file_name("converted.wav"));
+    }
+
+    /// Whichever of the two it is: the other is the one that is written.
+    #[test]
+    fn an_object_that_is_silent_all_through_is_left_out() {
+        type Edit = fn(&mut AudioObject, &mut AudioChannelFormat);
+        let dir = fixtures::scratch("convert", "shared-silent");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        let edits: [Edit; 4] = [
+            |_, format| {
+                for block in &mut format.blocks {
+                    block.gain = Some(0.0);
+                }
+            },
+            |_, format| {
+                for block in &mut format.blocks {
+                    block.position = None;
+                }
+            },
+            |object, _| object.start = at(FRAMES),
+            // Loud, but after its end.
+            |object, format| {
+                object.duration = at(1000);
+                format.blocks[0].gain = Some(0.0);
+            },
+        ];
+        for edit in edits {
+            for silent in [0, 1] {
+                let shared = shared(&input, 1, |mut both| {
+                    let (object, format) = &mut both[silent];
+                    edit(object, format);
+                });
+                as_alone(&shared, &input.with_file_name("converted.wav"));
+            }
+        }
+        // Heard for one block only, it is heard.
+        refused(&shared(&input, 1, |[_, (_, format)]| {
+            for block in &mut format.blocks[1..] {
+                block.gain = Some(0.0);
+            }
+        }));
+    }
+
+    /// Whichever of the two is the first.
+    #[test]
+    fn a_speaker_and_an_object_on_a_track_are_refused() {
+        let dir = fixtures::scratch("convert", "shared-kinds");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        for speaker in [0, 1] {
+            let shared = shared(&input, 1, |mut both| {
+                let format = &mut both[speaker].1;
+                format.type_definition = TypeDefinition::DirectSpeakers;
+                format.blocks.truncate(1);
+                let block = &mut format.blocks[0];
+                (block.rtime, block.duration, block.jump_position) = (None, None, None);
+                block.speaker_label = Some("M+030".into());
+            });
+            let kinds: Vec<_> = {
+                let reader = WavReader::open(&shared).unwrap();
+                let adm = bw64::read(&shared, &reader).unwrap().unwrap().parsed.adm;
+                let ids = ["ATU_00000002", "ATU_00000FFF"].into_iter();
+                ids.map(|id| adm.channel_format_for_track(id).unwrap().type_definition)
+                    .collect()
+            };
+            assert_eq!(kinds[speaker], TypeDefinition::DirectSpeakers);
+            assert_eq!(kinds[1 - speaker], TypeDefinition::Objects);
+            refused(&shared);
+        }
+    }
+
+    /// Two objects can be of one track UID, and so of the same blocks.
+    #[test]
+    fn objects_that_share_a_track_uid_are_refused_unless_they_are_the_same() {
+        let dir = fixtures::scratch("convert", "shared-uid");
         let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
-        for (start, fine) in [(0, true), (4000, false)] {
+        for (start, fine) in [(0, true), (4000, false), (FRAMES, true)] {
             let shared = bw64_with(
                 &input,
                 "shared.wav",
                 |adm| {
                     let mut other = adm.objects[1].clone();
-                    other.id = "AO_1FFF".into();
+                    (other.id, other.name) = ("AO_1FFF".into(), "the second".into());
+                    adm.objects[1].name = "the first".into();
                     other.start = at(start);
                     adm.objects.push(other);
                 },
                 |_, _, sample| sample,
             );
-            assert_eq!(Source::open(&shared, None).is_ok(), fine);
-            let set = dir.join("shared.atmos");
-            assert_eq!(run(&shared, &set, 0, false).is_ok(), fine);
-            assert_eq!(set.exists(), fine);
-            let _ = std::fs::remove_file(set);
+            match fine {
+                true => as_alone(&shared, &input.with_file_name("converted.wav")),
+                false => refused(&shared),
+            }
         }
+    }
+
+    /// A speaker feed is where its label says.
+    #[test]
+    fn two_speakers_on_a_track_are_refused_unless_they_are_the_same() {
+        let dir = fixtures::scratch("convert", "shared-speakers");
+        let input = fixtures::master_with(&dir, FRAMES as usize, 1);
+        let same = shared(&input, 1, |_| ());
+        as_alone(&same, &input.with_file_name("converted.wav"));
+        refused(&shared(&input, 1, |[_, (_, format)]| {
+            format.blocks[0].speaker_label = Some("M+000".into());
+        }));
     }
 
     /// Objects that share a description of their moves, and start at other parts of

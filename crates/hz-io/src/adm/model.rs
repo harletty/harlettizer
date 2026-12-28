@@ -161,6 +161,9 @@ pub struct AudioObject {
     pub duration: Option<Time>,
     pub pack_format_refs: Vec<String>,
     pub track_uid_refs: Vec<String>,
+    /// What it states for all of its tracks at once, of how loud or where they are,
+    /// as it is written. Nothing is made of it but to tell two objects apart.
+    pub overall: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

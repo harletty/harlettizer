@@ -8,9 +8,10 @@
 use crate::cadence::{LONGEST, ended, ramps_by_step, ramps_within, too_long};
 use crate::curve::PAYLOAD_GRID;
 use crate::part::Redrawn;
+use hz_core::speakers::master_name_for_label;
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
-use hz_io::adm::chna::Chna;
+use hz_io::adm::chna::{AudioId, Chna};
 use hz_io::adm::model::{
     AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position, TypeDefinition,
 };
@@ -24,6 +25,7 @@ use hz_io::master::MasterSet;
 use hz_io::project;
 use hz_render::{Keyframe, Mode};
 use std::path::{Path, PathBuf};
+use std::ptr;
 
 /// What both kinds of input boil down to: an ADM description and a reader.
 pub struct Described {
@@ -32,6 +34,155 @@ pub struct Described {
     /// The audio's, which the description's times are written at whatever a
     /// master set's metadata declares.
     pub sample_rate: u32,
+}
+
+impl Described {
+    /// What sounds on track `number` of a file of `frames`: one for each entry of the
+    /// `chna`, and for each `audioObject` that one belongs to.
+    fn elements(&self, path: &Path, number: u16, frames: u64) -> Result<Vec<Element<'_>>> {
+        let mut elements = Vec::new();
+        let ids = self.chna.ids.iter();
+        for entry in ids.filter(|id| id.track_index == number && !id.is_silent()) {
+            let Some(format) = self.adm.channel_format_for_track(&entry.uid) else {
+                return Err(resolves_to_nothing(path, entry));
+            };
+            let mut objects: Vec<_> = self.adm.objects_of_track(&entry.uid).map(Some).collect();
+            if objects.is_empty() {
+                objects.push(None);
+            }
+            for object in objects {
+                let span = span_of(Some(format), object, self.sample_rate, frames);
+                let mut keyframes = Vec::new();
+                if format.type_definition == TypeDefinition::Objects {
+                    let start = object.and_then(|object| object.start);
+                    keyframes = unclamped(format, start, self.sample_rate);
+                    keyframes.retain(|keyframe| keyframe.sample_pos < span.end);
+                }
+                elements.push(Element {
+                    uid: &entry.uid,
+                    object,
+                    format,
+                    span,
+                    keyframes,
+                });
+            }
+        }
+        Ok(elements)
+    }
+
+    /// Leave each of a file's `channels` tracks one element, the first that is heard:
+    /// a writer has one for the sound of a track. The file has `frames`.
+    ///
+    /// Of elements that share a track, those that are silent all through are left
+    /// out, and so are those that say what the first says. Any other is refused: it
+    /// would be lost, and nothing would tell.
+    fn settle_tracks(&mut self, path: &Path, channels: u32, frames: u64) -> Result<()> {
+        for number in 1..=channels as u16 {
+            let ids = self.chna.ids.iter();
+            let mut ids = ids.filter(|id| id.track_index == number && !id.is_silent());
+            let (first, second) = (ids.next(), ids.next());
+            let Some(first) = first else { continue };
+            if second.is_none() && self.adm.objects_of_track(&first.uid).count() < 2 {
+                continue;
+            }
+            let elements = self.elements(path, number, frames)?;
+            let mut heard = elements.iter().filter(|element| !element.is_silent());
+            let kept = heard.next().unwrap_or(&elements[0]);
+            if let Some(other) = heard.find(|other| !other.says_what(kept)) {
+                return Err(Error::unsupported(
+                    path,
+                    format!(
+                        "track {number} is shared by {} and {}, which are not the same: what \
+                         is written has one element for a track, and would leave one of them out",
+                        kept.name(),
+                        other.name()
+                    ),
+                ));
+            }
+            let uid = kept.uid.clone();
+            let mut objects = self.adm.objects.iter();
+            let index = objects.position(|of| kept.object.is_some_and(|kept| ptr::eq(kept, of)));
+            let mut found = false;
+            self.chna.ids.retain(|id| {
+                let on_it = id.track_index == number && !id.is_silent();
+                let keep = !on_it || id.uid == uid && !found;
+                found |= on_it && keep;
+                keep
+            });
+            for (other, object) in self.adm.objects.iter_mut().enumerate() {
+                if Some(other) != index {
+                    object.track_uid_refs.retain(|of| *of != uid);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What one entry of a file's `chna` puts on its track, as part of one `audioObject`.
+struct Element<'a> {
+    uid: &'a String,
+    object: Option<&'a AudioObject>,
+    format: &'a AudioChannelFormat,
+    span: Span,
+    /// Of an object, where it is and how loud while it sounds.
+    keyframes: Vec<Keyframe>,
+}
+
+impl Element<'_> {
+    /// Whether nothing is ever heard of it. An object that is never told where it
+    /// is has no keyframes, and is not.
+    fn is_silent(&self) -> bool {
+        let object = self.format.type_definition == TypeDefinition::Objects;
+        self.span.start >= self.span.end || object && self.keyframes.iter().all(|k| k.gain == 0.0)
+    }
+
+    /// Whether it is the other, for all that is read of either: its importance too,
+    /// which a fold weighs an object by and `convert` writes.
+    fn says_what(&self, other: &Self) -> bool {
+        let kind = self.format.type_definition;
+        let speaker = |element: &Self| {
+            let block = element.format.blocks.first()?;
+            let label = block.speaker_label.clone()?;
+            Some(master_name_for_label(&label).map_or(label, str::to_string))
+        };
+        let overall = |element: &Self| element.object.map_or(&[][..], |object| &object.overall);
+        kind == other.format.type_definition
+            && overall(self) == overall(other)
+            && self.span == other.span
+            && match kind {
+                TypeDefinition::Objects => self.keyframes == other.keyframes,
+                TypeDefinition::DirectSpeakers => speaker(self) == speaker(other),
+                _ => self.format.blocks == other.format.blocks,
+            }
+    }
+
+    /// What a message calls it: as its `audioObject` is named, and the ID of that,
+    /// since many are named alike, with its track UID, since one can have many.
+    fn name(&self) -> String {
+        let (name, id) = match self.object {
+            Some(object) => (&object.name, &object.id),
+            None => (&self.format.name, &self.format.id),
+        };
+        format!("`{name}` ({id}, {})", self.uid)
+    }
+}
+
+/// [`keyframes_of`], with the width as the block has it: `convert` writes that one.
+fn unclamped(format: &AudioChannelFormat, start: Option<Time>, rate: u32) -> Vec<Keyframe> {
+    let mut keyframes = keyframes_of(format, start, rate);
+    for (keyframe, placed) in keyframes.iter_mut().zip(format.placed(start, rate)) {
+        keyframe.spread = placed.block.width.unwrap_or(0.0);
+    }
+    keyframes
+}
+
+fn resolves_to_nothing(path: &Path, entry: &AudioId) -> Error {
+    let (number, uid) = (entry.track_index, &entry.uid);
+    Error::malformed(
+        path,
+        format!("track {number} references `{uid}`, which resolves to nothing"),
+    )
 }
 
 /// An opened input: its description, its sample layout, and its frames.
@@ -132,12 +283,12 @@ impl Source {
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
             description.adm().check_speaker_gains(path)?;
             let format = reader.format().pcm;
-            let described = Described {
+            let mut described = Described {
                 chna: description.chna,
                 adm: description.parsed.adm,
                 sample_rate: format.sample_rate_hz(),
             };
-            let sounds = Sounds::of(path, &described, format.channels, reader.frame_count())?;
+            let sounds = Sounds::of(path, &mut described, format.channels, reader.frame_count())?;
             Ok(Self {
                 reader: Box::new(reader),
                 described,
@@ -228,12 +379,19 @@ pub struct Sounds {
 impl Sounds {
     /// Of a file of `channels` channels and `frames` frames, by its description.
     ///
-    /// A track that objects share at different times is refused: a writer has
-    /// one element for it, and would leave out the sound of all of them but one.
-    pub fn of(path: &Path, described: &Described, channels: u32, frames: u64) -> Result<Self> {
+    /// First each track is left one element, and refused where that would lose
+    /// another: see [`Described`].
+    pub fn of(path: &Path, described: &mut Described, channels: u32, frames: u64) -> Result<Self> {
+        described.settle_tracks(path, channels, frames)?;
         let mut spans = Vec::new();
         for number in 1..=channels as u16 {
-            let span = span_of(path, described, number, frames)?;
+            let mut ids = described.chna.ids.iter();
+            let Some(entry) = ids.find(|id| id.track_index == number && !id.is_silent()) else {
+                continue;
+            };
+            let format = described.adm.channel_format_for_track(&entry.uid);
+            let object = described.adm.objects_of_track(&entry.uid).next();
+            let span = span_of(format, object, described.sample_rate, frames);
             if span.start > 0 || span.end < frames {
                 spans.push((usize::from(number - 1), span));
             }
@@ -258,13 +416,6 @@ impl Sounds {
     }
 }
 
-/// The `audioObject`s that track `number` belongs to.
-fn objects_of(described: &Described, number: u16) -> impl Iterator<Item = &AudioObject> {
-    let uids = described.chna.ids.iter();
-    let uids = uids.filter(move |id| id.track_index == number && !id.is_silent());
-    uids.flat_map(|id| described.adm.objects_of_track(&id.uid))
-}
-
 /// Whether an `audioObject` that lasts so long can be one to the end of a file of
 /// `frames`, its times cut short as they were written. Over 48 kHz a sample is less
 /// than what they lose.
@@ -276,47 +427,36 @@ fn may_be_to_the_end(object: &AudioObject, duration: Time, frames: u64, rate: u3
     u128::from(frames) * 1_000_000_000 < (said + lost) * u128::from(rate)
 }
 
-/// When track `number` of a file of `frames` sounds: as long as the
+/// When what is on a track of a file of `frames` sounds: as long as the
 /// `audioObject` it belongs to, or always where there is none, or where nothing
 /// is made of its type.
-fn span_of(path: &Path, described: &Described, number: u16, frames: u64) -> Result<Span> {
-    let rate = described.sample_rate;
-    let always = Span {
-        start: 0,
-        end: frames,
-    };
-    let mut uids = described.chna.ids.iter();
-    let format = uids
-        .find(|id| id.track_index == number && !id.is_silent())
-        .and_then(|id| described.adm.channel_format_for_track(&id.uid));
+fn span_of(
+    format: Option<&AudioChannelFormat>,
+    object: Option<&AudioObject>,
+    rate: u32,
+    frames: u64,
+) -> Span {
     let made = [TypeDefinition::Objects, TypeDefinition::DirectSpeakers];
-    if !format.is_some_and(|format| made.contains(&format.type_definition)) {
-        return Ok(always);
-    }
-    let mut found: Option<Span> = None;
-    for object in objects_of(described, number) {
-        let start = Time::sum_to_samples(object.start, rate);
-        let end = object.duration.map_or(frames, |duration| {
-            let end = Time::sum_to_samples(object.start.into_iter().chain([duration]), rate);
-            if end >= frames || may_be_to_the_end(object, duration, frames, rate) {
-                frames
-            } else {
-                end
-            }
-        });
-        let span = Span {
-            start: start.min(frames),
-            end,
+    let made = format.is_some_and(|format| made.contains(&format.type_definition));
+    let Some(object) = object.filter(|_| made) else {
+        return Span {
+            start: 0,
+            end: frames,
         };
-        if found.is_some_and(|found| found != span) {
-            return Err(Error::unsupported(
-                path,
-                format!("track {number} is shared by objects that sound at different times"),
-            ));
+    };
+    let start = Time::sum_to_samples(object.start, rate);
+    let end = object.duration.map_or(frames, |duration| {
+        let end = Time::sum_to_samples(object.start.into_iter().chain([duration]), rate);
+        if end >= frames || may_be_to_the_end(object, duration, frames, rate) {
+            frames
+        } else {
+            end
         }
-        found = Some(span);
+    });
+    Span {
+        start: start.min(frames),
+        end,
     }
-    Ok(found.unwrap_or(always))
 }
 
 /// One track of a description, resolved to the channel format that describes
@@ -366,18 +506,12 @@ pub fn tracks<'a>(
             continue;
         };
         let Some(format) = described.adm.channel_format_for_track(&entry.uid) else {
-            return Err(Error::malformed(
-                path,
-                format!(
-                    "track {number} references `{}`, which resolves to nothing",
-                    entry.uid
-                ),
-            ));
+            return Err(resolves_to_nothing(path, entry));
         };
         out.push(Track {
             number,
-            // One start for all of them: others are refused as a file is opened.
-            start: objects_of(described, number)
+            // The only one: a track is left one element as its file is opened.
+            start: (described.adm.objects_of_track(&entry.uid))
                 .next()
                 .and_then(|object| object.start),
             source_channel: usize::from(number - 1),
@@ -555,8 +689,7 @@ pub fn curve_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hz_io::adm::chna::AudioId;
-    use hz_io::adm::model::{AudioBlockFormat, AudioTrackUid, Frequency};
+    use hz_io::adm::model::{AudioBlockFormat, Frequency};
 
     fn channel_format(blocks: Vec<AudioBlockFormat>) -> AudioChannelFormat {
         AudioChannelFormat {
@@ -891,32 +1024,14 @@ mod tests {
             let object = AudioObject {
                 start,
                 duration: Some(duration),
-                track_uid_refs: vec!["ATU_00000001".into()],
                 ..AudioObject::default()
             };
-            let described = Described {
-                chna: Chna {
-                    track_count: 1,
-                    ids: vec![AudioId {
-                        track_index: 1,
-                        uid: "ATU_00000001".into(),
-                        track_ref: String::new(),
-                        pack_ref: String::new(),
-                    }],
-                },
-                adm: AudioFormatExtended {
-                    objects: vec![object],
-                    channel_formats: vec![channel_format(vec![])],
-                    track_uids: vec![AudioTrackUid {
-                        uid: "ATU_00000001".into(),
-                        channel_format_ref: Some("AC_00031001".into()),
-                        ..AudioTrackUid::default()
-                    }],
-                    ..AudioFormatExtended::default()
-                },
+            span_of(
+                Some(&channel_format(vec![])),
+                Some(&object),
                 sample_rate,
-            };
-            span_of(Path::new("a.wav"), &described, 1, frames).unwrap()
+                frames,
+            )
         };
         let late = |start, rate, frames, duration| span_of_one(Some(start), rate, frames, duration);
         let span_from = |start, rate, frames, duration| {
