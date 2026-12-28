@@ -112,8 +112,8 @@ def window(source, name):
         sys.exit(f"{name} has {len(values)} values, not {match[1]}")
     return [
         "",
-        "/// The window of both QMF banks, annex D.3, to the digits it is printed with:",
-        "/// the C array is of `float`, which rounds them.",
+        "/// The window of both QMF banks, annex D.3, each number the `f64` nearest to",
+        "/// what is printed: the C array is of `float`, which rounds them further.",
         f"pub(crate) const {name}: [f64; {len(values)}] = [",
         *(f"    {value!r}," for value in values),
         "];",
