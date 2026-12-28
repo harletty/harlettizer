@@ -140,7 +140,8 @@ fn read_format_extended(
                     }
                 }
             }
-            Event::End(_) | Event::Eof => return Ok(()),
+            Event::End(_) => return Ok(()),
+            Event::Eof => return Err(cut_short(path)),
             _ => {}
         }
     }
@@ -150,8 +151,8 @@ fn read_format_extended(
 ///
 /// `child` returns whether it consumed the element; anything it declines is
 /// noted as ignored and skipped, so no branch can drop an element by omission.
-/// One it consumed for its text is refused if it holds elements: they may be
-/// where its value is.
+/// One it consumed for its text is refused if it holds elements, which may be
+/// where its value is, or nothing: it would pass for one that is not there.
 fn read_children<F>(
     path: &Path,
     reader: &mut Reader<&[u8]>,
@@ -177,9 +178,15 @@ where
                         path,
                         format!("axml: `{name}` holds elements where its value should be"),
                     ));
+                } else if text.is_empty() {
+                    return Err(Error::malformed(
+                        path,
+                        format!("axml: `{name}` is there and holds no value"),
+                    ));
                 }
             }
-            Event::End(_) | Event::Eof => return Ok(()),
+            Event::End(_) => return Ok(()),
+            Event::Eof => return Err(cut_short(path)),
             _ => {}
         }
     }
@@ -277,7 +284,7 @@ fn read_pack_format(
     Ok(AudioPackFormat {
         id: attrs.get("audioPackFormatID"),
         name: attrs.get("audioPackFormatName"),
-        type_definition: attrs.type_definition(),
+        type_definition: attrs.type_definition(path)?,
         channel_format_refs: refs,
     })
 }
@@ -290,7 +297,7 @@ fn read_channel_format(
 ) -> Result<AudioChannelFormat> {
     let id = attrs.get("audioChannelFormatID");
     let name = attrs.get("audioChannelFormatName");
-    let type_definition = attrs.type_definition();
+    let type_definition = attrs.type_definition(path)?;
 
     let mut frequency = Frequency::default();
     let mut blocks = Vec::new();
@@ -306,21 +313,30 @@ fn read_channel_format(
                     blocks.push(read_block_format(path, reader, &child_attrs, parsed)?);
                 } else if child == "frequency" {
                     // `<frequency typeDefinition="lowPass">120</frequency>`
-                    let (text, _) = read_text(path, reader, &child)?;
-                    let value = text.trim().parse::<f64>().ok();
-                    match child_attrs.get("typeDefinition").as_str() {
-                        "lowPass" => frequency.low_pass = value,
-                        "highPass" => frequency.high_pass = value,
+                    let (text, nested) = read_text(path, reader, &child)?;
+                    let limit = match child_attrs.get("typeDefinition").as_str() {
+                        "lowPass" => &mut frequency.low_pass,
+                        "highPass" => &mut frequency.high_pass,
                         other => {
                             parsed.ignored.note(&format!("frequency[{other}]"));
+                            continue;
                         }
+                    };
+                    let value = text.parse().ok().filter(|hz: &f64| hz.is_finite());
+                    if nested || value.is_none() {
+                        return Err(Error::malformed(
+                            path,
+                            format!("the frequency `{text}` of `{id}` is no number of Hz"),
+                        ));
                     }
+                    *limit = value;
                 } else {
                     parsed.ignored.note(&child);
                     skip(path, reader, &child)?;
                 }
             }
-            Event::End(_) | Event::Eof => break,
+            Event::End(_) => break,
+            Event::Eof => return Err(cut_short(path)),
             _ => {}
         }
     }
@@ -362,6 +378,14 @@ fn read_block_format(
         match name {
             "cartesian" => block.cartesian = flag(name, text, &mut unreadable),
             "position" => {
+                // How far a speaker may stand from its place is not its place.
+                match attrs.0.get("bound").map(String::as_str) {
+                    None => {}
+                    Some("min" | "max") => return Ok(false),
+                    Some(bound) => {
+                        unreadable = Some(("position bound".to_string(), bound.to_string()));
+                    }
+                }
                 positioned = true;
                 let value = finite(name, text, &mut unreadable);
                 match attrs.get("coordinate").as_str() {
@@ -371,7 +395,9 @@ fn read_block_format(
                     "azimuth" => polar[0] = value,
                     "elevation" => polar[1] = value,
                     "distance" => polar[2] = value,
-                    _ => return Ok(false),
+                    axis => {
+                        unreadable = Some(("position coordinate".to_string(), axis.to_string()));
+                    }
                 }
             }
             "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
@@ -384,21 +410,15 @@ fn read_block_format(
             "depth" => block.depth = finite(name, text, &mut unreadable),
             "diffuse" => block.diffuse = finite(name, text, &mut unreadable),
             "importance" => block.importance = stated(name, text, &mut unreadable),
-            "speakerLabel" => {
-                if text.trim().is_empty() {
-                    unreadable = Some((name.to_string(), String::new()));
-                }
-                block.speaker_label = Some(text.trim().to_string());
-            }
+            "speakerLabel" => block.speaker_label = Some(text.to_string()),
             "jumpPosition" => {
                 jump_flag = flag(name, text, &mut unreadable);
-                let length = attrs.get("interpolationLength");
-                if !length.is_empty() {
+                if let Some(length) = attrs.0.get("interpolationLength") {
                     // An interpolation length is a duration, and the elapsed
                     // seconds form is what the attribute carries.
-                    match parse_interpolation_length(&length) {
+                    match parse_interpolation_length(length) {
                         Some(time) => jump_length = Some(time),
-                        None => jump_length_error = Some(length),
+                        None => jump_length_error = Some(length.clone()),
                     }
                 }
             }
@@ -459,8 +479,8 @@ fn read_block_format(
     Ok(block)
 }
 
-/// What a block states for a value, told in `bad` where it cannot be read, or
-/// is not there though its element is: either would pass for nothing stated.
+/// What a block states for a value, told in `bad` where it cannot be read: it
+/// would pass for nothing stated.
 fn stated<T: std::str::FromStr>(
     name: &str,
     text: &str,
@@ -587,8 +607,8 @@ fn read_track_uid(
     })?;
     Ok(AudioTrackUid {
         uid: attrs.get("UID"),
-        sample_rate: attrs.get("sampleRate").parse().ok(),
-        bit_depth: attrs.get("bitDepth").parse().ok(),
+        sample_rate: attrs.count(path, "sampleRate")?,
+        bit_depth: attrs.count(path, "bitDepth")?,
         track_format_ref: track,
         pack_format_ref: pack,
         channel_format_ref: channel,
@@ -609,10 +629,18 @@ impl Attrs {
     }
 
     fn time(&self, path: &Path, name: &str) -> Result<Option<Time>> {
-        match self.0.get(name) {
-            Some(text) if !text.trim().is_empty() => Ok(Some(Time::parse(path, text)?)),
-            _ => Ok(None),
-        }
+        let text = self.0.get(name);
+        text.map(|text| Time::parse(path, text)).transpose()
+    }
+
+    fn count(&self, path: &Path, name: &str) -> Result<Option<u32>> {
+        let Some(text) = self.0.get(name) else {
+            return Ok(None);
+        };
+        let count = text.trim().parse();
+        count.map(Some).map_err(|_| {
+            Error::malformed(path, format!("axml: {name} `{text}` is no whole number"))
+        })
     }
 
     /// The element's type, from either of the two attributes that state it.
@@ -621,12 +649,26 @@ impl Attrs {
     /// written name and is read when the label is missing or is not a number,
     /// which is a file this used to read as an object. Objects remains the
     /// default because a master set's axml is objects and files exist that
-    /// state neither — but it is now the answer only when nothing was said,
-    /// not whenever the label alone was absent.
-    fn type_definition(&self) -> TypeDefinition {
-        TypeDefinition::from_label(&self.get("typeLabel"))
-            .or_else(|| TypeDefinition::from_name(&self.get("typeDefinition")))
-            .unwrap_or(TypeDefinition::Objects)
+    /// state neither — but it is the answer only when nothing was said: what
+    /// was, and names no type, is refused.
+    fn type_definition(&self, path: &Path) -> Result<TypeDefinition> {
+        let label = self.0.get("typeLabel");
+        // Its way of saying nothing.
+        let name = self.0.get("typeDefinition");
+        let name = name.filter(|name| name.trim() != "Undefined");
+        if let Some(kind) = label
+            .and_then(|label| TypeDefinition::from_label(label))
+            .or_else(|| name.and_then(|name| TypeDefinition::from_name(name)))
+        {
+            return Ok(kind);
+        }
+        match label.or(name) {
+            None => Ok(TypeDefinition::Objects),
+            Some(said) => Err(Error::malformed(
+                path,
+                format!("axml: `{said}` is no type of audio"),
+            )),
+        }
     }
 }
 
@@ -687,6 +729,11 @@ fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<(Str
     Ok((text.trim().to_string(), nested))
 }
 
+/// What was to come would be missing without a word.
+fn cut_short(path: &Path) -> Error {
+    Error::malformed(path, "axml ends inside its audioFormatExtended")
+}
+
 /// Consume the element in progress and everything inside it.
 fn skip(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<()> {
     read_inside(path, reader, name, |_| Ok(())).map(|_| ())
@@ -717,7 +764,7 @@ fn read_inside(
                 }
                 depth -= 1;
             }
-            Event::Eof => return Ok(nested),
+            Event::Eof => return Err(cut_short(path)),
             event if depth == 0 => each(&event)?,
             _ => {}
         }
@@ -1376,7 +1423,6 @@ mod tests {
             &[("azimuth", "0")],
             &[("elevation", "0"), ("distance", "1")],
             &[("distance", "1")],
-            &[("x", "0"), ("y", "0")],
         ] {
             let said = block_of(&at(part)).expect_err("a part of a position was read");
             assert!(said.to_string().contains("needs X and Y"), "{said}");
@@ -1407,67 +1453,366 @@ mod tests {
         }
     }
 
-    /// An element that is there states something. Taken for one that is not, it
-    /// would have a silent object at full level.
+    /// `inner` in an element of the document, which is in what holds it.
+    fn within(parent: &str, attributes: &str, inner: &str) -> Result<Parsed> {
+        let mut xml = format!("<{parent} {attributes}>{inner}</{parent}>");
+        if parent == "audioBlockFormat" {
+            xml = format!("<audioChannelFormat>{xml}</audioChannelFormat>");
+        }
+        let xml = format!("<audioFormatExtended>{xml}</audioFormatExtended>");
+        parse(Path::new("t.wav"), &xml)
+    }
+
+    /// Every element that is read for its value: what is in it is read, or the
+    /// document is refused. Taken for one that is not there, an empty gain would
+    /// have a silent object at full level.
     #[test]
-    fn a_value_that_is_not_in_its_element_is_refused() {
-        let floor = at(&[("X", "0"), ("Y", "0")]);
-        let elements = [
-            "gain",
-            "gain gainUnit=\"dB\"",
-            "width",
-            "height",
-            "depth",
-            "diffuse",
-            "importance",
-            "position coordinate=\"Z\"",
-            "position coordinate=\"distance\"",
+    fn every_element_is_read_or_refused() {
+        const NUMBER: &[&str] = &["loud", "NaN", "inf", "1,5", "1 2", "0x1"];
+        const FLAG: &[&str] = &["yes", "2", "1.0", "-1"];
+        const FLOOR: &str = "<position coordinate=\"X\">0</position>\
+             <position coordinate=\"Y\">0</position>";
+        const POLAR: &str = "<position coordinate=\"azimuth\">0</position>\
+             <position coordinate=\"elevation\">0</position>";
+        // What holds it, what is beside it, its tag, and what it can and cannot
+        // hold.
+        type Row<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+        let rows: &[Row<'_>] = &[
+            ("audioProgramme", "", "audioContentIDRef", &["ACO_1"], &[]),
+            ("audioContent", "", "audioObjectIDRef", &["AO_1"], &[]),
+            ("audioObject", "", "audioPackFormatIDRef", &["AP_1"], &[]),
+            ("audioObject", "", "audioTrackUIDRef", &["ATU_1"], &[]),
+            (
+                "audioPackFormat",
+                "",
+                "audioChannelFormatIDRef",
+                &["AC_1"],
+                &[],
+            ),
+            (
+                "audioStreamFormat",
+                "",
+                "audioChannelFormatIDRef",
+                &["AC_1"],
+                &[],
+            ),
+            (
+                "audioStreamFormat",
+                "",
+                "audioPackFormatIDRef",
+                &["AP_1"],
+                &[],
+            ),
+            (
+                "audioStreamFormat",
+                "",
+                "audioTrackFormatIDRef",
+                &["AT_1"],
+                &[],
+            ),
+            (
+                "audioTrackFormat",
+                "",
+                "audioStreamFormatIDRef",
+                &["AS_1"],
+                &[],
+            ),
+            ("audioTrackUID", "", "audioTrackFormatIDRef", &["AT_1"], &[]),
+            ("audioTrackUID", "", "audioPackFormatIDRef", &["AP_1"], &[]),
+            (
+                "audioTrackUID",
+                "",
+                "audioChannelFormatIDRef",
+                &["AC_1"],
+                &[],
+            ),
+            (
+                "audioChannelFormat",
+                "",
+                "frequency typeDefinition=\"lowPass\"",
+                &["120", "1.2e2"],
+                NUMBER,
+            ),
+            (
+                "audioChannelFormat",
+                "",
+                "frequency typeDefinition=\"highPass\"",
+                &["120"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "position coordinate=\"X\"",
+                &["-0.5", " 1 "],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "position coordinate=\"Y\"",
+                &["-0.5"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "position coordinate=\"Z\"",
+                &["0.5"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                POLAR,
+                "position coordinate=\"azimuth\"",
+                &["-30"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                POLAR,
+                "position coordinate=\"elevation\"",
+                &["30"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                POLAR,
+                "position coordinate=\"distance\"",
+                &["0.5"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "cartesian",
+                &["0", "1", "true", "False"],
+                FLAG,
+            ),
+            ("audioBlockFormat", FLOOR, "gain", &["0", "0.5"], NUMBER),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "gain gainUnit=\"linear\"",
+                &["0"],
+                NUMBER,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "gain gainUnit=\"dB\"",
+                &["0", "-inf"],
+                NUMBER,
+            ),
+            ("audioBlockFormat", FLOOR, "width", &["0", "0.5"], NUMBER),
+            ("audioBlockFormat", FLOOR, "height", &["0", "0.5"], NUMBER),
+            ("audioBlockFormat", FLOOR, "depth", &["0", "0.5"], NUMBER),
+            ("audioBlockFormat", FLOOR, "diffuse", &["0", "0.5"], NUMBER),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "importance",
+                &["0", "10"],
+                &["2.5", "NaN", "high"],
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "speakerLabel",
+                &["L", " M+030 "],
+                &[],
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "jumpPosition",
+                &["0", "1", "true"],
+                FLAG,
+            ),
+            (
+                "audioBlockFormat",
+                FLOOR,
+                "jumpPosition interpolationLength=\"0.005\"",
+                &["1"],
+                FLAG,
+            ),
         ];
-        for element in elements {
-            let name = element.split(' ').next().unwrap();
-            let of = |content: &str| block_of(&format!("{floor}<{element}>{content}</{name}>"));
-            assert!(of("0").is_ok(), "{element}");
-            for content in ["", " ", "<!-- 0 -->", "<![CDATA[]]>"] {
-                let said = of(content).expect_err(element).to_string();
-                assert!(said.contains("is no value"), "{element}: {said}");
+        for &(parent, beside, tag, can, cannot) in rows {
+            let name = tag.split(' ').next().unwrap();
+            let without = within(parent, "", beside).unwrap();
+            let read = |element: &str| within(parent, "", &format!("{beside}{element}"));
+            let of = |content: &str| read(&format!("<{tag}>{content}</{name}>"));
+            for content in can {
+                let with = of(content).unwrap_or_else(|e| panic!("{parent}, {tag}: {e}"));
+                assert!(with.ignored.is_empty(), "{parent}, {tag}");
+                assert_ne!(with, without, "{parent}, {tag}: {content}");
+                for nested in [
+                    format!("<v>{content}</v>"),
+                    format!("{content}<v>{content}</v>"),
+                    format!("<v/>{content}"),
+                ] {
+                    assert!(of(&nested).is_err(), "{parent}, {tag}: {nested}");
+                }
             }
-            assert!(block_of(&format!("{floor}<{element}/>")).is_err());
-            for content in ["<value>0</value>", "0<value>1</value>", "0<value/>"] {
-                let said = of(content).expect_err(element).to_string();
-                assert!(said.contains(name), "{element}: {said}");
+            let empty = ["", " ", "\n", "<!-- 1 -->", "<![CDATA[]]>", "<![CDATA[ ]]>"];
+            for content in empty.iter().chain(cannot) {
+                assert!(of(content).is_err(), "{parent}, {tag}: {content}");
+            }
+            assert!(read(&format!("<{tag}/>")).is_err(), "{parent}, {tag}");
+            // One that is not modelled can hold anything, and is told.
+            let other = read("<other><v>1</v></other><other/>").unwrap();
+            assert_eq!(other.ignored.elements.get("other"), Some(&2));
+            assert_eq!(other.adm, without.adm);
+        }
+    }
+
+    /// Every attribute that is read for a value, no less.
+    #[test]
+    fn every_attribute_is_read_or_refused() {
+        const TIME: &[&str] = &[
+            "soon",
+            "1",
+            "00:00",
+            "00:00:-1",
+            "00:00:00.",
+            "00:00:00.1S0",
+        ];
+        const TYPE: &[&str] = &["zz", "Object", "objects"];
+        // The element, the attribute, and what it can and cannot be.
+        type Row<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+        let rows: &[Row<'_>] = &[
+            ("audioProgramme", "start", &["00:00:01", "00:00:00.5"], TIME),
+            ("audioProgramme", "end", &["00:00:01.00000"], TIME),
+            ("audioObject", "start", &["00:00:00.24000S48000"], TIME),
+            ("audioObject", "duration", &["00:00:01"], TIME),
+            ("audioBlockFormat", "rtime", &["00:00:01"], TIME),
+            ("audioBlockFormat", "duration", &["00:00:01"], TIME),
+            ("audioPackFormat", "typeLabel", &["0001", "1"], TYPE),
+            (
+                "audioPackFormat",
+                "typeDefinition",
+                &["DirectSpeakers", "HOA"],
+                TYPE,
+            ),
+            ("audioChannelFormat", "typeLabel", &["0001"], TYPE),
+            ("audioChannelFormat", "typeDefinition", &["Binaural"], TYPE),
+            (
+                "audioTrackUID",
+                "sampleRate",
+                &["48000"],
+                &["48 kHz", "-1", "NaN"],
+            ),
+            ("audioTrackUID", "bitDepth", &["24"], &["24.5", "float"]),
+        ];
+        for &(element, name, can, cannot) in rows {
+            let without = within(element, "", "").unwrap();
+            let of = |value: &str| within(element, &format!("{name}=\"{value}\""), "");
+            for value in can {
+                let with = of(value).unwrap_or_else(|e| panic!("{element}, {name}: {e}"));
+                assert_ne!(with, without, "{element}, {name}: {value}");
+            }
+            for value in ["", " "].iter().chain(cannot) {
+                assert!(of(value).is_err(), "{element}, {name}: `{value}`");
             }
         }
-        // What is not a number no less.
-        for (element, fine) in [
-            ("speakerLabel", &["L", " M+030 "][..]),
-            ("cartesian", &["0", "1", " true ", "False"]),
-            ("jumpPosition", &["0", "1", "true", "false"]),
-            ("jumpPosition interpolationLength=\"0.005\"", &["1"]),
+        // Of a type, either tells what the other does not.
+        let kind = |attributes: &str| {
+            let read = within("audioPackFormat", attributes, "").map(|p| p.adm.pack_formats);
+            read.map(|packs| packs[0].type_definition).ok()
+        };
+        for (attributes, is) in [
+            (
+                "typeLabel=\"\" typeDefinition=\"DirectSpeakers\"",
+                Some(TypeDefinition::DirectSpeakers),
+            ),
+            (
+                "typeLabel=\"0001\" typeDefinition=\"\"",
+                Some(TypeDefinition::DirectSpeakers),
+            ),
+            (
+                "typeDefinition=\"Undefined\"",
+                Some(TypeDefinition::Objects),
+            ),
+            ("typeLabel=\"zz\" typeDefinition=\"Undefined\"", None),
+        ] {
+            assert_eq!(kind(attributes), is, "{attributes}");
+        }
+
+        // Those of what a block holds.
+        let place = at(&[("X", "0"), ("Y", "0")]);
+        for (attribute, element, can, cannot) in [
+            (
+                "gainUnit",
+                "gain",
+                &["dB", "linear"][..],
+                &["db", "percent"][..],
+            ),
+            (
+                "coordinate",
+                "position",
+                &["Z", "X", "distance"],
+                &["z", "W"],
+            ),
+            (
+                "bound",
+                "position coordinate=\"X\"",
+                &["min", "max"],
+                &["least"],
+            ),
+            (
+                "interpolationLength",
+                "jumpPosition",
+                &["0", "0.5", "00:00:01"],
+                &["-1", "NaN", "00:00"],
+            ),
         ] {
             let name = element.split(' ').next().unwrap();
-            let of = |content: &str| block_of(&format!("{floor}<{element}>{content}</{name}>"));
-            for content in fine {
-                assert!(of(content).is_ok(), "{element}: {content}");
+            let of = |value: &str| {
+                block_of(&format!(
+                    "{place}<{element} {attribute}=\"{value}\">1</{name}>"
+                ))
+            };
+            for value in can {
+                assert!(of(value).is_ok(), "{attribute}: {value}");
             }
-            let mut bad = vec!["", " ", "<!-- 1 -->"];
-            if name != "speakerLabel" {
-                bad.extend(["yes", "2", "1.0"]);
+            for value in ["", " "].iter().chain(cannot) {
+                assert!(of(value).is_err(), "{attribute}: `{value}`");
             }
-            for content in bad {
-                let said = of(content).expect_err(element).to_string();
-                assert!(said.contains("is no value"), "{element}: {said}");
-            }
-            assert!(block_of(&format!("{floor}<{element}/>")).is_err());
         }
-        for content in [
-            "<jumpPosition><v>1</v></jumpPosition>",
-            "<speakerLabel><v/>L</speakerLabel>",
-        ] {
-            let said = block_of(content).expect_err(content).to_string();
-            assert!(said.contains("holds elements"), "{said}");
+        assert!(block_of(&format!("{place}<position>0</position>")).is_err());
+    }
+
+    /// The bounds of a speaker's place are beside it, and are told apart.
+    #[test]
+    fn a_bound_is_not_a_position() {
+        let place = at(&[("azimuth", "30"), ("elevation", "0")]);
+        let bounds = "<position coordinate=\"azimuth\" bound=\"min\">25</position>\
+             <position coordinate=\"azimuth\" bound=\"max\">35</position>";
+        let block = block_of(&format!("{place}{bounds}")).unwrap();
+        assert!(matches!(
+            block.position,
+            Some(Position::Polar { azimuth: 30.0, .. })
+        ));
+        assert_eq!(block_of(bounds).unwrap().position, None);
+        let parsed = within("audioBlockFormat", "", bounds).unwrap();
+        assert_eq!(parsed.ignored.elements.get("position"), Some(&2));
+    }
+
+    /// Whatever is cut off, or what is left would pass for the whole.
+    #[test]
+    fn a_document_cut_short_is_refused() {
+        let xml = to_xml(&sample());
+        let end = xml.find("</audioFormatExtended>").unwrap();
+        for at in 0..end {
+            let cut = &xml[..at];
+            assert!(parse(Path::new("t.wav"), cut).is_err(), "{cut}");
         }
-        // One that is not read can hold anything.
-        assert!(block_of("<objectDivergence><value>0</value></objectDivergence>").is_ok());
+        // Past it there is nothing of the description.
+        let whole = &xml[..end + "</audioFormatExtended>".len()];
+        assert_eq!(
+            parse(Path::new("t.wav"), whole).unwrap(),
+            reparse(&sample())
+        );
     }
 
     /// `<a/>` is `<a></a>`, in what is read and in what is refused.

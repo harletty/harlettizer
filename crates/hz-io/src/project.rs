@@ -701,7 +701,12 @@ pub fn to_master(
                     .blocks
                     .first()
                     .and_then(|b| b.speaker_label.as_deref())
-                    .unwrap_or_default();
+                    .ok_or_else(|| {
+                        Error::unsupported(
+                            path,
+                            format!("track {track} is a speaker feed that names no speaker"),
+                        )
+                    })?;
                 let name = match speakers::master_name_for_label(label) {
                     Some(name) => name.to_string(),
                     None => {
@@ -1540,6 +1545,18 @@ mod tests {
                 recovered.notes
             );
         }
+    }
+
+    /// By its place alone, which is legal ADM: a master names its channels, and
+    /// one of no name would be read by nothing.
+    #[test]
+    fn a_speaker_feed_that_names_no_speaker_is_refused() {
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        projected.adm.channel_formats[0].blocks[0].speaker_label = None;
+        let said = to_master(path(), &projected.chna, &projected.adm, 48_000, 3)
+            .expect_err("a feed of no speaker was carried");
+        assert!(said.to_string().contains("names no speaker"), "{said}");
     }
 
     /// A track two elements share is legal ADM with no master-set equivalent.

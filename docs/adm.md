@@ -105,20 +105,28 @@ Refused as the file is read, by every command: any other `gainUnit`; a value
 that is not a finite number, or an `importance` that is not a whole one, wherever
 it is stated and even where a later one replaces it; an element that is there for
 a value and is empty, or holds other elements; a flag, `jumpPosition` or
-`cartesian`, that is not 0, 1, `true` or `false`; a time that is not all of the
-form it is in, such as one over a denominator of 0; and a position with neither
-X and Y nor azimuth and elevation, which would otherwise leave its object silent.
+`cartesian`, that is not 0, 1, `true` or `false`, the two words in capitals or
+not; a time that is not all of the form it is in, such as one over a denominator
+of 0; a position with neither X and Y nor azimuth and elevation, which would
+otherwise leave its object silent, or of a coordinate that is none of the six; and
+an attribute that is there for a value and holds none, or a type of audio that is
+none. So is a description that ends before its elements do.
+
+The bounds of a speaker's position, `bound="min"` and `bound="max"`, are not
+modelled, and are told from the position itself.
+
 A master set's events are held to the same as they are read: three coordinates to
 a position, and finite numbers, where a `gain` of `-inf` is silence. A
 `sampleRate` of 0 is refused with them. Any other changes nothing: a sample of
 the metadata is one of the audio, at the audio's rate.
-So is a file whose samples stop before the size it states, except by
+
+Refused too is a file whose samples stop before the size it states, except by
 `cargo xtask adm`, which reads the description all the same and says that the
 file is cut short.
 
 A `gain` other than 1 on a `DirectSpeakers` block is refused by `convert` and the
 encoders: none of them puts a gain on a speaker feed, and one that the
-description turns down would come out whole.
+description turns down would come out whole. So is one that names no speaker.
 
 A block starts afresh, and says nothing of a value it leaves out. A master's
 events carry on from one another, so `convert` states all of them on each.
