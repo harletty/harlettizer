@@ -194,19 +194,23 @@ impl Layout {
             cells: [Cell::default(); MOST_CELLS],
             cell_count: 0,
         };
-        layout.set(Framing::LONG, 0);
+        layout.set(Size::LONG, Framing::LONG, 0);
         layout
     }
 
-    /// Lay out a frame. Bit `n` of `joined` has block `n + 1` go with the one
-    /// before, which it can if they have one length; or it is not looked at.
-    pub fn set(&mut self, framing: Framing, joined: u16) {
+    /// Lay out a frame, after one that ends in a block of the length `before`.
+    /// Bit `n` of `joined` has block `n + 1` go with the one before, which it can
+    /// if they have one length and that one is not the first behind a shorter
+    /// one: not every decoder reads such a group right (docs/ac4-notes.md).
+    /// Where it cannot the bit is not looked at.
+    pub fn set(&mut self, before: Size, framing: Framing, joined: u16) {
         self.framing = framing;
         self.group_count = 0;
-        let mut last = None;
+        // The block before, and whether another may go with it.
+        let (mut last, mut open) = (before, false);
         for (block, (size, at)) in framing.blocks().enumerate() {
             let half = usize::from(framing.different() && at >= LINES / 2);
-            if last == Some(size) && joined >> (block - 1) & 1 == 1 {
+            if open && last == size && joined >> (block - 1) & 1 == 1 {
                 self.groups[self.group_count - 1].blocks += 1;
             } else {
                 self.groups[self.group_count] = Group {
@@ -218,8 +222,9 @@ impl Layout {
                     first_cell: 0,
                 };
                 self.group_count += 1;
+                open = last >= size;
             }
-            last = Some(size);
+            last = size;
         }
         self.cell_count = 0;
         let mut start = 0;
@@ -345,7 +350,7 @@ pub(crate) mod tests {
         let mut layout = Layout::long();
         for framing in framings() {
             for joined in [0, 0b0101_1101_1011_0110, u16::MAX] {
-                layout.set(framing, joined);
+                layout.set(Size::LONG, framing, joined);
                 let mut seen = [false; LINES];
                 for cell in 0..layout.cells().len() {
                     let range = layout.cells()[cell].range();
@@ -362,6 +367,32 @@ pub(crate) mod tests {
                 assert!(seen.iter().all(|&seen| seen));
             }
         }
+    }
+
+    /// How many blocks each group has, all told to go together.
+    fn grouped(before: usize, first: usize, second: usize) -> Vec<usize> {
+        let mut layout = Layout::long();
+        let framing = Framing::halves(Size::ALL[first], Size::ALL[second]);
+        layout.set(Size::ALL[before], framing, u16::MAX);
+        layout.groups().iter().map(|g| g.blocks().len()).collect()
+    }
+
+    /// The first block behind a shorter one is a group of its own, and those
+    /// after it may go together.
+    #[test]
+    fn no_group_of_several_starts_behind_a_shorter_block() {
+        // In the frame: 128 lines before 256, before 512 and before 1024.
+        assert_eq!(grouped(4, 0, 1), [8, 1, 3]);
+        assert_eq!(grouped(4, 0, 2), [8, 1, 1]);
+        assert_eq!(grouped(4, 0, 3), [8, 1]);
+        // Behind a longer one there is no such thing.
+        assert_eq!(grouped(4, 1, 0), [4, 8]);
+        // By the last block of the frame before.
+        assert_eq!(grouped(0, 1, 1), [1, 7]);
+        assert_eq!(grouped(1, 1, 1), [8]);
+        assert_eq!(grouped(0, 2, 0), [1, 1, 8]);
+        assert_eq!(grouped(0, 0, 0), [16]);
+        assert_eq!(grouped(1, 2, 3), [1, 1, 1]);
     }
 
     /// What tables 37 and 38 and pseudocodes 2 to 5 make of the bits: the
@@ -405,7 +436,7 @@ pub(crate) mod tests {
         let mut layout = Layout::long();
         for framing in framings() {
             for joined in [0, 0b0101_1101_1011_0110, u16::MAX] {
-                layout.set(framing, joined);
+                layout.set(Size::LONG, framing, joined);
                 let limits = [framing.first().bands(), framing.last().bands() - 3];
                 let mut out = BitWriter::new();
                 layout.write_info(limits, &mut out);
