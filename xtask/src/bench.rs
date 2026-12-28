@@ -44,6 +44,7 @@
 //! goes, once, with the scenes it was made on.
 
 use crate::cluster::{Audio, Track, programme_audio};
+use crate::curves::objects_of;
 use hz_cluster::scene::{Loudness, PERCEPTION, Scene, Source};
 use hz_cluster::smooth::{SMOOTHING, Smoother};
 use hz_cluster::{Clusterer, Clustering, Object, Weighting};
@@ -82,9 +83,9 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     let master = MasterSet::open(&options.input)?;
-    let events = master.read_events(0)?;
+    let (_, updates) = objects_of(&options.input)?;
+    let objects: Vec<Track> = updates.into_iter().map(Track::new).collect();
     let programme = &master.config.presentations[0];
-    let ids: Vec<u32> = programme.objects.iter().map(|object| object.id).collect();
     let audio = programme_audio(&master, 0)?;
     let sample_rate = audio.rate;
     let frames = match options.seconds {
@@ -110,7 +111,7 @@ pub fn run(options: Options) -> Result<()> {
             }
         }
     }
-    let first_object = audio.channels - ids.len();
+    let first_object = audio.channels - objects.len();
 
     let layout = Layout::surround_7_1_4();
     let panner = Panner::new(&layout)?;
@@ -134,8 +135,7 @@ pub fn run(options: Options) -> Result<()> {
 
     // What every stimulus shares: the walk through the master.
     let walk = Walk {
-        events: &events,
-        ids: &ids,
+        objects: &objects,
         audio: &audio,
         bed: &bed,
         lfe,
@@ -237,8 +237,8 @@ pub fn run(options: Options) -> Result<()> {
 
 /// The scene, walked block by block.
 struct Walk<'a> {
-    events: &'a hz_io::master::EventStream,
-    ids: &'a [u32],
+    /// As they stand at the start of the walk.
+    objects: &'a [Track],
     audio: &'a Audio,
     bed: &'a [(usize, [f64; 3])],
     lfe: Option<usize>,
@@ -251,29 +251,6 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The tracks as they stand at the start of the walk, and a way to move
-    /// them to a block.
-    fn tracks(&self) -> (Vec<Track>, usize) {
-        (self.ids.iter().map(|id| Track::new(*id)).collect(), 0)
-    }
-
-    /// Everything the mix said up to `at`.
-    fn advance(&self, state: &mut [Track], next_event: &mut usize, at: u64) {
-        while *next_event < self.events.events.len() {
-            let event = &self.events.events[*next_event];
-            if event.sample_pos.unwrap_or(0) > at {
-                break;
-            }
-            if let Some(track) = event
-                .id
-                .and_then(|id| state.iter_mut().find(|track| track.id == id))
-            {
-                track.apply(event);
-            }
-            *next_event += 1;
-        }
-    }
-
     /// The bed and the objects for one block, as the fold's scene has them.
     fn sources(&self, state: &[Track]) -> Vec<Source> {
         let mut sources = Vec::with_capacity(self.bed.len() + state.len());
@@ -285,23 +262,14 @@ impl Walk<'_> {
                 ..Source::default()
             });
         }
-        for track in state {
-            sources.push(Source {
-                position: track.position,
-                gain: track.gain,
-                size: track.size,
-                importance: track.importance,
-                pinned: None,
-                mode: track.mode,
-            });
-        }
+        sources.extend(state.iter().map(Track::source));
         sources
     }
 
     /// The source channel of each entry of [`Walk::sources`].
     fn channels_of(&self) -> Vec<usize> {
         let mut channels: Vec<usize> = self.bed.iter().map(|(channel, _)| *channel).collect();
-        channels.extend((0..self.ids.len()).map(|index| self.first_object + index));
+        channels.extend((0..self.objects.len()).map(|index| self.first_object + index));
         channels
     }
 
@@ -337,14 +305,14 @@ impl Walk<'_> {
     /// The scene as authored: every object at its own place.
     fn reference(&self) -> Vec<Vec<f32>> {
         let mut out = vec![vec![0.0f32; self.frames as usize]; self.channels];
-        let (mut state, mut next_event) = self.tracks();
+        let mut state = self.objects.to_vec();
         let channels = self.channels_of();
         let mut previous: Vec<Vec<f32>> = Vec::new();
         let mut now = vec![0.0f32; self.channels];
         let mut signal: Vec<f32> = Vec::new();
         let mut at = 0u64;
         while at < self.frames {
-            self.advance(&mut state, &mut next_event, at);
+            state.iter_mut().for_each(|track| track.advance(at));
             let sources = self.sources(&state);
             let frames = self.step.min(self.frames - at) as usize;
             previous.resize_with(sources.len(), || vec![0.0f32; self.channels]);
@@ -401,7 +369,7 @@ impl Walk<'_> {
         sample_rate: f64,
     ) -> Result<Vec<Vec<f32>>> {
         let mut out = vec![vec![0.0f32; self.frames as usize]; self.channels];
-        let (mut state, mut next_event) = self.tracks();
+        let mut state = self.objects.to_vec();
         let channels = self.channels_of();
         let mut scene = Scene::weighed(sample_rate, loudness)?;
         let mut ahead = Scene::weighed(sample_rate, loudness)?;
@@ -419,7 +387,7 @@ impl Walk<'_> {
         let mut block = 0u64;
         let mut at = 0u64;
         while at < self.frames {
-            self.advance(&mut state, &mut next_event, at);
+            state.iter_mut().for_each(|track| track.advance(at));
             let sources = self.sources(&state);
             let frames = self.step.min(self.frames - at) as usize;
 
@@ -663,4 +631,42 @@ fn score(out: &Path, sheet: &Path) -> Result<()> {
         println!("    {:>2}. {:<24} {score:>5.1}", rank + 1, condition);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::tests::{CASES, FRAMES, STEP, full_scale, updates};
+
+    /// In the reference, to which the rest is compared.
+    #[test]
+    fn an_object_is_rendered_from_the_start_as_the_encoders_have_it() {
+        let layout = Layout::surround_7_1_4();
+        let panner = Panner::new(&layout).unwrap();
+        let audio = full_scale();
+        for (index, (events, first, last)) in CASES.into_iter().enumerate() {
+            let objects = [Track::new(updates(&format!("bench-{index}"), events))];
+            let walk = Walk {
+                objects: &objects,
+                audio: &audio,
+                bed: &[],
+                lfe: None,
+                first_object: 0,
+                frames: FRAMES,
+                step: STEP,
+                panner: &panner,
+                channels: layout.channels(),
+                lfe_channel: 3,
+            };
+            let out = walk.reference();
+            for (at, gain) in [(0, first), (FRAMES as usize - 1, last)] {
+                let power: f64 = out.iter().map(|c| f64::from(c[at]).powi(2)).sum();
+                let level = f64::from(1 << 22) / f64::from(1 << 23) * gain;
+                assert!(
+                    (power.sqrt() - level).abs() < 1e-4,
+                    "{events} at {at}: {power}"
+                );
+            }
+        }
+    }
 }

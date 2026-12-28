@@ -409,7 +409,7 @@ struct Master {
 }
 
 /// Every object's updates, and the rate they are counted at.
-fn objects_of(config: &Path) -> Result<(u32, Vec<Vec<Keyframe>>)> {
+pub(crate) fn objects_of(config: &Path) -> Result<(u32, Vec<Vec<Keyframe>>)> {
     let set = MasterSet::open(config)?;
     let events = set.read_events(0)?;
     let presentation = set
