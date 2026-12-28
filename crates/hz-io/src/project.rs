@@ -801,10 +801,11 @@ fn object_events(
 ) -> Vec<Event> {
     let mut out = Vec::with_capacity(channel_format.blocks.len());
     let mut polar_reported = false;
+    let mut unplaced = 0;
 
     for block in &channel_format.blocks {
         let position = match block.position {
-            Some(Position::Cartesian { x, y, z }) => Some(vec![Num(x), Num(y), Num(z)]),
+            Some(Position::Cartesian { x, y, z }) => vec![Num(x), Num(y), Num(z)],
             Some(Position::Polar {
                 azimuth,
                 elevation,
@@ -823,16 +824,22 @@ fn object_events(
                     polar_reported = true;
                 }
                 let [x, y, z] = hz_core::coords::polar_to_cartesian(azimuth, elevation, distance);
-                Some(vec![Num(x), Num(y), Num(z)])
+                vec![Num(x), Num(y), Num(z)]
             }
-            None => None,
+            // The encoders pass over it, and the block before stays in force.
+            // An event without a position would keep that one's and undo its
+            // gain.
+            None => {
+                unplaced += 1;
+                continue;
+            }
         };
 
         out.push(Event {
             id: Some(id),
             sample_pos: Some(block.rtime.map(|t| t.to_samples(sample_rate)).unwrap_or(0)),
             active: Some(true),
-            pos: position,
+            pos: Some(position),
             // All of these on every event, what a block leaves out as what it
             // is without it: a block starts afresh, and an event that leaves
             // one out keeps the one before it in force.
@@ -849,6 +856,12 @@ fn object_events(
             ),
             ..Event::default()
         });
+    }
+    if unplaced > 0 {
+        notes.push(format!(
+            "{unplaced} block(s) of the object on `{}` give no position and were left out",
+            channel_format.id
+        ));
     }
     out
 }
@@ -1175,6 +1188,11 @@ mod tests {
                     flag: true,
                     interpolation_length: Some(Time::at_sample((1 << 32) + 5, 48_000)),
                 }),
+                position: Some(Position::Cartesian {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                }),
                 ..Default::default()
             }],
         };
@@ -1239,6 +1257,50 @@ mod tests {
                 [700, 0]
             );
         }
+    }
+
+    /// The encoders pass over a block that does not say where the object is. Made
+    /// an event of, it would have the object back at full level where it was.
+    #[test]
+    fn a_block_without_a_position_undoes_nothing() {
+        let block = |start: u64, x: Option<f64>, gain| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(4800, 48_000)),
+            position: x.map(|x| Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            gain,
+            ..AudioBlockFormat::default()
+        };
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        let mut events_of = |blocks| {
+            projected.adm.channel_formats[2].blocks = blocks;
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3).unwrap();
+            let object = recovered.config.presentations[0].objects[0].id;
+            let said = recovered.notes.iter().any(|n| n.contains("no position"));
+            let events = recovered.events.events.into_iter();
+            let events: Vec<_> = events
+                .filter(|event| event.id == Some(object))
+                .map(|event| (event.sample_pos.unwrap(), event.pos.is_some(), event.gain))
+                .collect();
+            (events, said)
+        };
+        let silent = Some(Num(f64::NEG_INFINITY));
+        let (events, said) = events_of(vec![
+            block(0, None, Some(0.5)),
+            block(4800, Some(0.5), Some(0.0)),
+            block(9600, None, None),
+            block(14_400, Some(-0.5), None),
+            block(19_200, None, Some(0.0)),
+        ]);
+        assert_eq!(
+            events,
+            [(4800, true, silent), (14_400, true, Some(Num(0.0)))]
+        );
+        assert!(said);
+        let (events, said) = events_of(vec![block(0, Some(0.5), None)]);
+        assert_eq!((events.len(), said), (1, false));
+        let (events, said) = events_of(vec![block(0, None, None)]);
+        assert_eq!((events.len(), said), (0, true));
     }
 
     /// Nothing puts a gain on a speaker feed, so one the description turns down

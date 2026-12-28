@@ -119,6 +119,9 @@ description turns down would come out whole.
 A block starts afresh, and says nothing of a value it leaves out. A master's
 events carry on from one another, so `convert` states all of them on each.
 
+A block of an object that gives no position is passed over, by the encoders and by
+`convert`, which says how many it left out. The block before it stays in force.
+
 ## Polar positions convert now
 
 BS.2127-0 §10, in `hz-core::coords`. It looks like a spherical-to-rectangular
