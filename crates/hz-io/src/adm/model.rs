@@ -209,10 +209,13 @@ impl AudioChannelFormat {
     ///
     /// # After a move through a block
     ///
-    /// An object that moves all through a block is said to have arrived at the
-    /// end of it, by the block again without a ramp, where no other starts there.
-    /// So no more is to be known of the move than its ramp: one that ends where an
-    /// update without one follows is the whole of the way, in a master set too.
+    /// An object that moves all through a block does until the block ends, or the
+    /// next one starts, and is then said to have arrived, by the block again
+    /// without a ramp: at the start of the next one too, if that says of itself how
+    /// long it takes. Nothing else tells such a move from the ramp of a master
+    /// set's update, which can last to the next one as well. So a ramp that ends
+    /// where an update without one follows is the whole of the way, in a master set
+    /// too.
     pub fn placed(&self, start: Option<Time>, sample_rate: u32) -> Vec<Placed<'_>> {
         let blocks = self.in_order(sample_rate);
         let clock = Clock { start, sample_rate };
@@ -244,14 +247,14 @@ impl AudioChannelFormat {
             let ramp = block.ramp(position, out.last().filter(|_| touches), clock);
             let start = clock.sample([block.rtime]);
             if let Some(last) = out.last_mut() {
-                let arrives = last.arrives();
-                let up = Some(cut_short([block.rtime, None]));
-                let near = clock.sample([block.rtime, up]) >= arrives;
-                let next = touches && std::ptr::eq(last.block, blocks[index - 1]);
-                if last.slides() && next && start != arrives && (start > arrives || near) {
-                    // The same moment, but for the digits of the two times.
+                if last.slides() && touches && std::ptr::eq(last.block, blocks[index - 1]) {
+                    // The end of the one and the start of the other are one moment,
+                    // however the two were rounded.
                     last.ramp = u32::try_from(start - last.start).unwrap_or(u32::MAX);
-                } else if start > arrives {
+                }
+                let arrives = last.arrives();
+                let own = ramp > 0 && block.jumps();
+                if start > arrives || start == arrives && own {
                     out.extend(out.last().and_then(Placed::settled));
                 }
             }
@@ -283,7 +286,7 @@ pub struct Placed<'a> {
 impl Placed<'_> {
     /// Whether the object moves there all through the block.
     fn slides(&self) -> bool {
-        self.ramp > 0 && !self.block.jump_position.is_some_and(|jump| jump.flag)
+        self.ramp > 0 && !self.block.jumps()
     }
 
     fn arrives(&self) -> u64 {
@@ -361,6 +364,11 @@ impl AudioBlockFormat {
     /// The sample it starts at, counted from the start of its `audioObject`.
     pub fn start(&self, sample_rate: u32) -> u64 {
         self.rtime.map_or(0, |start| start.to_samples(sample_rate))
+    }
+
+    /// Whether it says itself how long the object takes, or that it takes no time.
+    fn jumps(&self) -> bool {
+        self.jump_position.is_some_and(|jump| jump.flag)
     }
 
     /// How many samples an object takes to get where this block says, from the

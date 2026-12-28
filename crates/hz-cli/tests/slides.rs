@@ -133,14 +133,19 @@ fn a_slide_is_mixed_as_it_goes() {
         assert!(written(&jumped) != expected, "{args:?}: a jump");
     }
 
-    // A move that a payload can say in one, which a jump follows at once, or
-    // nothing, or that lasts to the end.
-    let short = |from: u64, to: u64, then: Option<bool>| {
+    // A move that a payload can say in one, which nothing follows, or a block at
+    // once: one that says how long it takes itself, or not, there or elsewhere. Or
+    // one that lasts to the end.
+    type Next = Option<(f64, Option<u64>)>;
+    let short = |from: u64, to: u64, then: Next| {
         let mut blocks = vec![block(0, from, 0.0, 1.0), block(from, to - from, 1.0, 0.25)];
-        blocks.extend(then.map(|jumps| {
-            let (way, gain) = if jumps { (0.5, 1.0) } else { (1.0, 0.25) };
+        blocks.extend(then.map(|(way, ramp)| {
+            let gain = if way == 1.0 { 0.25 } else { 1.0 };
             let next = block(to, SAMPLES as u64 - to, way, gain);
-            if jumps { jump(next, 0) } else { next }
+            match ramp {
+                Some(ramp) => jump(next, ramp),
+                None => next,
+            }
         }));
         blocks
     };
@@ -149,14 +154,24 @@ fn a_slide_is_mixed_as_it_goes() {
         ("long", slide.to_vec()),
         ("step", short(START, step, None)),
         ("off-step", short(START, START + 1920, None)),
-        ("still", short(START, step, Some(false))),
-        ("jump", short(START, step, Some(true))),
+        ("still", short(START, step, Some((1.0, None)))),
+        ("jump", short(START, step, Some((0.5, Some(0))))),
+        ("ramp", short(START, step, Some((0.5, Some(480))))),
+        ("ramp-in-place", short(START, step, Some((1.0, Some(480))))),
+        (
+            "ramp-to-the-end",
+            short(START, step, Some((0.5, Some(last - step)))),
+        ),
         ("to-the-end", short(last - 1920, last, None)),
     ] {
         let input = file(&format!("{name}.wav"), &blocks, &loud);
         let set = dir.join(format!("{name}.atmos"));
         harlettizer(&["convert"], &input, &[&set]);
-        let at_once: Vec<_> = blocks.iter().map(|b| jump(b.clone(), 0)).collect();
+        let at_once = blocks.iter().map(|b| match b.jump_position {
+            Some(_) => b.clone(),
+            None => jump(b.clone(), 0),
+        });
+        let at_once: Vec<_> = at_once.collect();
         let at_once = file("at-once.wav", &at_once, &loud);
         for args in [
             &["encode", "--cluster", "12"][..],
@@ -171,6 +186,15 @@ fn a_slide_is_mixed_as_it_goes() {
             assert!(direct == converted, "{name}: {args:?}");
             assert!(direct != at_once, "{name}: {args:?}: a jump");
         }
+        // Where the path is drawn anew the fade goes with it too.
+        let [direct, converted, at_once] = [&input, &set, &at_once].map(|input| {
+            let out = dir.join("out");
+            let args = ["encode", "--cluster", "12", "--curves"];
+            harlettizer(&args, input, &[Path::new("--out"), &out]);
+            fs::read(out).unwrap()
+        });
+        assert!(direct != at_once, "{name}: a jump, with --curves");
+        assert!(converted != at_once, "{name}: a jump, converted");
     }
 }
 

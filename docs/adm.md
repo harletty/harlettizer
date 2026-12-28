@@ -204,10 +204,13 @@ have lost: up to 10 µs each for decimals written with five, 1 ns for nine, noth
 for a fraction. An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
 block that says again where the object already is moves nothing.
 
-`convert` writes such a move into a master set as a ramp, and an update without one
-where the object arrives, if no other is there: at the end of the programme too. A
-ramp that ends at an update without one is read as such a move from a master set
-as well.
+Such a move lasts until its block ends, and to the start of the next one at most.
+`convert` writes it into a master set as a ramp, and an update without one where the
+object arrives, if no other is there: at the end of the programme too, and before
+one at the same sample that has a ramp of its own. A ramp that ends at an update
+without one is read as such a move from a master set as well. One that ends at an
+update with a ramp is not, for many master sets have those: what mixes a block at a
+time has the object at once where such an update puts it.
 
 What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
 that moves all through a block, or for more than 2047 samples, where it is as each
