@@ -116,7 +116,8 @@ impl MasterSet {
     /// none of its kind, whatever the events are read for: a position that is
     /// not three coordinates would leave the object silent or where it was, and
     /// a value that is not a finite number is written as one that cannot be
-    /// read back. A gain of `-inf` is silence.
+    /// read back. A gain of `-inf` is silence. A rate of 0 Hz is refused too:
+    /// no sample has a time by it.
     pub fn read_events(&self, presentation: usize) -> Result<EventStream> {
         let components = self.components.get(presentation).ok_or_else(|| {
             Error::malformed(&self.config_path, format!("no presentation {presentation}"))
@@ -125,6 +126,9 @@ impl MasterSet {
         match components.metadata.path() {
             Some(path) => {
                 let stream = EventStream::read(path)?;
+                if stream.sample_rate == Some(0) {
+                    return Err(Error::malformed(path, "a sampleRate of 0 Hz"));
+                }
                 let objects = &self.config.presentations[presentation].objects;
                 let objects: BTreeSet<u32> = objects.iter().map(|object| object.id).collect();
                 // What is wrong with an event before whose it is: next to none
@@ -232,6 +236,28 @@ mod tests {
         let set = MasterSet::open(&config).unwrap();
         let err = set.read_events(0).unwrap_err();
         assert!(err.to_string().contains("gone.metadata"), "{err}");
+    }
+
+    /// Read in the writer's shape or by the parser. None at all is the audio's.
+    #[test]
+    fn a_rate_of_nothing_is_refused_as_the_events_are_read() {
+        let dir = fixture_dir("no-rate");
+        let config = dir.join("t.atmos");
+        fs::write(&config, config_text("t.atmos.metadata", "t.atmos.audio")).unwrap();
+        for (head, fine) in [
+            ("sampleRate: 0\n", false),
+            ("sampleRate:   0\n", false),
+            ("sampleRate: 48000\n", true),
+            ("", true),
+        ] {
+            let events = format!("{head}events:\n  - ID: 10\n    samplePos: 0\n");
+            fs::write(dir.join("t.atmos.metadata"), events).unwrap();
+            let read = MasterSet::open(&config).unwrap().read_events(0);
+            assert_eq!(read.is_ok(), fine, "{head}");
+            if let Err(error) = read {
+                assert!(error.to_string().contains("0 Hz"), "{error}");
+            }
+        }
     }
 
     /// Whatever command reads them, and before it does anything with them. Only

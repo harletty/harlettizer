@@ -240,7 +240,7 @@ pub fn run(options: Options) -> Result<()> {
              not decode"
         );
     }
-    let sample_rate = events.sample_rate.unwrap_or(audio.rate);
+    let sample_rate = audio.rate;
     let step = options
         .block
         .filter(|block| *block > 0)

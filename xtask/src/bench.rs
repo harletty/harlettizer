@@ -86,7 +86,7 @@ pub fn run(options: Options) -> Result<()> {
     let programme = &master.config.presentations[0];
     let ids: Vec<u32> = programme.objects.iter().map(|object| object.id).collect();
     let audio = programme_audio(&master, 0)?;
-    let sample_rate = events.sample_rate.unwrap_or(audio.rate);
+    let sample_rate = audio.rate;
     let frames = match options.seconds {
         Some(seconds) => ((seconds * f64::from(sample_rate)) as u64).min(audio.frames),
         None => audio.frames,

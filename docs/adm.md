@@ -103,11 +103,14 @@ its distance, which is then 1.
 
 Refused as the file is read, by every command: any other `gainUnit`; a value
 that is not a finite number, or an `importance` that is not a whole one, wherever
-it is stated and even where a later one replaces it; a time that is not all of the
+it is stated and even where a later one replaces it; an element that is there for
+a value and is empty, or holds other elements; a time that is not all of the
 form it is in, such as one over a denominator of 0; and a position with neither
 X and Y nor azimuth and elevation, which would otherwise leave its object silent.
 A master set's events are held to the same as they are read: three coordinates to
-a position, and finite numbers, where a `gain` of `-inf` is silence.
+a position, and finite numbers, where a `gain` of `-inf` is silence. A
+`sampleRate` of 0 is refused with them. Any other changes nothing: a sample of
+the metadata is one of the audio, at the audio's rate.
 So is a file whose samples stop before the size it states, except by
 `cargo xtask adm`, which reads the description all the same and says that the
 file is cut short.

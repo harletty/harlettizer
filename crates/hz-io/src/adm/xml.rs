@@ -59,6 +59,8 @@ pub fn parse(path: &Path, text: &str) -> Result<Parsed> {
     let mut reader = Reader::from_str(text);
     // `read_text` trims the whole of a text, which can come in several pieces.
     reader.config_mut().trim_text(false);
+    // `<a/>` is `<a></a>`, and is to be read and refused alike.
+    reader.config_mut().expand_empty_elements = true;
 
     let mut parsed = Parsed::default();
     let mut found = false;
@@ -138,7 +140,6 @@ fn read_format_extended(
                     }
                 }
             }
-            Event::Empty(e) => parsed.ignored.note(local(e.local_name().as_ref())),
             Event::End(_) | Event::Eof => return Ok(()),
             _ => {}
         }
@@ -149,6 +150,8 @@ fn read_format_extended(
 ///
 /// `child` returns whether it consumed the element; anything it declines is
 /// noted as ignored and skipped, so no branch can drop an element by omission.
+/// One it consumed for its text is refused if it holds elements: they may be
+/// where its value is.
 fn read_children<F>(
     path: &Path,
     reader: &mut Reader<&[u8]>,
@@ -166,16 +169,14 @@ where
             Event::Start(e) => {
                 let name = local(e.local_name().as_ref()).to_string();
                 let attrs = attributes(path, &e)?;
-                let text = read_text(path, reader, &name)?;
+                let (text, nested) = read_text(path, reader, &name)?;
                 if !child(&name, &attrs, &text)? {
                     parsed.ignored.note(&name);
-                }
-            }
-            Event::Empty(e) => {
-                let name = local(e.local_name().as_ref()).to_string();
-                let attrs = attributes(path, &e)?;
-                if !child(&name, &attrs, "")? {
-                    parsed.ignored.note(&name);
+                } else if nested {
+                    return Err(Error::malformed(
+                        path,
+                        format!("axml: `{name}` holds elements where its value should be"),
+                    ));
                 }
             }
             Event::End(_) | Event::Eof => return Ok(()),
@@ -305,7 +306,7 @@ fn read_channel_format(
                     blocks.push(read_block_format(path, reader, &child_attrs, parsed)?);
                 } else if child == "frequency" {
                     // `<frequency typeDefinition="lowPass">120</frequency>`
-                    let text = read_text(path, reader, &child)?;
+                    let (text, _) = read_text(path, reader, &child)?;
                     let value = text.trim().parse::<f64>().ok();
                     match child_attrs.get("typeDefinition").as_str() {
                         "lowPass" => frequency.low_pass = value,
@@ -319,7 +320,6 @@ fn read_channel_format(
                     skip(path, reader, &child)?;
                 }
             }
-            Event::Empty(e) => parsed.ignored.note(local(e.local_name().as_ref())),
             Event::End(_) | Event::Eof => break,
             _ => {}
         }
@@ -454,8 +454,8 @@ fn read_block_format(
     Ok(block)
 }
 
-/// What a block states for a value: nothing where it is empty, and told in
-/// `bad` where it cannot be read, which would pass for nothing stated.
+/// What a block states for a value, told in `bad` where it cannot be read, or
+/// is not there though its element is: either would pass for nothing stated.
 fn stated<T: std::str::FromStr>(
     name: &str,
     text: &str,
@@ -463,7 +463,7 @@ fn stated<T: std::str::FromStr>(
 ) -> Option<T> {
     let text = text.trim();
     let value = text.parse().ok();
-    if value.is_none() && !text.is_empty() {
+    if value.is_none() {
         *bad = Some((name.to_string(), text.to_string()));
     }
     value
@@ -644,13 +644,13 @@ fn local(name: &[u8]) -> &str {
 /// space around it: its character data, sections of CDATA, and what references
 /// stand for. A reference to an entity that XML does not define is refused, as
 /// the text without it would be another. What elements inside this one hold is
-/// not its text.
-fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<String> {
+/// not its text; whether there are any is told beside it.
+fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<(String, bool)> {
     const VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Implicit1_0;
     let mut text = String::new();
     let failed =
         |e: &dyn std::fmt::Display| Error::malformed(path, format!("axml text in `{name}`: {e}"));
-    read_inside(path, reader, name, |event| {
+    let nested = read_inside(path, reader, name, |event| {
         match event {
             Event::Text(t) => text.push_str(&t.xml_content(VERSION).map_err(|e| failed(&e))?),
             Event::CData(t) => text.push_str(&t.xml_content(VERSION).map_err(|e| failed(&e))?),
@@ -670,36 +670,40 @@ fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<Stri
         }
         Ok(())
     })?;
-    Ok(text.trim().to_string())
+    Ok((text.trim().to_string(), nested))
 }
 
 /// Consume the element in progress and everything inside it.
 fn skip(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<()> {
-    read_inside(path, reader, name, |_| Ok(()))
+    read_inside(path, reader, name, |_| Ok(())).map(|_| ())
 }
 
 /// Go through the element in progress to its end tag, handing `each` what is
-/// directly in it.
+/// directly in it but elements. Whether it has any.
 fn read_inside(
     path: &Path,
     reader: &mut Reader<&[u8]>,
     name: &str,
     mut each: impl FnMut(&Event<'_>) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut depth = 0usize;
+    let mut nested = false;
     loop {
         match reader
             .read_event()
             .map_err(|e| Error::malformed(path, format!("axml in `{name}`: {e}")))?
         {
-            Event::Start(_) => depth += 1,
+            Event::Start(_) => {
+                depth += 1;
+                nested = true;
+            }
             Event::End(_) => {
                 if depth == 0 {
-                    return Ok(());
+                    return Ok(nested);
                 }
                 depth -= 1;
             }
-            Event::Eof => return Ok(()),
+            Event::Eof => return Ok(nested),
             event if depth == 0 => each(&event)?,
             _ => {}
         }
@@ -1355,7 +1359,6 @@ mod tests {
             &[("Y", "0")],
             &[("Z", "0")],
             &[("X", "0"), ("Z", "0")],
-            &[("X", "0"), ("Y", "")],
             &[("azimuth", "0")],
             &[("elevation", "0"), ("distance", "1")],
             &[("distance", "1")],
@@ -1388,6 +1391,83 @@ mod tests {
             let said = block_of(&body).expect_err(&body);
             assert!(said.to_string().contains("is no number"), "{said}");
         }
+    }
+
+    /// An element that is there states something. Taken for one that is not, it
+    /// would have a silent object at full level.
+    #[test]
+    fn a_value_that_is_not_in_its_element_is_refused() {
+        let floor = at(&[("X", "0"), ("Y", "0")]);
+        let elements = [
+            "gain",
+            "gain gainUnit=\"dB\"",
+            "width",
+            "height",
+            "depth",
+            "diffuse",
+            "importance",
+            "position coordinate=\"Z\"",
+            "position coordinate=\"distance\"",
+        ];
+        for element in elements {
+            let name = element.split(' ').next().unwrap();
+            let of = |content: &str| block_of(&format!("{floor}<{element}>{content}</{name}>"));
+            assert!(of("0").is_ok(), "{element}");
+            for content in ["", " ", "<!-- 0 -->", "<![CDATA[]]>"] {
+                let said = of(content).expect_err(element).to_string();
+                assert!(said.contains("is no number"), "{element}: {said}");
+            }
+            assert!(block_of(&format!("{floor}<{element}/>")).is_err());
+            for content in ["<value>0</value>", "0<value>1</value>", "0<value/>"] {
+                let said = of(content).expect_err(element).to_string();
+                assert!(said.contains(name), "{element}: {said}");
+            }
+        }
+        // What is not a number, or names another element, no less.
+        for content in [
+            "<jumpPosition><v>1</v></jumpPosition>",
+            "<speakerLabel><v/>L</speakerLabel>",
+        ] {
+            let said = block_of(content).expect_err(content).to_string();
+            assert!(said.contains("holds elements"), "{said}");
+        }
+        // One that is not read can hold anything.
+        assert!(block_of("<objectDivergence><value>0</value></objectDivergence>").is_ok());
+    }
+
+    /// `<a/>` is `<a></a>`, in what is read and in what is refused.
+    #[test]
+    fn an_empty_element_reads_as_its_two_tags_do() {
+        let of = |tag: &str, attributes: &str, short: bool| {
+            let element = match short {
+                true => format!("<{tag} {attributes}/>"),
+                false => format!("<{tag} {attributes}></{tag}>"),
+            };
+            let element = match tag {
+                "audioBlockFormat" => format!(
+                    "<audioChannelFormat audioChannelFormatID=\"AC_00031001\" \
+                     typeLabel=\"0003\">{element}</audioChannelFormat>"
+                ),
+                _ => element,
+            };
+            let xml = format!("<audioFormatExtended>{element}</audioFormatExtended>");
+            parse(Path::new("t.wav"), &xml).map_err(|e| e.to_string())
+        };
+        for (tag, attributes, fine) in [
+            ("audioBlockFormat", "rtime=\"00:00:00.1S10\"", true),
+            ("audioBlockFormat", "rtime=\"00:00:00.1S0\"", false),
+            ("audioBlockFormat", "duration=\"soon\"", false),
+            ("audioObject", "audioObjectID=\"AO_1001\"", true),
+            ("audioObject", "start=\"soon\"", false),
+            ("audioProgramme", "end=\"soon\"", false),
+            ("somethingElse", "start=\"soon\"", true),
+        ] {
+            let short = of(tag, attributes, true);
+            assert_eq!(short.is_ok(), fine, "{tag} {attributes}: {short:?}");
+            assert_eq!(short, of(tag, attributes, false), "{tag} {attributes}");
+        }
+        let block = of("audioBlockFormat", "", true).unwrap();
+        assert_eq!(block.adm.channel_formats[0].blocks.len(), 1);
     }
 
     /// However a value is spelled, it is that value: a reference left out of
