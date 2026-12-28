@@ -24,6 +24,7 @@ The first rule is to not write what can be read in two ways.
 | `b_derive_timing_from_dmx` | the timing of each track |
 | `sequence_counter` above 1020 | 1 follows 1020 (part 1 §4.3.3.2.2) |
 | Presentation identifiers above 31 | refused: they need the last byte of the `dac4` presentation |
+| Noise fill, `b_snf_data_exists` 1 | nothing: a band without lines is silent |
 
 ## Frames and metadata
 
