@@ -142,10 +142,11 @@ pub fn glides(keyframes: &[Keyframe]) -> bool {
 /// them. Any other is as the master has it.
 ///
 /// Where it is only: how loud it is changes on its samples
-/// ([`crate::path::Gains`]). The programme is over at `end`.
-pub fn in_blocks(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+/// ([`crate::path::Gains`]). A block ends at a multiple of `span`, which is [`SPAN`]
+/// for an encoder, or at `end`, where the programme does.
+pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
     if too_long(keyframes) || glides(keyframes) {
-        settled(&short_ramps(keyframes, SPAN, end), end)
+        settled(&short_ramps(keyframes, span, end), end)
     } else {
         keyframes.to_vec()
     }

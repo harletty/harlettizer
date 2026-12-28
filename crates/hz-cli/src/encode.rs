@@ -1962,7 +1962,7 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
 fn in_blocks(parts: &mut [Part], frames: u64) {
     for part in parts {
         if let Part::Object { keyframes, .. } = part {
-            *keyframes = cadence::in_blocks(keyframes, frames);
+            *keyframes = cadence::in_blocks(keyframes, cadence::SPAN, frames);
         }
     }
 }

@@ -1081,7 +1081,7 @@ fn run_overlay(
         if let Part::Object { keyframes, .. } = part {
             *keyframes = match config.curves {
                 true => short_ramps(keyframes, SPAN, source.frames()),
-                false => in_blocks(keyframes, source.frames()),
+                false => in_blocks(keyframes, SPAN, source.frames()),
             };
         }
     }

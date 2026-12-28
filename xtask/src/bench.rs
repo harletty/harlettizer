@@ -102,11 +102,11 @@ pub fn run(options: Options) -> Result<()> {
         Some(seconds) => ((seconds * f64::from(sample_rate)) as u64).min(audio.frames),
         None => audio.frames,
     };
+    let step = options.block.max(1);
     let objects: Vec<Track> = updates
         .into_iter()
-        .map(|updates| Track::new(updates, audio.frames))
+        .map(|updates| Track::new(updates, step, frames))
         .collect();
-    let step = options.block.max(1);
     let blocks = frames.div_ceil(step);
 
     // The bed, as the harness places it: pinned to its speaker's place, the
@@ -679,6 +679,7 @@ mod tests {
         for (index, (events, first, last)) in CASES.into_iter().enumerate() {
             let objects = [Track::new(
                 updates(&format!("bench-{index}"), events),
+                STEP,
                 FRAMES,
             )];
             let walk = Walk {
@@ -724,7 +725,7 @@ mod tests {
             place("[0, -1, 1]"),
             place("[1, -1, 0]"),
         ]
-        .map(|events| Track::new(updates("bench-ends", &events), 8000));
+        .map(|events| Track::new(updates("bench-ends", &events), 1280, 6000));
         let noise = |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 42) as i32 - (1 << 21);
         let audio = Audio {
             samples: (0..4 * 8000u64)

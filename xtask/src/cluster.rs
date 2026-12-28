@@ -393,7 +393,7 @@ pub fn run(options: Options) -> Result<()> {
 
     let mut state: Vec<Track> = updates
         .into_iter()
-        .map(|updates| Track::new(updates, audio.frames))
+        .map(|updates| Track::new(updates, step, audio.frames))
         .collect();
     // The last block's answer, and what each of its elements carried.
     let mut previous: Option<(Clustering, Vec<f64>)> = None;
@@ -1117,11 +1117,12 @@ pub(crate) struct Track {
 impl Track {
     /// Where and as loud as its first update says until that comes, and silent
     /// if there is none: what [`hz_programme::follow`] and the paths of
-    /// [`hz_programme::path`] make of it. The programme has `frames` samples.
-    pub(crate) fn new(mut keyframes: Vec<Keyframe>, frames: u64) -> Self {
+    /// [`hz_programme::path`] make of it. It is followed in blocks of `step`
+    /// samples, the last one up to `frames`.
+    pub(crate) fn new(mut keyframes: Vec<Keyframe>, step: u64, frames: u64) -> Self {
         keyframes.sort_by_key(|keyframe| keyframe.sample_pos);
         let gains = Gains::new([Some(&keyframes[..])], frames);
-        let keyframes = cadence::in_blocks(&keyframes, frames);
+        let keyframes = cadence::in_blocks(&keyframes, step.max(1), frames);
         Self {
             state: path::start(&keyframes),
             keyframes,
@@ -1352,7 +1353,7 @@ pub(crate) mod tests {
             format!("\n  - ID: 10\n    samplePos: {last}\n    pos: [1, 1, 0]\n    gain: 0");
         let updates = updates("cluster-last", &events);
         assert_eq!(updates[0].sample_pos, last);
-        let mut track = Track::new(updates, last);
+        let mut track = Track::new(updates, 1280, last);
         track.advance(last);
         assert_eq!(track.source().gain, 1.0);
     }
@@ -1400,7 +1401,7 @@ pub(crate) mod tests {
         for (index, (events, first, last)) in CASES.into_iter().enumerate() {
             let updates = updates(&format!("cluster-{index}"), events);
             let curve = Curve::new(&updates);
-            let mut state = [Track::new(updates, FRAMES)];
+            let mut state = [Track::new(updates, STEP, FRAMES)];
             for (at, gain) in [(0, first), (FRAMES - STEP, last)] {
                 state[0].advance(last_sample(at, STEP, FRAMES));
                 let source = state[0].source();
@@ -1441,7 +1442,7 @@ pub(crate) mod tests {
             }
             let updates = updates(&format!("cluster-way-{index}"), &events);
             let curve = Curve::new(&updates);
-            let mut track = Track::new(updates, FRAMES);
+            let mut track = Track::new(updates, 1280, FRAMES);
             for at in (0..FRAMES).step_by(1280) {
                 let end = last_sample(at, 1280, FRAMES);
                 track.advance(end);
@@ -1460,6 +1461,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whatever the length of a block, and of the last one: the ends of these are at
+    /// no step of an encoder.
+    #[test]
+    fn an_object_is_where_it_is_as_each_block_ends() {
+        let events = "\n  - ID: 10\n    samplePos: 0\n    pos: [-1, 1, 0]\n    gain: 0\n  \
+             - ID: 10\n    samplePos: 640\n    pos: [1, 1, 0]\n    rampLength: 3840\n  \
+             - ID: 10\n    samplePos: 4480\n    rampLength: 0";
+        for (step, frames) in [(1920, 8000), (1920, 3000), (1000, 8000), (4000, 4100)] {
+            let updates = updates("cluster-steps", events);
+            let mut track = Track::new(updates, step, frames);
+            for at in (0..frames).step_by(step as usize) {
+                let end = last_sample(at, step, frames) + 1;
+                track.advance(end - 1);
+                let there = (end.clamp(640, 4480) - 640) as f64 / 1920.0 - 1.0;
+                let x = track.source().position[0];
+                assert!((x - there).abs() < 1e-9, "{step} at {end}: {x}, {there}");
+            }
+        }
+    }
+
     /// An update counts from the block it falls in, not from the one that ends
     /// just before it, and one past the end counts nowhere: 2,048 samples in
     /// blocks of 1,280, the last of them short.
@@ -1474,6 +1495,7 @@ pub(crate) mod tests {
         ] {
             let mut state = [Track::new(
                 updates("cluster-ends", &louder_at(sample)),
+                1280,
                 2048,
             )];
             let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
