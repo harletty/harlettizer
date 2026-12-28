@@ -57,7 +57,8 @@ pub struct Parsed {
 
 pub fn parse(path: &Path, text: &str) -> Result<Parsed> {
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
+    // `read_text` trims the whole of a text, which can come in several pieces.
+    reader.config_mut().trim_text(false);
 
     let mut parsed = Parsed::default();
     let mut found = false;
@@ -639,36 +640,70 @@ fn local(name: &[u8]) -> &str {
     }
 }
 
-/// Read the text of the element in progress, up to its end tag.
+/// Read the text of the element in progress, up to its end tag, without the
+/// space around it: its character data, sections of CDATA, and what references
+/// stand for. A reference to an entity that XML does not define is refused, as
+/// the text without it would be another. What elements inside this one hold is
+/// not its text.
 fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<String> {
+    const VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Implicit1_0;
     let mut text = String::new();
+    let failed =
+        |e: &dyn std::fmt::Display| Error::malformed(path, format!("axml text in `{name}`: {e}"));
+    read_inside(path, reader, name, |event| {
+        match event {
+            Event::Text(t) => text.push_str(&t.xml_content(VERSION).map_err(|e| failed(&e))?),
+            Event::CData(t) => text.push_str(&t.xml_content(VERSION).map_err(|e| failed(&e))?),
+            Event::GeneralRef(reference) => {
+                match reference.resolve_char_ref().map_err(|e| failed(&e))? {
+                    Some(character) => text.push(character),
+                    None => {
+                        let entity = reference.decode().map_err(|e| failed(&e))?;
+                        let stands_for = quick_xml::escape::resolve_xml_entity(&entity);
+                        text.push_str(stands_for.ok_or_else(|| {
+                            failed(&format!("`&{entity};` stands for nothing here"))
+                        })?);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(text.trim().to_string())
+}
+
+/// Consume the element in progress and everything inside it.
+fn skip(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<()> {
+    read_inside(path, reader, name, |_| Ok(()))
+}
+
+/// Go through the element in progress to its end tag, handing `each` what is
+/// directly in it.
+fn read_inside(
+    path: &Path,
+    reader: &mut Reader<&[u8]>,
+    name: &str,
+    mut each: impl FnMut(&Event<'_>) -> Result<()>,
+) -> Result<()> {
     let mut depth = 0usize;
     loop {
         match reader
             .read_event()
             .map_err(|e| Error::malformed(path, format!("axml in `{name}`: {e}")))?
         {
-            Event::Text(t) => text.push_str(
-                &t.xml_content(quick_xml::XmlVersion::Implicit1_0)
-                    .map_err(|e| Error::malformed(path, format!("axml text: {e}")))?,
-            ),
             Event::Start(_) => depth += 1,
             Event::End(_) => {
                 if depth == 0 {
-                    break;
+                    return Ok(());
                 }
                 depth -= 1;
             }
-            Event::Eof => break,
+            Event::Eof => return Ok(()),
+            event if depth == 0 => each(&event)?,
             _ => {}
         }
     }
-    Ok(text)
-}
-
-/// Consume the element in progress and everything inside it.
-fn skip(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<()> {
-    read_text(path, reader, name).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1387,47 @@ mod tests {
         for body in bodies {
             let said = block_of(&body).expect_err(&body);
             assert!(said.to_string().contains("is no number"), "{said}");
+        }
+    }
+
+    /// However a value is spelled, it is that value: a reference left out of
+    /// `&#45;6` is 6, and one in CDATA left out is nothing stated.
+    #[test]
+    fn a_value_is_read_through_references_and_cdata() {
+        let block = block_of(
+            "<position coordinate=\"X\">&#45;0.5</position>\
+             <position coordinate=\"Y\"> <![CDATA[-0.]]>25 </position>\
+             <position coordinate=\"Z\">0&#x2E;5<!-- up --></position>\
+             <gain gainUnit=\"dB\">&#45;20</gain><width>0<![CDATA[.5]]></width>\
+             <importance>&#x33;</importance><cartesian>&#49;</cartesian>\
+             <speakerLabel>M&#43;030</speakerLabel>\
+             <jumpPosition interpolationLength=\"0&#46;024\">&#49;</jumpPosition>",
+        )
+        .unwrap();
+        assert_eq!(
+            block.position,
+            Some(Position::Cartesian {
+                x: -0.5,
+                y: -0.25,
+                z: 0.5
+            })
+        );
+        assert!((block.gain.unwrap() - 0.1).abs() < 1e-15);
+        assert_eq!((block.width, block.importance), (Some(0.5), Some(3)));
+        assert_eq!(block.speaker_label.as_deref(), Some("M+030"));
+        assert_eq!(block.cartesian, Some(true));
+        let jump = block.jump_position.unwrap();
+        assert!(jump.flag);
+        assert_eq!(jump.interpolation_length.unwrap().to_samples(48_000), 1152);
+
+        for bad in [
+            "<![CDATA[NaN]]>",
+            "&#78;aN",
+            "&minus;6",
+            "&#0;",
+            "-<b>9</b>",
+        ] {
+            assert!(block_of(&format!("<gain>{bad}</gain>")).is_err(), "{bad}");
         }
     }
 
