@@ -112,7 +112,8 @@ def window(source, name):
         sys.exit(f"{name} has {len(values)} values, not {match[1]}")
     return [
         "",
-        "/// The window of both QMF banks, annex D.3.",
+        "/// The window of both QMF banks, annex D.3, to the digits it is printed with:",
+        "/// the C array is of `float`, which rounds them.",
         f"pub(crate) const {name}: [f64; {len(values)}] = [",
         *(f"    {value!r}," for value in values),
         "];",
@@ -186,7 +187,7 @@ def write(name, lines):
         text=True,
         check=True,
     )
-    (CRATE / name).write_text(formatted.stdout)
+    (CRATE / name).write_bytes(formatted.stdout.encode())
 
 
 def main():
@@ -197,11 +198,11 @@ def main():
     _, part2 = read(directory, PART2)
     pdf, _ = read(directory, TEXT1)
 
-    write("tables.rs", header(PART2) + codebooks(part2.decode("ascii"), PART2_BOOKS))
+    # Its encoding asked for and said, whatever the machine's own is.
     text = subprocess.run(
-        ["pdftotext", "-layout", str(pdf), "-"],
+        ["pdftotext", "-layout", "-enc", "UTF-8", str(pdf), "-"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=True,
     ).stdout
     bands = []
@@ -215,6 +216,8 @@ def main():
             ", ".join(map(str, offsets)),
             "];",
         ]
+    # Nothing is written before all of it is read.
+    write("tables.rs", header(PART2) + codebooks(part2.decode("ascii"), PART2_BOOKS))
     write(
         "asf_tables.rs",
         header(PART1, TEXT1) + codebooks(part1.decode("ascii"), PART1_BOOKS) + bands,

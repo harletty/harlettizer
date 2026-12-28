@@ -5,7 +5,8 @@
 //!
 //! ETSI gives no licence for these values: see `docs/provenance.md`.
 
-/// The window of both QMF banks, annex D.3.
+/// The window of both QMF banks, annex D.3, to the digits it is printed with:
+/// the C array is of `float`, which rounds them.
 pub(crate) const QWIN: [f64; 640] = [
     0.0,
     0.0001990318758627504,
