@@ -12,3 +12,10 @@ authors.workspace = true
 [dependencies]
 hz-analysis.workspace = true
 hz-core.workspace = true
+rayon = { workspace = true, optional = true }
+
+[features]
+# Share a frame's work out among the threads of the Rayon pool the caller runs in.
+# Off by default: the crate has no dependency from outside without it. The stream is
+# the same to the byte either way, and for any number of threads: src/threads.rs.
+parallel = ["dep:rayon"]

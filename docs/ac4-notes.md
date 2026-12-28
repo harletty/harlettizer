@@ -154,3 +154,24 @@ full scale.
 that is next to nothing, after an attack or at a rate that leaves a band without
 lines, 32 bits round it differently in each decoder, and some frames of a signal
 are the same to 40 dB only.
+
+**The time of an interval** is that of the matrices of its frame. Its first slot
+is 43 slots of 64 samples before the first sample of the frame it is given with,
+as the encoder sees them, and it may go on for three pairs of slots into the next.
+*Ours*, from table 188 and a delay of six slots. Seen.
+
+**A frame that can be started at has a border at its start**, so the frame before
+it ends one there (`FIXFIX` or `VARFIX`). A decoder that starts at it has nothing
+of an envelope that came from before.
+
+**A copy of nothing is nothing.** Where coding leaves the subbands that are copied
+without a line in some frame, no gain brings the energy there that was said, and
+the group is silent. Noise in place of the copy was tried against that. It is as
+loud in the slots before an attack as after it, and was not kept.
+
+**A tone in a group** has the level of one subband, while the level of a group is a
+mean over its subbands. The limiter makes up for what is missing, but for all of
+its own group and by 4 dB at most. So the levels of a group with a tone, and of
+those the limiter has beside it, are written for what comes out behind it to be
+what was there. *Ours*, from pseudocodes 94 to 101. A tone of full scale is the
+loudest that can be said.
