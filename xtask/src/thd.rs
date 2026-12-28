@@ -48,13 +48,7 @@ pub fn run(options: Options) -> Result<()> {
     // What the substream directory's second word carries, per substream: how
     // many units said anything, and the range and last value of the gain.
     let mut drc: Vec<(usize, i32, i32, u32)> = Vec::new();
-    // A dynamic range value stands for `2^refresh` access units and no
-    // longer. A decoder counts the unit it reads the next word in, so the gap
-    // between two words may be that many units and not one more — which is
-    // exactly the off-by-one this catches.
-    // Units since the last word, and how long *that* word said it would
-    // stand — the bound in force is the previous value's, not the new one's.
-    let mut drc_due: Vec<Option<(u64, u64)>> = Vec::new();
+    let mut integrity = Integrity::default();
 
     while at < bytes.len() && count < limit {
         let unit = match reader::access_unit(&bytes[at..], substreams, evolution) {
@@ -83,48 +77,22 @@ pub fn run(options: Options) -> Result<()> {
             unit.directory.len().max(drc.len()),
             (0, i32::MAX, i32::MIN, 0),
         );
-        drc_due.resize(unit.directory.len().max(drc_due.len()), None);
         for (which, entry) in unit.directory.iter().enumerate() {
-            if let Some((since, _)) = &mut drc_due[which] {
-                *since += 1;
-            }
             if entry.extra_word {
                 let seen = &mut drc[which];
                 seen.0 += 1;
                 seen.1 = seen.1.min(entry.drc_gain_update);
                 seen.2 = seen.2.max(entry.drc_gain_update);
                 seen.3 = entry.drc_time_update;
-                if let Some((since, stood_for)) = drc_due[which]
-                    && since > stood_for
-                {
-                    bad.push(format!(
-                        "unit {count}: substream {which} restated its gain after {since} \
-                         units, and the last one stood for {stood_for}"
-                    ));
-                }
-                drc_due[which] = Some((0, 1u64 << entry.drc_time_update));
             }
         }
-        if !unit.parity_nibble_ok {
-            bad.push(format!("unit {count}: access unit parity"));
-        }
-        if let Some(sync) = &unit.major_sync
-            && !sync.checksum_ok
-        {
-            bad.push(format!("unit {count}: major sync checksum"));
-        }
+        bad.extend(
+            integrity
+                .faults(&unit)
+                .into_iter()
+                .map(|fault| format!("unit {count}: {fault}")),
+        );
         if let Some(extra) = &unit.evolution {
-            if !extra.check_nibble_ok {
-                bad.push(format!("unit {count}: extra data check nibble"));
-            }
-            if !extra.parity_ok {
-                bad.push(format!("unit {count}: extra data parity"));
-            }
-            if !extra.frame_ok {
-                bad.push(format!(
-                    "unit {count}: extra data evolution frame unreadable"
-                ));
-            }
             if extra.frame_ok && !extra.protection_bytes.is_empty() {
                 protected += 1;
             }
@@ -138,20 +106,6 @@ pub fn run(options: Options) -> Result<()> {
                 }
             }
         }
-        for (index, substream) in unit.substreams.iter().enumerate() {
-            if !substream.parity_ok {
-                bad.push(format!("unit {count}: substream {index} parity"));
-            }
-            if !substream.checksum_ok {
-                bad.push(format!("unit {count}: substream {index} checksum"));
-            }
-            if let Some(restart) = &substream.restart
-                && !restart.checksum_ok
-            {
-                bad.push(format!("unit {count}: substream {index} restart checksum"));
-            }
-        }
-
         at += unit.bytes;
         count += 1;
     }
@@ -208,6 +162,82 @@ pub fn run(options: Options) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The checks a stream has to pass that need no key, unit by unit from its
+/// first. Everything that says a stream is whole is here, so that a command
+/// that must refuse a damaged one asks for what `thd` reports, all of it.
+#[derive(Default)]
+pub struct Integrity {
+    /// Per substream, units since its last dynamic range word, and how long
+    /// *that* word said it would stand — the bound in force is the previous
+    /// value's, not the new one's.
+    ///
+    /// A value stands for `2^refresh` access units and no longer. A decoder
+    /// counts the unit it reads the next word in, so the gap between two words
+    /// may be that many units and not one more — which is exactly the
+    /// off-by-one this catches.
+    gains: Vec<Option<(u64, u64)>>,
+}
+
+impl Integrity {
+    /// What does not verify in the next unit. The reader reports its checks
+    /// and reads on, so a unit that parses is not yet one that arrived whole.
+    pub fn faults(&mut self, unit: &reader::AccessUnit) -> Vec<String> {
+        let mut faults = Vec::new();
+        self.gains
+            .resize(unit.directory.len().max(self.gains.len()), None);
+        for (which, entry) in unit.directory.iter().enumerate() {
+            let gain = &mut self.gains[which];
+            if let Some((since, _)) = gain {
+                *since += 1;
+            }
+            if entry.extra_word {
+                if let Some((since, stood_for)) = *gain
+                    && since > stood_for
+                {
+                    faults.push(format!(
+                        "substream {which} restated its gain after {since} units, and the last \
+                         one stood for {stood_for}"
+                    ));
+                }
+                *gain = Some((0, 1u64 << entry.drc_time_update));
+            }
+        }
+        if !unit.parity_nibble_ok {
+            faults.push("access unit parity".to_string());
+        }
+        if let Some(sync) = &unit.major_sync
+            && !sync.checksum_ok
+        {
+            faults.push("major sync checksum".to_string());
+        }
+        if let Some(extra) = &unit.evolution {
+            if !extra.check_nibble_ok {
+                faults.push("extra data check nibble".to_string());
+            }
+            if !extra.parity_ok {
+                faults.push("extra data parity".to_string());
+            }
+            if !extra.frame_ok {
+                faults.push("extra data evolution frame unreadable".to_string());
+            }
+        }
+        for (index, substream) in unit.substreams.iter().enumerate() {
+            if !substream.parity_ok {
+                faults.push(format!("substream {index} parity"));
+            }
+            if !substream.checksum_ok {
+                faults.push(format!("substream {index} checksum"));
+            }
+            if let Some(restart) = &substream.restart
+                && !restart.checksum_ok
+            {
+                faults.push(format!("substream {index} restart checksum"));
+            }
+        }
+        faults
+    }
 }
 
 /// What the object audio metadata says, in the master format's own frame so

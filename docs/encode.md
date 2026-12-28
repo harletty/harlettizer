@@ -927,3 +927,19 @@ it reproduces **18 764 of 18 764** fields. That is the whole proof that the
 digest is the reference's: the framing, the truncation and the key, on streams
 this project did not write. A field that does not verify is listed under
 `integrity` with the unit it is in.
+
+**Finding out whether a receiver checks it.** A receiver that names the format
+and plays silence may be refusing the field, or something else that software
+lets through. `cargo xtask thd-protection` takes a stream the receiver is known
+to play and changes the field alone, to the constant an unkeyed encode writes:
+
+```bash
+ffmpeg -i reference.mkv -map 0:a:0 -c copy -t 60 reference.thd
+cargo xtask thd-protection reference.thd --out changed.thd
+```
+
+`-map 0:a:0` is the first audio track, which has to be the TrueHD one. Play
+`reference.thd` first, then `changed.thd`, the same way. If only the second is
+silent, the receiver checks the field. If both play, it does not mute for it,
+and the cause is elsewhere in our stream. If both are silent, the playback
+chain is what to look at. The command needs no key and reads none.
