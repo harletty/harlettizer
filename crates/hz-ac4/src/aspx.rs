@@ -317,9 +317,10 @@ impl Framing {
         class: Class::FixFix,
     };
 
-    /// 1, 2 or 4 envelopes as long as one another, over a whole frame.
+    /// 1, 2 or 4 envelopes as long as one another, over a whole frame. Panics at
+    /// any other number: 8 could be told, and table 128 prohibits it.
     pub fn even(envelopes: usize) -> Self {
-        debug_assert!(matches!(envelopes, 1 | 2 | 4));
+        assert!(matches!(envelopes, 1 | 2 | 4), "{envelopes} even envelopes");
         let border = |n: usize| {
             if n <= envelopes {
                 n * SLOTS / envelopes
@@ -766,7 +767,8 @@ pub(crate) type Told<'a> = (&'a Interval, Option<&'a Interval>);
 
 /// `aspx_data_1ch()`, or `aspx_data_2ch()` with the two signals coded apart:
 /// each settled ([`Interval::settle`]) after the one before it, and starting
-/// where that ends. Panics if one does not: a decoder takes its start from there.
+/// where that ends. Panics if one does not, for a decoder takes its start from
+/// there; or if one that has none before it here was settled after one.
 pub(crate) fn write(config: Config, groups: &Groups, signals: &[Told], out: &mut BitWriter) {
     let independent = signals[0].1.is_none();
     debug_assert!(matches!(signals.len(), 1 | 2));
@@ -775,6 +777,11 @@ pub(crate) fn write(config: Config, groups: &Groups, signals: &[Told], out: &mut
         assert!(
             before.is_none_or(|before| signal.framing.follows(&before.framing)),
             "an interval that does not start where the one before ends"
+        );
+        let in_time = signal.envelopes[0].in_time || signal.floors[0].in_time;
+        assert!(
+            before.is_some() || !in_time,
+            "a difference from an interval that is not there"
         );
     }
     if independent {
@@ -1166,6 +1173,36 @@ mod tests {
             assert!(of(Framing::even(2), [one, !one]));
             // Each of these says its own.
             assert!(!of(uneven, [one, !one]));
+        }
+    }
+
+    #[test]
+    fn even_envelopes_are_one_or_two_or_four() {
+        for envelopes in 0..=9 {
+            let sound = matches!(envelopes, 1 | 2 | 4);
+            assert_eq!(
+                refused(|| _ = Framing::even(envelopes)),
+                !sound,
+                "{envelopes}"
+            );
+        }
+    }
+
+    /// Coded in time after an interval, and written as if there were none.
+    #[test]
+    fn an_independent_interval_has_no_difference_in_time() {
+        let config = Config::from(32).unwrap();
+        let groups = Groups::new(config);
+        let before = Interval::silent(Framing::WHOLE);
+        for (envelope, floor) in [(false, false), (true, false), (false, true)] {
+            let mut one = before.clone();
+            one.envelopes[0].in_time = envelope;
+            one.floors[0].in_time = floor;
+            let refused = |before: Option<&Interval>| {
+                refused(|| write(config, &groups, &[(&one, before)], &mut BitWriter::new()))
+            };
+            assert!(!refused(Some(&before)));
+            assert_eq!(refused(None), envelope || floor);
         }
     }
 
