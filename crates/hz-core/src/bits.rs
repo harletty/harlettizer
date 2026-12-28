@@ -341,23 +341,23 @@ impl BitWriter {
     /// # Panics
     /// If the value needs more than `groups` groups.
     pub fn put_variable(&mut self, n: u32, groups: u32, value: u32) {
-        let span = 1u32 << n;
-        let mut high = Vec::new();
-        let mut rest = value;
-        while rest >= span {
-            high.push(rest % span);
-            rest = rest / span - 1;
+        // What the groups before the last are worth more than they look comes
+        // off first, a power of the span each. What is left is plain digits,
+        // written from the top, so that none has to be kept anywhere.
+        let mut rest = u64::from(value);
+        let mut count = 1;
+        while rest >> (n * count) > 0 {
+            rest -= 1 << (n * count);
+            count += 1;
         }
         assert!(
-            high.len() < groups as usize,
+            count <= groups,
             "{value} does not fit in {groups} groups of {n} bits"
         );
-        self.put(n, rest);
-        for group in high.iter().rev() {
-            self.put(1, 1);
-            self.put(n, *group);
+        for group in (0..count).rev() {
+            self.put(n, (rest >> (n * group)) as u32);
+            self.put_bit(group > 0);
         }
-        self.put(1, 0);
     }
 
     /// How many bits [`Self::put_variable`] would write.
@@ -485,6 +485,58 @@ mod tests {
         assert_eq!(writer.byte_position(), 0, "no whole byte yet");
         assert_eq!(writer.bit_position(), 3);
         assert_eq!(writer.finish(), vec![0b1010_0000]);
+    }
+
+    /// Group by group from the bottom, as the syntax reads: what the writer
+    /// did when it kept the groups in a list.
+    fn put_by_groups(out: &mut BitWriter, n: u32, value: u32) -> u32 {
+        let span = 1u64 << n;
+        let mut groups = Vec::new();
+        let mut rest = u64::from(value);
+        while rest >= span {
+            groups.push(rest % span);
+            rest = rest / span - 1;
+        }
+        groups.push(rest);
+        for (left, group) in groups.iter().enumerate().rev() {
+            out.put(n, *group as u32);
+            out.put_bit(left > 0);
+        }
+        groups.len() as u32
+    }
+
+    #[test]
+    fn a_variable_value_is_written_as_its_groups_are_and_read_back() {
+        let edges = (0..32).flat_map(|bit| [-2, -1, 0, 1, 2].map(|by| (1i64 << bit) + by));
+        let near_the_top = (0..5).map(|by| i64::from(u32::MAX) - by);
+        let values: Vec<u32> = (0..5000)
+            .chain(edges)
+            .chain(near_the_top)
+            .filter_map(|value| u32::try_from(value).ok())
+            .collect();
+        for n in 1..=16 {
+            let (mut expected, mut written) = (BitWriter::new(), BitWriter::new());
+            for &value in &values {
+                let before = written.bit_position();
+                let groups = put_by_groups(&mut expected, n, value);
+                // Any fewer are refused.
+                written.put_variable(n, groups, value);
+                let width = written.bit_position() - before;
+                assert_eq!(width, BitWriter::variable_width(n, value), "{n} {value}");
+            }
+            let written = written.finish();
+            assert_eq!(written, expected.finish(), "{n}");
+            let mut reader = crate::bits_read::BitReader::new(&written);
+            for &value in &values {
+                assert_eq!(reader.get_variable(n, 32).unwrap(), value, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in 2 groups")]
+    fn a_variable_value_of_too_many_groups_is_refused() {
+        BitWriter::new().put_variable(2, 2, 20);
     }
 
     #[test]
