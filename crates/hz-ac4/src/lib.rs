@@ -36,6 +36,7 @@ mod asf_tables;
 pub mod aspx;
 mod aspx_tables;
 mod channels;
+mod decorrelate;
 mod downmix;
 pub mod dsi;
 pub mod extender;
@@ -60,6 +61,7 @@ mod temporal;
 mod testing;
 mod threads;
 pub mod toc;
+pub mod upmix;
 mod wide;
 
 pub use downmix::Signals;
