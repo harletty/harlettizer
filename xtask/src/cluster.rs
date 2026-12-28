@@ -244,7 +244,8 @@ pub fn run(options: Options) -> Result<()> {
     let step = options
         .block
         .filter(|block| *block > 0)
-        .unwrap_or_else(|| u64::from(sample_rate / options.rate.max(1)));
+        // No less than a sample, of audio that has fewer than so many blocks.
+        .unwrap_or_else(|| u64::from(sample_rate / options.rate.max(1)).max(1));
 
     println!("{}", options.input.display());
     println!(

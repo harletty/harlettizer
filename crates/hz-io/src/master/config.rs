@@ -97,6 +97,22 @@ pub struct Presentation {
 }
 
 impl Presentation {
+    /// Refuse a bed channel of no name. One that is not known is told of or
+    /// carried as it is; of none at all, it would be left out without a word, or
+    /// written as a feed of no speaker.
+    pub fn check_bed_names(&self, path: &Path) -> Result<()> {
+        let names = self.bed_instances.iter().flat_map(|bed| &bed.channels);
+        for (channel, track) in names.zip(1..) {
+            if channel.channel.trim().is_empty() {
+                return Err(Error::malformed(
+                    path,
+                    format!("the bed channel on track {track} has no name"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn write_into(&self, w: &mut Writer, indent: usize) {
         w.pair(indent, "type", self.presentation_type);
         w.pair(indent, "simplified", self.simplified);

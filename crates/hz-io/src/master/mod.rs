@@ -117,11 +117,14 @@ impl MasterSet {
     /// not three coordinates would leave the object silent or where it was, and
     /// a value that is not a finite number is written as one that cannot be
     /// read back. A gain of `-inf` is silence. A rate of 0 Hz is refused too:
-    /// no sample has a time by it.
+    /// no sample has a time by it. So is a bed channel of no name, here because
+    /// what reads the events is what goes on to the sound.
     pub fn read_events(&self, presentation: usize) -> Result<EventStream> {
         let components = self.components.get(presentation).ok_or_else(|| {
             Error::malformed(&self.config_path, format!("no presentation {presentation}"))
         })?;
+
+        self.config.presentations[presentation].check_bed_names(&self.config_path)?;
 
         match components.metadata.path() {
             Some(path) => {
@@ -257,6 +260,26 @@ mod tests {
             if let Err(error) = read {
                 assert!(error.to_string().contains("0 Hz"), "{error}");
             }
+        }
+    }
+
+    /// By every command that reads the set itself, and not its projection.
+    #[test]
+    fn a_bed_channel_with_no_name_is_refused_with_the_events() {
+        let dir = fixture_dir("no-name");
+        let config = dir.join("t.atmos");
+        fs::write(dir.join("t.atmos.metadata"), "events: []\n").unwrap();
+        for (name, fine) in [
+            ("L", true),
+            ("Attic", true),
+            ("''", false),
+            ("\"  \"", false),
+        ] {
+            let text = config_text("t.atmos.metadata", "t.atmos.audio");
+            let text = text.replace("channel: LFE", &format!("channel: {name}"));
+            fs::write(&config, text).unwrap();
+            let read = MasterSet::open(&config).unwrap().read_events(0);
+            assert_eq!(read.is_ok(), fine, "{name}: {read:?}");
         }
     }
 

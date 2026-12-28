@@ -151,18 +151,7 @@ pub fn to_adm(
         ));
     }
 
-    // One of a name that is not known is written as it is. Of no name at all, it
-    // would be a feed of no speaker, which nothing reads.
-    for (element, track) in elements.iter().zip(1..) {
-        if let Element::Bed { name, .. } = element
-            && name.trim().is_empty()
-        {
-            return Err(Error::malformed(
-                path,
-                format!("the bed channel on track {track} has no name"),
-            ));
-        }
-    }
+    presentation.check_bed_names(path)?;
 
     let mut notes = Vec::new();
     if let Some(declared) = events.sample_rate
