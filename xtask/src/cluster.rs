@@ -587,7 +587,7 @@ pub fn run(options: Options) -> Result<()> {
         // centre, and the warm start then carried a different numbering
         // through the whole programme. See `docs/clustering.md`.
         for track in &mut state {
-            track.advance(at + step);
+            track.advance(at.saturating_add(step));
         }
 
         // The bed first, pinned, then the objects — the same order the encoder
@@ -1160,7 +1160,7 @@ impl Audio {
         frames: u64,
     ) -> impl Iterator<Item = f64> + '_ {
         let start = (at as usize * self.channels + channel).min(self.samples.len());
-        let end = ((at + frames) as usize * self.channels).min(self.samples.len());
+        let end = at.saturating_add(frames).min(self.frames) as usize * self.channels;
         self.samples[start..end]
             .iter()
             .step_by(self.channels)
@@ -1178,6 +1178,22 @@ pub(crate) fn programme_audio(master: &MasterSet, presentation: usize) -> Result
     let mut reader = CafReader::open(&path)?;
     let format = *reader.format();
     let channels = format.channels as usize;
+    let programme = &master.config.presentations[presentation];
+    let bed: usize = programme
+        .bed_instances
+        .iter()
+        .map(|instance| instance.channels.len())
+        .sum();
+    let objects = programme.objects.len();
+    if channels < bed + objects {
+        return Err(Error::malformed(
+            &path,
+            format!(
+                "{channels} channels, for the {bed} bed channels and {objects} objects of the \
+                 config"
+            ),
+        ));
+    }
     let mut samples = Vec::new();
     let mut block = vec![0i32; 8192 * channels];
     loop {
@@ -1277,6 +1293,55 @@ pub(crate) mod tests {
             channels: 1,
             frames: FRAMES,
             rate: 48_000,
+        }
+    }
+
+    /// No sample is too late to be said.
+    #[test]
+    fn an_update_at_the_last_sample_there_is_is_read() {
+        let last = u64::MAX;
+        let events =
+            format!("\n  - ID: 10\n    samplePos: {last}\n    pos: [1, 1, 0]\n    gain: 0");
+        let updates = updates("cluster-last", &events);
+        assert_eq!(updates[0].sample_pos, last);
+        let mut track = Track::new(updates);
+        track.advance(last);
+        assert_eq!(track.source().gain, 1.0);
+    }
+
+    /// A block longer than any audio is what audio there is.
+    #[test]
+    fn a_block_past_the_end_stops_at_the_end() {
+        let audio = full_scale();
+        assert_eq!(audio.samples_of(0, 8, u64::MAX).count() as u64, FRAMES - 8);
+        assert_eq!(audio.samples_of(0, FRAMES, 1).count(), 0);
+    }
+
+    /// Fewer channels than the config describes: whose each one is, nothing says.
+    #[test]
+    fn audio_with_a_channel_missing_is_refused() {
+        updates("cluster-missing", "[]");
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-fixtures/xtask/cluster-missing/t.atmos");
+        let text = std::fs::read_to_string(&config).unwrap();
+        for (more, fine) in [("", true), ("      - ID: 11\n", false)] {
+            std::fs::write(&config, format!("{text}{more}")).unwrap();
+            let mut caf = b"caff\0\x01\0\0desc".to_vec();
+            caf.extend(32u64.to_be_bytes());
+            caf.extend(48_000f64.to_be_bytes());
+            caf.extend(b"lpcm");
+            for field in [0u32, 3, 1, 1, 24] {
+                caf.extend(field.to_be_bytes());
+            }
+            caf.extend(b"data");
+            caf.extend((4 + 3 * 8u64).to_be_bytes());
+            caf.extend([0; 4 + 3 * 8]);
+            std::fs::write(config.with_extension("atmos.audio"), caf).unwrap();
+            let read = programme_audio(&MasterSet::open(&config).unwrap(), 0);
+            match read {
+                Ok(audio) => assert!(fine && audio.frames == 8),
+                Err(said) => assert!(!fine && said.to_string().contains("2 objects"), "{said}"),
+            }
         }
     }
 

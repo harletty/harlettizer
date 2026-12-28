@@ -82,6 +82,17 @@ pub fn run(options: Options) -> Result<()> {
         return score(&options.out, sheet);
     }
 
+    // Each is a buffer, before anything else asks how many there are.
+    if options.elements > hz_cluster::MOST_ELEMENTS {
+        return Err(Error::unsupported(
+            &options.input,
+            format!(
+                "{} elements; {} is the most there are",
+                options.elements,
+                hz_cluster::MOST_ELEMENTS
+            ),
+        ));
+    }
     let master = MasterSet::open(&options.input)?;
     let (_, updates) = objects_of(&options.input)?;
     let objects: Vec<Track> = updates.into_iter().map(Track::new).collect();
@@ -169,6 +180,14 @@ pub fn run(options: Options) -> Result<()> {
     // and every level stays what it was against the others: forty
     // broadband objects on twelve speakers add up past it, and a session
     // where the reference clips is a session about clipping.
+    for (name, rendered) in &stimuli {
+        if rendered.iter().flatten().any(|sample| !sample.is_finite()) {
+            return Err(Error::unsupported(
+                &options.input,
+                format!("`{name}` comes out past any level a file can hold"),
+            ));
+        }
+    }
     let loudest = stimuli
         .iter()
         .flat_map(|(_, rendered)| rendered.iter())
