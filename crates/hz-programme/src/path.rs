@@ -70,16 +70,11 @@ impl Path {
     pub fn new(keyframes: &[Keyframe]) -> Self {
         let mut keyframes = keyframes.to_vec();
         keyframes.sort_by_key(|k| k.sample_pos);
-        let mut from = keyframes.first().map_or(
-            State {
-                position: [0.0, 1.0, 0.0],
-                gain: 0.0,
-            },
-            |k| State {
-                position: k.position,
-                gain: k.gain,
-            },
-        );
+        let first = start(&keyframes);
+        let mut from = State {
+            position: first.position,
+            gain: first.gain,
+        };
         let mut to = from;
         let (mut ramp_start, mut ramp_end) = (0u64, 0u64);
         let mut last = 0u64;
@@ -185,6 +180,16 @@ impl Path {
     pub fn gain(&self, t: u64, hint: &mut usize) -> f64 {
         self.segment(t, hint).at(t).gain
     }
+}
+
+/// What an object is before its first update, `keyframes` in order: what that
+/// update says. Without one it is silent, and in front for want of a place:
+/// nobody has said where it would be heard.
+pub fn start(keyframes: &[Keyframe]) -> Keyframe {
+    keyframes.first().copied().unwrap_or(Keyframe {
+        gain: 0.0,
+        ..Keyframe::default()
+    })
 }
 
 /// Move `state` to the latest of `keyframes` in force at sample `at`,

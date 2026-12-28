@@ -78,7 +78,7 @@ impl Element {
             channel,
             path: Trajectory::new(&keyframes),
             hint: 0,
-            current: keyframes.first().copied().unwrap_or_default(),
+            current: path::start(&keyframes),
             keyframes,
             next: 0,
         }
