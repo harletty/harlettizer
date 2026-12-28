@@ -152,6 +152,16 @@ pub fn to_adm(
     }
 
     presentation.check_bed_names(path)?;
+    // Each takes the identifiers of its track, which have four digits.
+    if elements.len() > MOST_ELEMENTS {
+        return Err(Error::malformed(
+            path,
+            format!(
+                "the presentation declares {} elements; ADM can number {MOST_ELEMENTS}",
+                elements.len()
+            ),
+        ));
+    }
 
     let mut notes = Vec::new();
     if let Some(declared) = events.sample_rate
@@ -364,6 +374,9 @@ struct Ids {
 /// choose between two answers. The EBU's renderer says so out loud, which is
 /// how this was found.
 const FIRST_FREE_ID: u16 = 0x1000;
+
+/// As many tracks as there are identifiers past that one.
+const MOST_ELEMENTS: usize = (u16::MAX - FIRST_FREE_ID) as usize;
 
 impl Ids {
     fn new(kind: TypeDefinition, track: u16) -> Self {
@@ -1546,6 +1559,41 @@ mod tests {
                 "{:?}",
                 recovered.notes
             );
+        }
+    }
+
+    #[test]
+    fn more_elements_than_there_are_identifiers_are_refused() {
+        let (mut config, _) = master();
+        let presentation = &mut config.presentations[0];
+        presentation.bed_instances[0].channels.truncate(1);
+        for (count, fine) in [
+            (MOST_ELEMENTS, true),
+            (MOST_ELEMENTS + 1, false),
+            (1 << 16, false),
+            ((1 << 16) + 3, false),
+        ] {
+            let presentation = &mut config.presentations[0];
+            presentation.objects = (1..count as u32)
+                .map(|id| Object {
+                    description: None,
+                    group_name: None,
+                    id: id + 9,
+                })
+                .collect();
+            let events = EventStream {
+                sample_rate: None,
+                events: Vec::new(),
+            };
+            let projected = to_adm(path(), &config, 0, &events, count as u32, 480, 48_000);
+            assert_eq!(projected.is_ok(), fine, "{count}");
+            match projected {
+                Ok(projected) => {
+                    let last = &projected.adm.channel_formats[count - 1];
+                    assert_eq!(last.id, "AC_0003FFFF");
+                }
+                Err(said) => assert!(said.to_string().contains("can number 61439"), "{said}"),
+            }
         }
     }
 
