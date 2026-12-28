@@ -151,6 +151,19 @@ pub fn to_adm(
         ));
     }
 
+    // One of a name that is not known is written as it is. Of no name at all, it
+    // would be a feed of no speaker, which nothing reads.
+    for (element, track) in elements.iter().zip(1..) {
+        if let Element::Bed { name, .. } = element
+            && name.trim().is_empty()
+        {
+            return Err(Error::malformed(
+                path,
+                format!("the bed channel on track {track} has no name"),
+            ));
+        }
+    }
+
     let mut notes = Vec::new();
     if let Some(declared) = events.sample_rate
         && declared != sample_rate
@@ -1544,6 +1557,26 @@ mod tests {
                 "{:?}",
                 recovered.notes
             );
+        }
+    }
+
+    #[test]
+    fn a_bed_channel_with_no_name_is_refused() {
+        for (name, fine) in [("", false), (" \t", false), ("Attic", true)] {
+            let (mut config, events) = master();
+            config.presentations[0].bed_instances[0].channels[0].channel = name.into();
+            let projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000);
+            assert_eq!(projected.is_ok(), fine, "`{name}`");
+            match projected {
+                // What is written is read again.
+                Ok(projected) => {
+                    let xml = crate::adm::xml::to_xml(&projected.adm);
+                    let again = crate::adm::xml::parse(path(), &xml).unwrap();
+                    let label = &again.adm.channel_formats[0].blocks[0].speaker_label;
+                    assert_eq!(label.as_deref(), Some(name));
+                }
+                Err(said) => assert!(said.to_string().contains("track 1 has no name")),
+            }
         }
     }
 

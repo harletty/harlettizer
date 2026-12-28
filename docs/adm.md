@@ -105,6 +105,8 @@ What cannot be read of a description is refused where it would change what is
 heard, or where, without a word. That is done as the file is read, by every
 command, for:
 
+- a linear gain below 0, which would turn the sound over and which a master, in
+  decibels, cannot state;
 - a gain, a coordinate or a `width` that is not a finite number, and an
   `importance` that is not a whole one, even where a later one replaces it; and a
   `gainUnit` other than those two;
@@ -128,7 +130,8 @@ the type of a pack, and the references that only group.
 The bounds of a speaker's position, `bound="min"` and `bound="max"`, are not
 modelled, and are told from the position itself.
 
-A master set's events are held to the same as they are read: three coordinates to
+A bed channel of a master set needs a name, which need not be one that is known.
+The events of the set are held to the same as they are read: three coordinates to
 a position, and finite numbers, where a `gain` of `-inf` is silence. A
 `sampleRate` of 0 is refused with them. Any other changes nothing: a sample of
 the metadata is one of the audio, at the audio's rate.

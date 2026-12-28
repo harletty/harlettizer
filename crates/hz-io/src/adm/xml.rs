@@ -459,7 +459,14 @@ fn read_block_format(
                     }
                 }
                 "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
-                    None | Some("linear") => block.gain = finite(name, text, &mut unreadable),
+                    None | Some("linear") => {
+                        block.gain = finite(name, text, &mut unreadable);
+                        // One that turns the sound over: a master states its gains in
+                        // decibels, which have no word for it but silence.
+                        if block.gain.is_some_and(|gain| gain < 0.0) {
+                            unreadable = Some((name.to_string(), text.to_string()));
+                        }
+                    }
                     Some("dB") => block.gain = decibels(name, text, &mut unreadable),
                     Some(unit) => unit_error = Some(unit.to_string()),
                 },
@@ -1473,6 +1480,13 @@ mod tests {
         };
         assert_eq!(gain("", "0.5").unwrap(), 0.5);
         assert_eq!(gain(" gainUnit=\"linear\"", "0").unwrap(), 0.0);
+        assert_eq!(gain("", "-0").unwrap(), 0.0);
+        for unit in ["", " gainUnit=\"linear\""] {
+            for value in ["-0.5", "&#45;0.5", "<![CDATA[-1]]>", "-1e-9"] {
+                let said = gain(unit, value).unwrap_err().to_string();
+                assert!(said.contains("is no value"), "{unit}, {value}: {said}");
+            }
+        }
         assert_eq!(gain(" gainUnit=\"dB\"", "0").unwrap(), 1.0);
         assert!((gain(" gainUnit=\"dB\"", "-20").unwrap() - 0.1).abs() < 1e-15);
         assert_eq!(gain(" gainUnit=\"dB\"", "-inf").unwrap(), 0.0);
