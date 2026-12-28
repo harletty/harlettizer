@@ -1,0 +1,13 @@
+[package]
+name = "hz-mp4"
+description = "MP4 audio track writing for harlettizer: one track, one frame a sample"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# Dependency-free, like hz-matroska: it is the container around a codec's
+# frames, and knows none of them.
+[dependencies]
