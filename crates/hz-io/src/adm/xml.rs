@@ -356,14 +356,14 @@ fn read_block_format(
     let mut jump_flag = None;
     let mut jump_length: Option<Time> = None;
     let mut jump_length_error = None;
-    let mut not_a_number = None;
+    let mut unreadable = None;
 
     read_children(path, reader, parsed, |name, attrs, text| {
         match name {
-            "cartesian" => block.cartesian = Some(text.trim() == "1" || text.trim() == "true"),
+            "cartesian" => block.cartesian = flag(name, text, &mut unreadable),
             "position" => {
                 positioned = true;
-                let value = finite(name, text, &mut not_a_number);
+                let value = finite(name, text, &mut unreadable);
                 match attrs.get("coordinate").as_str() {
                     "X" => cartesian[0] = value,
                     "Y" => cartesian[1] = value,
@@ -375,18 +375,23 @@ fn read_block_format(
                 }
             }
             "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
-                None | Some("linear") => block.gain = finite(name, text, &mut not_a_number),
-                Some("dB") => block.gain = decibels(name, text, &mut not_a_number),
+                None | Some("linear") => block.gain = finite(name, text, &mut unreadable),
+                Some("dB") => block.gain = decibels(name, text, &mut unreadable),
                 Some(unit) => unit_error = Some(unit.to_string()),
             },
-            "width" => block.width = finite(name, text, &mut not_a_number),
-            "height" => block.height = finite(name, text, &mut not_a_number),
-            "depth" => block.depth = finite(name, text, &mut not_a_number),
-            "diffuse" => block.diffuse = finite(name, text, &mut not_a_number),
-            "importance" => block.importance = stated(name, text, &mut not_a_number),
-            "speakerLabel" => block.speaker_label = Some(text.trim().to_string()),
+            "width" => block.width = finite(name, text, &mut unreadable),
+            "height" => block.height = finite(name, text, &mut unreadable),
+            "depth" => block.depth = finite(name, text, &mut unreadable),
+            "diffuse" => block.diffuse = finite(name, text, &mut unreadable),
+            "importance" => block.importance = stated(name, text, &mut unreadable),
+            "speakerLabel" => {
+                if text.trim().is_empty() {
+                    unreadable = Some((name.to_string(), String::new()));
+                }
+                block.speaker_label = Some(text.trim().to_string());
+            }
             "jumpPosition" => {
-                jump_flag = Some(text.trim() == "1" || text.trim() == "true");
+                jump_flag = flag(name, text, &mut unreadable);
                 let length = attrs.get("interpolationLength");
                 if !length.is_empty() {
                     // An interpolation length is a duration, and the elapsed
@@ -402,10 +407,10 @@ fn read_block_format(
         Ok(true)
     })?;
 
-    if let Some((name, bad)) = not_a_number {
+    if let Some((name, bad)) = unreadable {
         return Err(Error::malformed(
             path,
-            format!("{name} `{bad}` in a block is no number of its kind"),
+            format!("{name} `{bad}` in a block is no value of its kind"),
         ));
     }
     if let Some(unit) = unit_error {
@@ -467,6 +472,15 @@ fn stated<T: std::str::FromStr>(
         *bad = Some((name.to_string(), text.to_string()));
     }
     value
+}
+
+/// [`stated`] of a flag, which is 0 or 1 or their names.
+fn flag(name: &str, text: &str, bad: &mut Option<(String, String)>) -> Option<bool> {
+    match text.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        word => stated(name, &word.to_ascii_lowercase(), bad),
+    }
 }
 
 /// [`stated`] of a number, which is finite: `NaN` and `inf` parse as one.
@@ -1389,7 +1403,7 @@ mod tests {
         }
         for body in bodies {
             let said = block_of(&body).expect_err(&body);
-            assert!(said.to_string().contains("is no number"), "{said}");
+            assert!(said.to_string().contains("is no value"), "{said}");
         }
     }
 
@@ -1415,7 +1429,7 @@ mod tests {
             assert!(of("0").is_ok(), "{element}");
             for content in ["", " ", "<!-- 0 -->", "<![CDATA[]]>"] {
                 let said = of(content).expect_err(element).to_string();
-                assert!(said.contains("is no number"), "{element}: {said}");
+                assert!(said.contains("is no value"), "{element}: {said}");
             }
             assert!(block_of(&format!("{floor}<{element}/>")).is_err());
             for content in ["<value>0</value>", "0<value>1</value>", "0<value/>"] {
@@ -1423,7 +1437,28 @@ mod tests {
                 assert!(said.contains(name), "{element}: {said}");
             }
         }
-        // What is not a number, or names another element, no less.
+        // What is not a number no less.
+        for (element, fine) in [
+            ("speakerLabel", &["L", " M+030 "][..]),
+            ("cartesian", &["0", "1", " true ", "False"]),
+            ("jumpPosition", &["0", "1", "true", "false"]),
+            ("jumpPosition interpolationLength=\"0.005\"", &["1"]),
+        ] {
+            let name = element.split(' ').next().unwrap();
+            let of = |content: &str| block_of(&format!("{floor}<{element}>{content}</{name}>"));
+            for content in fine {
+                assert!(of(content).is_ok(), "{element}: {content}");
+            }
+            let mut bad = vec!["", " ", "<!-- 1 -->"];
+            if name != "speakerLabel" {
+                bad.extend(["yes", "2", "1.0"]);
+            }
+            for content in bad {
+                let said = of(content).expect_err(element).to_string();
+                assert!(said.contains("is no value"), "{element}: {said}");
+            }
+            assert!(block_of(&format!("{floor}<{element}/>")).is_err());
+        }
         for content in [
             "<jumpPosition><v>1</v></jumpPosition>",
             "<speakerLabel><v/>L</speakerLabel>",
