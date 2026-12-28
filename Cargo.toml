@@ -11,6 +11,7 @@
 resolver = "3"
 members = [
     "crates/hz-ac3",
+    "crates/hz-ac4",
     "crates/hz-analysis",
     "crates/hz-cli",
     "crates/hz-cluster",

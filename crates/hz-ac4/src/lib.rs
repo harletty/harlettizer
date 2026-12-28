@@ -1,0 +1,66 @@
+//! AC-4 encoding with advanced joint object coding (A-JOC).
+//!
+//! **Under construction**, piece by piece: PLAN.md phase 6. No stream can be
+//! written yet.
+//!
+//! # Scope
+//!
+//! One shape of stream: 2048-sample frames at 48 kHz (`frame_rate_index` 13),
+//! up to fifteen dynamic objects and an LFE, carried by A-JOC over a downmix of
+//! one to nine dynamic signals and an LFE. Channel-only streams, advanced
+//! coupling, joint channel coding, the speech front end and bed objects are out
+//! of it.
+//!
+//! # Rules
+//!
+//! LEGAL.md §2 is normative; what it means in this crate:
+//!
+//! - The source is ETSI TS 103 190-1 and TS 103 190-2 with their attachments.
+//!   Code cites the clause, table or pseudocode it implements.
+//! - No AC-4 decoder is a dependency, not even of the tests, and none is copied
+//!   from. A clause misread the same way on both sides would
+//!   pass every round trip.
+//! - Where the text is ambiguous, the reading chosen is stated beside the code,
+//!   with where it came from. A reading that no independent decoder has
+//!   confirmed is said to be one, and the syntax is avoided if it can be.
+//! - Tests build their own signals and bitstreams. No expected value comes from
+//!   a stream whose terms do not allow it.
+
+#![deny(unsafe_code)]
+// Until the encoder that calls all of it is here.
+#![allow(dead_code)]
+
+pub mod dsi;
+pub mod frame;
+pub mod oamd;
+pub mod presentation;
+mod reserve;
+mod shape;
+#[cfg(test)]
+mod testing;
+pub mod toc;
+
+pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
+
+/// Something the shape of stream written here cannot carry, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What the 24 bits of a sync frame's size field cannot say, nor anything above.
+const SIZE_LIMIT: usize = 1 << 24;
+
+/// The size of something a sync frame holds.
+fn bytes_of(content: &[u8]) -> Result<u32, Refused> {
+    match content.len() {
+        size @ 0..SIZE_LIMIT => Ok(size as u32),
+        size => Err(Refused(format!("{size} bytes in a frame"))),
+    }
+}

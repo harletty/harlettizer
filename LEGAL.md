@@ -48,7 +48,6 @@ specifications.
 |---|---|---|
 | FFmpeg `libavcodec` (`mlpenc.c`, `ac3enc*.c`, `eac3enc.c`, `dca.c`, `dca_exss.c`, `dca_xll.c`, `dca_core.c`, `dcadec.c`, `dcadsp.c`, `dcadct.c`, `synth_filter.c`, `dcamath.h`, `dcaenc.c`, `dcaadpcm.c`, `dcadata.c`, `dcahuff.c`) and `libavutil` (`tx_template.c`, the fixed-point MDCT `dcaenc.c` calls) | LGPL-2.1-or-later | Port to Rust; keep per-file attribution |
 | `truehd` crate (Rainbaby / truehdd) | Apache-2.0 | Bitstream structures, bit IO, CRC — and the decoder used as the test oracle |
-| `oxideav-ac4` | MIT | AC-4 framing and channel-based encoding |
 | `damf` crate (harletty-bridge) | Apache-2.0 | Master-file metadata model and writers |
 | `dca` crate (harletty-bridge) | Apache-2.0 | The DTS decoder used as the test oracle, behind the harness's `dca-oracle` feature; nothing ported from it. Its measurement notes, and the order in which its reader takes the DTS:X extension's fields, are where `hz-dca` read that extension's layouts from — the navigation word, the fold matrix, the height set — each checked against the reference streams and recorded in `docs/provenance.md` |
 | EBU ADM Renderer (`ear`) | BSD-3-Clause | The BS.2094 common-definition speaker positions, and the reference implementation both directions of the ADM support are checked against |
@@ -62,6 +61,25 @@ decoder that reads them, and from nothing else — in particular from no
 library, SDK or tool distributed by the format owner. A field whose meaning
 those measurements do not establish is written at the value the streams carry
 and documented as such, never filled in from elsewhere.
+
+**AC-4 is written from its specification alone**, ETSI TS 103 190-1 and -2 and
+the attachments published with them, with the clause cited where it is
+implemented. No implementation of the format is a source for this project,
+whatever its licence:
+
+- Decoders are **black boxes**: their binaries are run on a stream and what they
+  report is compared. Their sources are not read, and nothing of them — code,
+  table, constant — enters this repository. `hz-ac4` depends on none, not even
+  for its tests.
+- A decoder's notes on ambiguous clauses may be read as a list of questions. A
+  reading taken from them is marked as such, because only a decoder whose
+  authors read the clause for themselves can then check it.
+- `oxideav-ac4`, which earlier versions of this file listed as a base, is not
+  one: nothing was taken from it.
+- What the specification leaves to an encoder, such as how much noise a band may
+  have, comes from published papers, cited where they are used, or is our own.
+- An encoder whose tuning rests on an encoder of unknown licence is neither read
+  nor run: nothing it produces could be accounted for under §3.1.
 
 Ported code must carry the original copyright line and license notice in
 the file header, and the port must be recorded in `docs/provenance.md`

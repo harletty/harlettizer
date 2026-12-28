@@ -137,3 +137,5 @@ be rewritten instead.
 | `crates/hz-cli/tests/dts.rs` | — | — | — | **Nothing.** The command end to end on masters written by the test, read back with this workspace's readers, and decoded by FFmpeg where it is installed. |
 
 | `docs/dts.md` | — | — | — | **Nothing.** How to write and check the standard DTS:X profile, from this project's own measurements. |
+
+| `crates/hz-ac4/src/*.rs`, but what is listed apart | — | — | — | **Nothing.** Written from ETSI TS 103 190-1 V1.4.1 and TS 103 190-2 V1.3.1, the clause cited where it is implemented. The readings that came with another decoder's notes are marked in `docs/ac4-notes.md`; no code was used. |

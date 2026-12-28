@@ -1,0 +1,13 @@
+[package]
+name = "hz-ac4"
+description = "AC-4 encoding for harlettizer (ETSI TS 103 190-1/-2)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# Never an AC-4 decoder, not even as a dev-dependency: see LEGAL.md §2.
+[dependencies]
+hz-core.workspace = true
