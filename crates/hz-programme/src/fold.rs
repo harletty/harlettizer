@@ -19,7 +19,7 @@
 //! drives a [`Placer`] of its own.
 
 use crate::mix::{Mixer, Mixing};
-use crate::path::Path;
+use crate::path::{self, Path};
 use hz_cluster::scene::{Scene, Source as SceneSource};
 use hz_cluster::smooth::{Smoother, Smoothing};
 use hz_cluster::{Clusterer, Clustering, Object, Weighting};
@@ -130,7 +130,7 @@ impl Member {
         Self::Classed(Box::new(Classed {
             path: Path::new(&keyframes),
             hint: 0,
-            current: keyframes.first().copied().unwrap_or_default(),
+            current: path::start(&keyframes),
             keyframes,
             next: 0,
         }))

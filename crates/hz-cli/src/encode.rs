@@ -823,7 +823,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             part_index,
             next: 0,
             state: match part {
-                Part::Object { keyframes, .. } => keyframes.first().copied().unwrap_or_default(),
+                Part::Object { keyframes, .. } => path::start(keyframes),
                 _ => Keyframe::default(),
             },
         })

@@ -10,6 +10,7 @@
 
 use crate::cadence;
 use crate::curve::{self, Settings};
+use crate::path;
 use crate::source::{Source, keyframes_of, tracks};
 use hz_core::{Error, Result, speakers};
 use hz_io::adm::model::TypeDefinition;
@@ -47,11 +48,12 @@ impl Part {
     }
 
     /// The state a writer starts it in: an object where and as loud as its
-    /// first update says, a bed channel at its speaker in the bed class —
-    /// see `hz_cluster::class::BED` — and the LFE at nothing in particular.
+    /// first update says — silent without one, see [`path::start`] — a bed
+    /// channel at its speaker in the bed class — see
+    /// `hz_cluster::class::BED` — and the LFE at nothing in particular.
     pub fn initial(&self) -> Keyframe {
         match self {
-            Self::Object { keyframes, .. } => keyframes.first().copied().unwrap_or_default(),
+            Self::Object { keyframes, .. } => path::start(keyframes),
             Self::Bed { position, .. } => Keyframe {
                 position: *position,
                 mode: hz_cluster::class::BED,
@@ -427,6 +429,11 @@ mod tests {
         };
         assert_eq!(object.initial(), first);
         assert_eq!(object.channel(), 2);
+        let unplaced = Part::Object {
+            channel: 2,
+            keyframes: Vec::new(),
+        };
+        assert_eq!(unplaced.initial().gain, 0.0);
         assert_eq!(Part::Lfe { channel: 0 }.origin(), None);
     }
 }
