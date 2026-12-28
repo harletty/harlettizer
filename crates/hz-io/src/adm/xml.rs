@@ -1292,9 +1292,15 @@ fn opt_time(time: Option<Time>) -> String {
 /// The second edition writes a time; the first wrote a bare number of
 /// seconds. A reader that only accepts one silently loses every ramp written
 /// by the other.
+///
+/// It is written as a number, which does not tell how many digits a time had: a
+/// decimal one is taken for what it says, as a number is.
 fn parse_interpolation_length(text: &str) -> Option<Time> {
     if let Ok(time) = Time::parse(Path::new("axml"), text) {
-        return Some(time);
+        return Some(match time {
+            Time::Decimal { nanos, .. } => Time::from_nanos(nanos),
+            time => time,
+        });
     }
     text.trim()
         .parse::<f64>()

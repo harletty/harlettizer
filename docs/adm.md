@@ -49,7 +49,8 @@ fixed: at **nanoseconds** the error is 0.5 ns against a half-sample margin of
 10.4 µs at 48 kHz and 2.6 µs at 192 kHz, so a decimal timestamp recovers the
 exact sample at any rate that matters. What is not exact is the five fractional
 digits documents habitually carry — and the fix for that is nine digits, not a
-different form.
+different form. A time that a document states in fewer is written again as it was:
+with noughts after it, it would claim to be exact.
 
 Meanwhile the fractional form is a second-edition feature that the reference
 renderer rejects outright, so the file does not open at all. Times are now

@@ -37,7 +37,8 @@ const SECONDS_PER_HOUR: u64 = 3600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Time {
     /// `hh:mm:ss.fffffffff` — resolution only, never exactness: `digits` is how
-    /// many the document has after the point.
+    /// many there are after the point, five to nine. BS.2076 has five at least: of
+    /// fewer nothing is lost but noughts, and they are read as five.
     Decimal { nanos: u64, digits: u8 },
     /// `hh:mm:ss.<numerator>S<denominator>` — exact for any sample rate whose
     /// period divides the denominator.
@@ -141,9 +142,8 @@ impl Time {
     }
 
     /// How many nanoseconds this can be short of the time it stands for, not
-    /// quite: a decimal is cut where its digits end. BS.2076 has five of them at
-    /// least, so that of fewer nothing is lost but noughts. A fraction is what it
-    /// says, and so is 0.
+    /// quite: a decimal is cut where its digits end. A fraction is what it says,
+    /// and so is 0.
     pub fn cut_short(self) -> u64 {
         match self {
             Self::Decimal { nanos: 0, .. } | Self::Fractional { .. } => 0,
@@ -158,9 +158,14 @@ impl Time {
 
     /// This time in the decimal form, which is what gets written.
     ///
-    /// Nanoseconds, so the result names the same sample it went in as.
+    /// Nanoseconds, so the result names the same sample it went in as. One that is
+    /// decimal already keeps its digits: with noughts after them it would say that
+    /// nothing was cut from it ([`Self::cut_short`]).
     pub fn to_decimal(self) -> Self {
-        Self::from_nanos(self.to_nanos())
+        match self {
+            Self::Decimal { .. } => self,
+            Self::Fractional { .. } => Self::from_nanos(self.to_nanos()),
+        }
     }
 
     /// Nanoseconds since zero, rounded to nearest.
@@ -253,7 +258,7 @@ impl Time {
                         nanos: whole_seconds
                             .saturating_mul(NANOS_PER_SECOND)
                             .saturating_add(nanos),
-                        digits: digits.len() as u8,
+                        digits: digits.len().max(5) as u8,
                     })
                 }
             },
@@ -269,10 +274,13 @@ impl fmt::Display for Time {
                 numerator,
                 denominator,
             } => (whole_seconds, format!("{numerator}S{denominator}")),
-            Self::Decimal { nanos, .. } => (
-                nanos / NANOS_PER_SECOND,
-                format!("{:09}", nanos % NANOS_PER_SECOND),
-            ),
+            Self::Decimal { nanos, digits } => {
+                let mut tail = format!("{:09}", nanos % NANOS_PER_SECOND);
+                // Never less than it says.
+                let said = tail.trim_end_matches('0').len();
+                tail.truncate(said.max(usize::from(digits.clamp(5, 9))));
+                (nanos / NANOS_PER_SECOND, tail)
+            }
         };
         write!(
             f,
@@ -346,6 +354,31 @@ mod tests {
         ] {
             assert_eq!(parse(text).cut_short(), nanos, "{text}");
         }
+    }
+
+    /// It is written with the digits it was read with, five at least, and says as
+    /// much of what was cut from it.
+    #[test]
+    fn a_decimal_time_keeps_its_digits() {
+        for (text, written) in [
+            ("00:00:00.01004", "00:00:00.01004"),
+            ("01:02:03.100000", "01:02:03.100000"),
+            ("00:00:00.010040000", "00:00:00.010040000"),
+            ("00:00:00.0100400009", "00:00:00.010040000"),
+            ("00:00:00.5", "00:00:00.50000"),
+            ("00:00:00.480S48000", "00:00:00.010000000"),
+            ("00:00:07", "00:00:07.000000000"),
+        ] {
+            let time = parse(text).to_decimal();
+            assert_eq!(time.to_string(), written);
+            assert_eq!(parse(written), time, "{text}");
+        }
+        // More than it says it has.
+        let odd = Time::Decimal {
+            nanos: 1_000_001_000,
+            digits: 5,
+        };
+        assert_eq!(odd.to_string(), "00:00:01.000001");
     }
 
     /// A time that is not all of the form it seems to be in is none, whichever

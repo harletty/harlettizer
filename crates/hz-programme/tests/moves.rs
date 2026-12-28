@@ -397,3 +397,101 @@ fn a_move_ends_where_the_next_block_starts() {
         }
     }
 }
+
+/// Written again, a description places an object as it did: its times say as much of
+/// what was cut from them as before. Of five digits these two blocks meet, and of
+/// nine there would be a sample between them.
+#[test]
+fn a_description_written_again_places_an_object_as_before() {
+    let time = |text: &str| Time::parse(Path::new("a.wav"), text).ok();
+    let block = |rtime: &str, duration: &str, x: f64| AudioBlockFormat {
+        id: "AB_00031001_00000001".into(),
+        rtime: time(rtime),
+        duration: time(duration),
+        cartesian: Some(true),
+        position: Some(Position::Cartesian { x, y: 1.0, z: 0.0 }),
+        ..AudioBlockFormat::default()
+    };
+    let cases = [
+        (["00:00:00.01004", "00:00:00.01003", "00:00:00.02008"], 4800),
+        (
+            [
+                "00:00:00.010040000",
+                "00:00:00.010030000",
+                "00:00:00.020080000",
+            ],
+            0,
+        ),
+    ];
+    for ([start, length, next], ramp) in cases {
+        for taken in [None, Some("00:00:00.01003"), Some("00:00:00.5")] {
+            let mut first = block(start, length, -1.0);
+            first.jump_position = taken.map(|taken| JumpPosition {
+                flag: true,
+                interpolation_length: time(taken),
+            });
+            // Not read from a file, but as it is.
+            let mut adm = AudioFormatExtended {
+                channel_formats: vec![format(vec![first, block(next, "00:00:00.10000", 1.0)])],
+                ..AudioFormatExtended::default()
+            };
+            let mut before = None;
+            for _ in 0..2 {
+                let placed = keyframes_of(&adm.channel_formats[0], None, 48_000);
+                assert_eq!(placed[1].ramp_samples, ramp, "{next} {taken:?}");
+                assert_eq!(*before.get_or_insert(times(&placed)), times(&placed));
+                let text = hz_io::adm::xml::to_xml(&adm);
+                let read = hz_io::adm::xml::parse(Path::new("a.wav"), &text).unwrap();
+                if taken.is_none() {
+                    assert_eq!(read.adm.channel_formats, adm.channel_formats);
+                }
+                adm = read.adm;
+            }
+            // What was read is what is read again.
+            let text = hz_io::adm::xml::to_xml(&adm);
+            let read = hz_io::adm::xml::parse(Path::new("a.wav"), &text).unwrap();
+            assert_eq!(read.adm.channel_formats, adm.channel_formats);
+        }
+    }
+}
+
+/// How long an object takes to get somewhere is cut or rounded as the times beside it
+/// are, though it is written as a number: said again where it is, it does not move.
+#[test]
+fn a_length_is_as_short_as_the_times_beside_it() {
+    let time = |text: &str| Time::parse(Path::new("a.wav"), text).ok();
+    let block = |rtime: &str, taken: Option<&str>| AudioBlockFormat {
+        id: "AB_00031001_00000001".into(),
+        rtime: time(rtime),
+        duration: time("00:00:00.01000"),
+        cartesian: Some(true),
+        position: Some(Position::Cartesian {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+        }),
+        jump_position: taken.map(|taken| JumpPosition {
+            flag: true,
+            interpolation_length: time(taken),
+        }),
+        ..AudioBlockFormat::default()
+    };
+    let blocks = vec![
+        block("00:00:00.00000", Some("00:00:00.01001")),
+        block("00:00:00.01000", None),
+    ];
+    let mut adm = AudioFormatExtended {
+        channel_formats: vec![format(blocks)],
+        ..AudioFormatExtended::default()
+    };
+    for _ in 0..3 {
+        for rate in [48_000, 96_000, 192_000] {
+            let placed = keyframes_of(&adm.channel_formats[0], None, rate);
+            assert_eq!(placed[1].ramp_samples, 0, "{rate}");
+        }
+        let text = hz_io::adm::xml::to_xml(&adm);
+        adm = hz_io::adm::xml::parse(Path::new("a.wav"), &text)
+            .unwrap()
+            .adm;
+    }
+}

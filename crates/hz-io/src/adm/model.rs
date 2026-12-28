@@ -411,8 +411,12 @@ impl AudioBlockFormat {
         let start = clock.sample([self.rtime]);
         // A sample over is times rounded to samples as they were written: 1602
         // and 1602 before a block that starts at 3203, at 1001/30000 s each.
-        // Those of five digits can be rounded up by more.
-        let up = Some(cut_short([previous.rtime, taken]));
+        // Those of five digits can be rounded up by more. How many a length had that
+        // the block says itself is not told by the number it is written as: as many,
+        // it is taken, as the times beside it.
+        let beside = [taken, previous.duration, self.rtime].into_iter().flatten();
+        let taken_short = beside.max_by_key(|time| time.cut_short());
+        let up = Some(cut_short([previous.rtime, taken_short]));
         let arrived = clock.sample([previous.rtime, taken])
             <= clock.sample([self.rtime, up]).saturating_add(1);
         let state = |b: &Self| (b.gain.unwrap_or(1.0), b.width.unwrap_or(0.0));
