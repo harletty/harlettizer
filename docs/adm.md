@@ -210,7 +210,9 @@ object arrives, if no other is there: at the end of the programme too, and befor
 one at the same sample that has a ramp of its own. A ramp that ends at an update
 without one is read as such a move from a master set as well. One that ends at an
 update with a ramp is not, for many master sets have those: what mixes a block at a
-time has the object at once where such an update puts it.
+time has the object at once where such an update puts it. A ramp of more than 2047
+samples is mixed along its way whatever follows it, and `convert --curves`, which
+cuts it in shorter ones, writes an update without a ramp where it ends.
 
 What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
 that moves all through a block, or for more than 2047 samples, where it is as each

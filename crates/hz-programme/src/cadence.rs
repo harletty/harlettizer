@@ -90,6 +90,34 @@ pub fn settled(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
     out
 }
 
+/// The same path, with one update more where a ramp longer than [`LONGEST`] ends, or
+/// is cut short, if no other as long takes over there: that the object has got that
+/// far, and asks for no time. Once such a ramp is cut in shorter ones no length
+/// tells it from the ramps of a master set, and that does: see [`glides`].
+///
+/// The keyframes are in order. The programme is over at `end`.
+pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+    let path = Path::new(keyframes);
+    let mut out = Vec::with_capacity(keyframes.len());
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        out.push(*keyframe);
+        let stops = stops(keyframes, index).min(end);
+        let next = keyframes.get(index + 1).filter(|k| k.sample_pos == stops);
+        let goes_on = next.is_some_and(|k| k.ramp_samples == 0 || k.ramp_samples > LONGEST);
+        if keyframe.ramp_samples > LONGEST && keyframe.sample_pos < stops && !goes_on {
+            let state = arriving(path.segments(), stops);
+            out.push(Keyframe {
+                sample_pos: stops,
+                position: state.position,
+                gain: state.gain,
+                ramp_samples: 0,
+                ..*keyframe
+            });
+        }
+    }
+    out
+}
+
 /// Whether an object goes all the way to where an update has it, and is not sent
 /// there for the update's sake: a ramp ends where the next update has none. A
 /// description's block that moves an object all through itself reads so

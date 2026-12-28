@@ -10,8 +10,9 @@ use hz_io::adm::model::{
 };
 use hz_io::project;
 use hz_programme::cadence::{self, SPAN};
+use hz_programme::part::Redrawn;
 use hz_programme::path::{self, Path as Way};
-use hz_programme::source::keyframes_of;
+use hz_programme::source::{Reader, curve_blocks, keyframes_of};
 use hz_render::Keyframe;
 use std::path::Path;
 
@@ -234,20 +235,76 @@ fn check(first: u64, all: &[Does]) {
     }
 }
 
-#[test]
-fn whatever_follows_a_move_is_read_as_it_is_written() {
-    // On the blocks of the mix, and off them.
-    for first in [2 * SPAN, 2000] {
-        for one in ALL {
-            check(first, &[one]);
-            for two in ALL {
-                check(first, &[one, two]);
-                for three in ALL {
-                    check(first, &[one, two, three]);
-                }
+fn every_sequence(mut check: impl FnMut(&[Does])) {
+    for one in ALL {
+        check(&[one]);
+        for two in ALL {
+            check(&[one, two]);
+            for three in ALL {
+                check(&[one, two, three]);
             }
         }
     }
+}
+
+#[test]
+fn whatever_follows_a_move_is_read_as_it_is_written() {
+    // On the blocks of the mix, and off them.
+    every_sequence(|all| check(2 * SPAN, all));
+    every_sequence(|all| check(2000, all));
+}
+
+/// What `convert --curves` cuts to what a payload can say is where it was, and a
+/// move through a block one still: of an object that starts at a third of a sample,
+/// and whose blocks start at another. Each rounds down, and the two of them up.
+#[test]
+fn a_move_that_is_cut_is_where_it_was() {
+    let and_a_third = |sample: u64| {
+        Some(Time::Fractional {
+            whole_seconds: 0,
+            numerator: 3 * sample + 1,
+            denominator: 3 * u64::from(RATE),
+        })
+    };
+    let start = and_a_third(3203);
+    let (mut cut, mut redrawn) = (0, 0);
+    let mut check = |all: &[Does], over: u64| {
+        let (mut blocks, _, end) = described(2000, all);
+        for block in &mut blocks {
+            block.rtime = and_a_third(block.start(RATE));
+        }
+        let frames = 3204 + end + over - 600;
+        let mut format = format(blocks);
+        let before = keyframes_of(&format, start, RATE);
+        let mut curves = Redrawn::default();
+        curve_blocks(
+            &mut format,
+            start,
+            RATE,
+            frames,
+            Reader::Encoder,
+            &mut curves,
+        );
+        let after = keyframes_of(&format, start, RATE);
+        cut += usize::from(after != before);
+        if curves.movements > 0 {
+            // Not the lines they were.
+            redrawn += 1;
+            return;
+        }
+        assert_eq!(followed(&after), followed(&before), "{all:?}");
+        let [old, new] = [&before, &after].map(|keyframes| Way::new(keyframes));
+        for sample in (0..frames).step_by(97) {
+            let [old, new] = [&old, &new].map(|way| way.segment(sample, &mut 0).at(sample));
+            let there = (old.position[0] - new.position[0]).abs() < 1e-3;
+            let as_loud = (old.gain - new.gain).abs() < 1e-3;
+            assert!(there && as_loud, "{all:?} at {sample}: {old:?}, {new:?}");
+        }
+    };
+    // In a programme that goes on after it, and in one that is over in the last.
+    every_sequence(|all| check(all, 4600));
+    every_sequence(|all| check(all, 0));
+    assert!(cut > redrawn, "{cut} cut, {redrawn} redrawn");
 }
 
 /// The ramp of an update to the next, and a ramp: what master sets are full of. It

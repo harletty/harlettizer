@@ -503,20 +503,31 @@ mod tests {
     }
 
     /// A move longer than a payload can say, which `--curves` cuts, is one still if
-    /// what follows at once has a ramp of its own.
+    /// what follows at once has a ramp of its own, and that is still what follows:
+    /// also where the times are no whole numbers of samples.
     #[test]
     fn a_move_that_is_cut_is_a_move_still() {
         let dir = fixtures::scratch("convert", "cut-move");
-        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
+        let input = fixtures::master_of_objects(&dir, 16_000, 1);
+        // Frames of film: the start of the object, 3203.2 samples in, and those of
+        // its blocks round down each, and the sum of the last two up.
+        let film = |times: u64| {
+            Some(Time::Fractional {
+                whole_seconds: 0,
+                numerator: 1001 * times,
+                denominator: 30_000,
+            })
+        };
         let moved = bw64_with(
             &input,
             "moved.wav",
             |adm| {
+                adm.objects[1].start = film(2);
                 let blocks = &mut adm.channel_formats[1].blocks;
                 blocks.truncate(3);
-                let spans = [(0, 1000, -1.0), (1000, 5000, 1.0), (6000, 3000, 0.0)];
+                let spans = [(0, 1, -1.0), (1, 3, 1.0), (4, 2, 0.0)];
                 for (block, (start, length, x)) in blocks.iter_mut().zip(spans) {
-                    (block.rtime, block.duration) = (at(start), at(length));
+                    (block.rtime, block.duration) = (film(start), film(length));
                     block.position = Some(Position::Cartesian { x, y: 0.0, z: 0.0 });
                     block.jump_position = None;
                 }
@@ -540,6 +551,9 @@ mod tests {
         let (keyframes, slides) = objects.next().unwrap();
         assert!(keyframes.iter().all(|k| k.ramp_samples <= 2047));
         assert!(slides);
+        let last = keyframes.last().unwrap();
+        assert_eq!((last.sample_pos, last.ramp_samples), (9610, 480));
+        assert_eq!(last.position[0], 0.0);
     }
 
     /// A block without `jumpPosition` is moved to all through its duration, in

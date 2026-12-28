@@ -711,8 +711,9 @@ fn a_converted_long_ramp_is_cut_though_nothing_was_redrawn() {
     }
     assert_eq!(updates(&plain), before);
     let (adm, set) = (updates(&adm), updates(&set));
-    // 0.123 of the way is four steps of the grid.
-    assert_eq!(adm[0].len(), 1 + 8 * 4);
+    // 0.123 of the way is four steps of the grid, and then it is there. The first
+    // has no way to go, and says so too.
+    assert_eq!(adm[0].len(), 1 + 8 * 4 + 9);
     assert!(longest(&set) <= cadence::LONGEST);
     for after in [&adm, &set] {
         assert!(apart(&before, after) < 1e-6);

@@ -5,7 +5,7 @@
 //! before walking the description's tracks. That half lives here, apart from
 //! what is built from each track, so the container is decided once.
 
-use crate::cadence::{LONGEST, ramps_by_step, ramps_within, too_long};
+use crate::cadence::{LONGEST, ended, ramps_by_step, ramps_within, too_long};
 use crate::curve::PAYLOAD_GRID;
 use crate::part::Redrawn;
 use hz_core::{Error, Result};
@@ -495,6 +495,7 @@ pub fn curve_blocks(
     if !redrawn.curve(&mut keyframes, sample_rate) && !too_long(&keyframes) {
         return;
     }
+    let keyframes = ended(&keyframes, frames);
     let keyframes = match reader {
         Reader::Renderer => ramps_by_step(&keyframes, &PAYLOAD_GRID, frames),
         Reader::Encoder => ramps_within(&keyframes, LONGEST, frames),
@@ -532,11 +533,9 @@ pub fn curve_blocks(
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
             }
-            // Nor is it where a block starts that an object has moved through it.
-            let starts = start.into_iter().chain(block.rtime);
-            if own.is_none() || Time::sum_to_samples(starts, sample_rate) != keyframe.sample_pos {
-                block.rtime = Some(since(keyframe.sample_pos));
-            }
+            // Of all of them, the source's own too: two at one sample stay in order
+            // only if both times are whole numbers of samples.
+            block.rtime = Some(since(keyframe.sample_pos));
             // One that states no jump takes as long as it lasts, which is until
             // the next update: a drawn one can come sooner than its own did.
             if own.is_none() || block.jump_position.is_none_or(|jump| !jump.flag) {
@@ -683,7 +682,8 @@ mod tests {
         );
         let after = keyframes_of(&format, None, 48_000);
         assert_eq!((redrawn.movements, redrawn.of), (0, 1));
-        assert_eq!(after.len(), 1 + 5);
+        // And that it is there.
+        assert_eq!(after.len(), 1 + 5 + 1);
         assert!(after.is_sorted_by_key(|k| k.sample_pos));
         assert!(!too_long(&after));
         // Each part is of the block it was cut from, size and all.
