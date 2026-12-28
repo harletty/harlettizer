@@ -72,6 +72,16 @@ fn write_drc(profile: Option<Profile>, independent: bool, out: &mut BitWriter) {
     out.put(2, 0); // drc_reserved
 }
 
+/// The bits of [`write_drc`]: the flag, then `drc_data()`, then what `drc_config()`
+/// says of each device and the profile.
+fn drc_bits(profile: Option<Profile>, independent: bool) -> u32 {
+    match profile {
+        None => 1,
+        Some(_) if independent => 1 + 3 + 3 + DEVICES * (3 + 1 + 1) + 3,
+        Some(_) => 1 + 3,
+    }
+}
+
 /// Have a substream that [`write`] wrote, or a frame from its first byte on, say
 /// another level: its first byte is that and nothing else.
 pub(crate) fn restate(dialnorm: Dialnorm, written: &mut [u8]) {
@@ -87,18 +97,17 @@ pub(crate) fn restate(dialnorm: Dialnorm, written: &mut [u8]) {
 /// that says so, a size of 0 leaving no room for it (a shared reading:
 /// docs/ac4-notes.md).
 pub fn write(dialnorm: Dialnorm, profile: Option<Profile>, independent: bool, out: &mut BitWriter) {
-    let mut drc = BitWriter::with_capacity(4);
-    write_drc(profile, independent, &mut drc);
-    let bits = drc.bit_position();
-    drc.align_to(8);
     // b_alternative is false in the table of contents: no name, no targets.
     out.put(1, 0); // b_additional_data
     out.put(7, u32::from(dialnorm.code()));
     out.put(1, 0); // b_further_loudness_info
     // The 30 bits there are at most need no more.
-    out.put(5, bits as u32); // drc_metadata_size_value
+    let bits = drc_bits(profile, independent);
+    out.put(5, bits); // drc_metadata_size_value
     out.put(1, 0); // b_more_bits
-    out.put_bits(drc.bytes(), bits);
+    let start = out.bit_position();
+    write_drc(profile, independent, out);
+    debug_assert_eq!(out.bit_position() - start, bits as usize);
     out.put(1, 0); // b_associated
     out.put(1, 0); // b_obj_loud_corr
     out.align_to(8);
