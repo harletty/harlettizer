@@ -367,6 +367,78 @@ fn asking_for_spare_elements_that_there_are_not_changes_nothing() {
     assert!(plain != written(&file("stays.wav", 1.0), &[]));
 }
 
+/// An object that is put somewhere and slides on from there, all in the first access
+/// unit or in a later one, is stated there before it is sent on: the same bytes as
+/// when it is said where it is as that unit ends. So is one that an overlay keeps,
+/// and a source that has an element of its own.
+#[test]
+fn a_slide_starts_where_it_is_said_to() {
+    const UNIT: u64 = 40;
+    // After the LFE: one that is kept, and the last, which is a source.
+    const KEPT: usize = 2;
+    const LAST: usize = 10;
+    let dir = fixtures::scratch("slides", "start");
+    let master = fixtures::master_of_objects(&dir, SAMPLES, 10);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let jump = |block: AudioBlockFormat, length: u64| AudioBlockFormat {
+        jump_position: Some(JumpPosition {
+            flag: true,
+            interpolation_length: (length > 0).then(|| Time::at_sample(length, 48_000)),
+        }),
+        ..block
+    };
+    let all = SAMPLES as u64;
+    let spare = [&["encode"][..], &OVERLAY, &["--overlay-spare"]].concat();
+    for (object, args) in [(LAST, &["encode"][..]), (KEPT, &spare), (LAST, &spare)] {
+        let written = |name: &str, blocks: Vec<AudioBlockFormat>| {
+            let file = fixtures::bw64_with(
+                &converted,
+                name,
+                |adm| {
+                    // The others stay in front, and ask for no ramp: the first spare
+                    // element is for the one of them that is a source.
+                    for format in &mut adm.channel_formats[1..] {
+                        format.blocks = vec![jump(block(0, all, 0.5, 1.0), 0)];
+                    }
+                    adm.channel_formats[object].blocks = blocks.clone();
+                },
+                |_, _, sample| sample,
+            );
+            let out = dir.join("out");
+            harlettizer(args, &file, &[Path::new("--out"), &out]);
+            fs::read(out).unwrap()
+        };
+        for (at, first) in [(0, 0), (0, 20), (4000, 0), (4000, 20)] {
+            let (from, end) = (at + first, at + 1280);
+            let mut streams = Vec::new();
+            for start in [0.0, 0.25] {
+                let slide = |start: f64| {
+                    let mut blocks = vec![
+                        jump(block(at, first, start, 1.0), 0),
+                        block(from, end - from, 1.0, 1.0),
+                        jump(block(end, all - end, 1.0, 1.0), 0),
+                    ];
+                    if at > 0 {
+                        blocks.insert(0, jump(block(0, at, 0.5, 1.0), 0));
+                    }
+                    blocks
+                };
+                let slides = written("slides.wav", slide(start));
+                let gone = (UNIT - first) as f64 / (end - from) as f64;
+                let mut spelled = slide(start + (1.0 - start) * gone);
+                let step = spelled.len() - 2;
+                spelled[step - 1] = jump(block(at, UNIT, start + (1.0 - start) * gone, 1.0), 0);
+                spelled[step] = jump(block(at + UNIT, 1280 - UNIT, 1.0, 1.0), 1280 - UNIT);
+                let expected = written("spelled.wav", spelled);
+                assert!(slides == expected, "{args:?}: {at}, {first}, {start}");
+                streams.push(slides);
+            }
+            assert!(streams[0] != streams[1], "{args:?}: {at}, {first}");
+        }
+    }
+}
+
 /// The account of an overlay says how loud a source is at each sample of a block:
 /// the samples it was given, times that, are what was mixed.
 #[test]

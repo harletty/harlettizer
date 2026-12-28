@@ -13,7 +13,8 @@
 //! - A payload of object metadata states every object at once, with **one**
 //!   ramp for them all. Two objects whose updates fall at different moments
 //!   cannot both be on time in it, unless every payload says where each of
-//!   them will be at the moment of the next one: [`in_step`].
+//!   them will be at the moment of the next one: [`in_step`]. Nor can one be
+//!   put somewhere and sent on in the same payload: [`in_units`].
 //!
 //! Neither moves anything: at every update the objects are where the path had
 //! them, and between two updates a path was straight already.
@@ -23,6 +24,7 @@
 
 use crate::path::{Path, Segment, State};
 use hz_render::Keyframe;
+use std::collections::BTreeSet;
 
 /// The samples a ramp may last: a divisor of the block a fold or an overlay
 /// places its elements by, at every rate, so that the update in force at a
@@ -150,6 +152,198 @@ pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
     } else {
         keyframes.to_vec()
     }
+}
+
+/// Every object's updates for a payload that states them all, has room for one update
+/// of each in each `unit` of samples, and one ramp for all of them.
+///
+/// Of several updates of an object in one unit the last is stated, and sends it on
+/// from where the unit before had it go. Where that loses the place it goes on from
+/// ([`loses`]), every object is stated as it is when the unit ends, with no ramp, and
+/// sent on from there in the next: one ramp left, even one that is long over, would
+/// have the others take as long. Everything else is as it was.
+pub fn in_units(objects: &[&[Keyframe]], unit: u64) -> Vec<Vec<Keyframe>> {
+    let mut objects: Vec<Restated> = objects.iter().map(|k| Restated::new(k)).collect();
+    let mut units = BTreeSet::new();
+    for object in &objects {
+        let pairs = object.updates.windows(2);
+        let of = |k: &Keyframe| k.sample_pos / unit;
+        units.extend(pairs.filter(|k| of(&k[0]) == of(&k[1])).map(|k| of(&k[0])));
+    }
+    while let Some(index) = units.pop_first() {
+        let starts = index * unit;
+        let ends = unit_end(starts, unit);
+        let put = objects.iter_mut().filter_map(|o| o.lost(starts, ends));
+        let Some(put) = put.min() else {
+            continue;
+        };
+        for object in &mut objects {
+            if object.state(put, starts, ends) {
+                // Where another update of its own can follow.
+                units.insert(index + 1);
+            }
+        }
+    }
+    let rest = |mut object: Restated| {
+        object.pass(u64::MAX);
+        object.out
+    };
+    objects.into_iter().map(rest).collect()
+}
+
+/// One object on its way through [`in_units`].
+struct Restated {
+    updates: Vec<Keyframe>,
+    path: Path,
+    /// What is stated so far, and the first of the updates it does not go up to.
+    out: Vec<Keyframe>,
+    next: usize,
+}
+
+impl Restated {
+    fn new(keyframes: &[Keyframe]) -> Self {
+        let mut updates = keyframes.to_vec();
+        updates.sort_by_key(|k| k.sample_pos);
+        Self {
+            path: Path::new(&updates),
+            out: Vec::with_capacity(updates.len()),
+            updates,
+            next: 0,
+        }
+    }
+
+    /// Leave the updates before `t` as they are.
+    fn pass(&mut self, t: u64) {
+        let rest = &self.updates[self.next..];
+        let count = match t {
+            u64::MAX => rest.len(),
+            t => rest.partition_point(|k| k.sample_pos < t),
+        };
+        self.out.extend_from_slice(&rest[..count]);
+        self.next += count;
+    }
+
+    /// The updates of the unit from `starts` to `ends`, which nothing was said of but
+    /// how a move goes on from the one before.
+    fn within(&mut self, starts: u64, ends: u64) -> Vec<Keyframe> {
+        self.pass(starts);
+        let rest = &self.updates[self.next..];
+        let own = &rest[..rest.partition_point(|k| k.sample_pos < ends)];
+        let going_on = self.out.last().filter(|k| k.sample_pos >= starts);
+        going_on.into_iter().chain(own).copied().collect()
+    }
+
+    /// The sample of the update before the last of the unit, if to state the last
+    /// alone [`loses`] a place.
+    fn lost(&mut self, starts: u64, ends: u64) -> Option<u64> {
+        let within = self.within(starts, ends);
+        let [.., put, last] = &within[..] else {
+            return None;
+        };
+        let went = self.out.iter().rev().find(|k| k.sample_pos < starts);
+        let went = went.or((starts > 0).then_some(&within[0]));
+        loses(self.path.segments(), went, [put, last], ends).then_some(put.sample_pos)
+    }
+
+    /// State it as it is at the end of the unit, at `put`. Whether it goes on from
+    /// there in the next, by what is then stated already.
+    fn state(&mut self, put: u64, starts: u64, ends: u64) -> bool {
+        let within = self.within(starts, ends);
+        // Before its first update it is what that says.
+        let last = within.last().or(self.out.last()).or(self.updates.first());
+        let Some(&last) = last.filter(|last| last.ramp_samples > 0) else {
+            // It is there, and asks for nothing.
+            return false;
+        };
+        self.out
+            .truncate(self.out.partition_point(|k| k.sample_pos < starts));
+        // What says where it is before is kept for that.
+        if self.next == 0 && !within.is_empty() {
+            self.out.push(self.updates[0]);
+        }
+        let begun = !within.is_empty() || self.next > 0;
+        self.next += self.updates[self.next..].partition_point(|k| k.sample_pos < ends);
+        let state = arriving(self.path.segments(), ends);
+        self.out.push(Keyframe {
+            sample_pos: self.out.last().map_or(put, |k| put.max(k.sample_pos)),
+            position: state.position,
+            gain: state.gain,
+            ramp_samples: 0,
+            ..last
+        });
+        let own = self.updates.get(self.next);
+        let goes_on = begun
+            && arrives(&last) > ends
+            && state != target(&last)
+            && own.is_none_or(|k| k.sample_pos > ends);
+        if goes_on {
+            self.out.push(Keyframe {
+                sample_pos: ends,
+                ramp_samples: (arrives(&last) - ends) as u32,
+                ..last
+            });
+        }
+        goes_on
+    }
+}
+
+/// Whether an object has to be stated where it is when a unit `ends`, at the update
+/// `put`, for the `last` of the unit not to send it on from somewhere else. The one stated before is
+/// `went`; there is none at the programme's start, when it is nowhere.
+///
+/// How far off that is tells, so a move that goes on through several updates loses
+/// nothing. It has to be more than a payload rounds by. And it is made up for all
+/// through the last one's ramp, while an object that is stated anew is only early, from
+/// `put` on, where it gets by the end of the unit: it has to be more than that comes to.
+fn loses(
+    segments: &[Segment],
+    went: Option<&Keyframe>,
+    [put, last]: [&Keyframe; 2],
+    ends: u64,
+) -> bool {
+    let t = last.sample_pos;
+    if arrives(last) <= ends {
+        return false;
+    }
+    let from = at(segments, t);
+    let Some(went) = went else {
+        return apart(&target(last), &from) > ROUNDED;
+    };
+    let gone = t.saturating_sub(went.sample_pos) as f64;
+    let along = (gone / f64::from(went.ramp_samples.max(1))).min(1.0);
+    let start = at(segments, went.sample_pos);
+    let missed = apart(&start.lerp(target(went), along), &from);
+    let gets = arriving(segments, ends);
+    let early = apart(&at(segments, put.sample_pos), &gets).max(apart(&from, &gets));
+    missed > ROUNDED && missed * (arrives(last) - t) as f64 > early * (ends - put.sample_pos) as f64
+}
+
+/// Half a step of the places a payload states, of 31 from the middle to a wall.
+const ROUNDED: f64 = 0.5 / 31.0;
+
+/// When an update is over, if nothing cuts it short.
+fn arrives(keyframe: &Keyframe) -> u64 {
+    let ramp = u64::from(keyframe.ramp_samples);
+    keyframe.sample_pos.saturating_add(ramp)
+}
+
+fn target(keyframe: &Keyframe) -> State {
+    State {
+        position: keyframe.position,
+        gain: keyframe.gain,
+    }
+}
+
+/// Where a path goes on from at `t`: at an update, what it is after it.
+fn at(segments: &[Segment], t: u64) -> State {
+    segments[segments.partition_point(|s| s.end <= t)].at(t)
+}
+
+/// How far two states are apart, along the axis they are furthest on, or in gain.
+fn apart(a: &State, b: &State) -> f64 {
+    let places = a.position.iter().zip(&b.position);
+    let off = places.map(|(a, b)| (a - b).abs());
+    off.fold((a.gain - b.gain).abs(), f64::max)
 }
 
 /// The longest ramp a payload of object metadata states outright.
@@ -512,6 +706,155 @@ mod tests {
             ramp_samples,
             ..Keyframe::default()
         }
+    }
+
+    fn said(keyframes: &[Keyframe]) -> Vec<(u64, f64, u32)> {
+        let said = |k: &Keyframe| (k.sample_pos, k.position[0], k.ramp_samples);
+        keyframes.iter().map(said).collect()
+    }
+
+    /// An object that is put somewhere and sent on in one unit: at once, by a move as
+    /// short, or by what is said of it first.
+    #[test]
+    fn a_unit_loses_where_a_move_starts_from() {
+        // What is stated at once there was not.
+        let moments = |updates: &[Keyframe]| -> Vec<u64> {
+            let stated = &in_units(&[updates], UNIT)[0];
+            let new = stated.iter().filter(|k| !updates.contains(k));
+            let at_once = new.filter(|k| k.ramp_samples == 0);
+            at_once.map(|k| k.sample_pos).collect()
+        };
+        for (updates, lost) in [
+            (&[to(0, 0.0, 0), to(0, 1.0, 100)][..], &[0][..]),
+            (&[to(0, 0.5, 0), to(20, 1.5, 100)], &[0]),
+            (&[to(0, 0.5, 100), to(20, 1.5, 100)], &[0]),
+            (
+                &[to(0, -1.0, 0), to(410, 0.0, 0), to(410, 1.0, 100)],
+                &[410],
+            ),
+            (
+                &[to(0, -1.0, 0), to(400, 0.0, 10), to(410, 1.0, 100)],
+                &[400],
+            ),
+            (
+                &[
+                    to(0, -1.0, 0),
+                    to(400, 0.0, 0),
+                    to(405, 0.5, 0),
+                    to(410, 1.0, 100),
+                ],
+                &[405],
+            ),
+            // One that is a sample from over as the next starts.
+            (
+                &[to(0, 0.5, 0), to(405, -1.0, 20), to(424, 1.0, 1280)],
+                &[405],
+            ),
+            // One that is made up for sooner than it would be early.
+            (&[to(0, 0.5, 0), to(400, 0.9, 43), to(438, 0.8, 30)], &[]),
+            // In units of their own, over within one, to where it is, or said again.
+            (&[to(0, 0.0, 0), to(40, 1.0, 100)], &[]),
+            (&[to(0, 0.0, 0), to(10, 1.0, 30)], &[]),
+            (&[to(0, 0.0, 0), to(10, 0.0, 100)], &[]),
+            (&[to(0, 0.0, 0), to(400, 0.0, 0), to(410, 1.0, 100)], &[]),
+            (&[to(400, 0.0, 0), to(410, 1.0, 100)], &[]),
+            (&[to(0, 0.0, 0), to(400, 1.0, 100), to(410, 0.5, 0)], &[]),
+            (&[], &[]),
+        ] {
+            assert_eq!(moments(updates), lost, "{updates:?}");
+            assert!(!lost.is_empty() || in_units(&[updates], UNIT)[0] == updates);
+        }
+        // One that would take a while to get where it already is.
+        let there = [to(0, 0.0, 0), to(400, 1.0, 0), to(410, 1.0, 100)];
+        assert_eq!(in_units(&[&there], UNIT)[0], there[..2]);
+        // Nor anything of a move that goes on, however dense, or that is said
+        // again where it got, which is out by how a line is rounded.
+        let dense: Vec<_> = (0..100)
+            .map(|n| to(40 + 32 * n, (n as f64 / 20.0).sin(), 64))
+            .collect();
+        assert_eq!(in_units(&[&dense], UNIT)[0], dense);
+        let slides = [to(0, -1.0, 0), to(50, 0.1, 1280), to(1330, 1.0, 1280)];
+        assert_eq!(in_units(&[&slides], UNIT)[0], slides);
+        for n in 0..1000 {
+            let (from, there) = (f64::from(n) / 997.0, f64::from(n * 7 % 1000) / 991.0);
+            let arrived = [to(0, from, 0), to(400, there, 1600), to(2000, there, 0)];
+            let on = [&arrived[..], &[to(2010, 3.0, 100)]].concat();
+            assert_eq!(in_units(&[&on], UNIT)[0], on, "{from} {there}");
+        }
+    }
+
+    /// There, all of them are where they are as the unit ends, and none asks for a
+    /// ramp, not even one that is long over.
+    #[test]
+    fn a_unit_that_loses_a_place_states_everything_at_once() {
+        // Put somewhere at 410, and sent on.
+        let put = [
+            to(0, -1.0, 0),
+            to(410, 0.0, 0),
+            to(410, 1.0, 100),
+            to(900, 0.0, 0),
+        ];
+        let beside = |other: &[Keyframe]| {
+            let [put, other] = &in_units(&[&put, other], UNIT)[..] else {
+                unreachable!("two of them")
+            };
+            assert_eq!(
+                said(put),
+                [(0, -1.0, 0), (410, 0.3, 0), (440, 1.0, 70), (900, 0.0, 0)]
+            );
+            said(other)
+        };
+        // On its way, arrived long ago or in that unit, and still.
+        assert_eq!(
+            beside(&[to(0, 0.0, 0), to(340, 1.0, 200)]),
+            [(0, 0.0, 0), (340, 1.0, 200), (410, 0.5, 0), (440, 1.0, 100)]
+        );
+        assert_eq!(beside(&[to(0, 0.0, 512)]), [(0, 0.0, 512), (410, 0.0, 0)]);
+        assert_eq!(
+            beside(&[to(0, 0.0, 0), to(420, 1.0, 20)]),
+            [(0, 0.0, 0), (410, 1.0, 0)]
+        );
+        let still = [to(0, 0.0, 0), to(420, 1.0, 0)];
+        assert_eq!(beside(&still), said(&still));
+        // It is sent on by an update of its own.
+        assert_eq!(
+            beside(&[to(340, 1.0, 100), to(440, 0.0, 100)]),
+            [(340, 1.0, 100), (410, 1.0, 0), (440, 0.0, 100)]
+        );
+        // Nothing said yet, or at all.
+        assert_eq!(
+            beside(&[to(900, 1.0, 512)]),
+            [(410, 1.0, 0), (900, 1.0, 512)]
+        );
+        assert_eq!(beside(&[]), []);
+        // Its first place is kept for all there is before it.
+        assert_eq!(
+            beside(&[to(420, 0.0, 0), to(430, 1.0, 20)]),
+            [(420, 0.0, 0), (420, 0.5, 0), (440, 1.0, 10)]
+        );
+    }
+
+    /// Stated at once in one unit, an object is sent on at the start of the next. If
+    /// that has an update of its own, it can lose what it did not before.
+    #[test]
+    fn a_unit_after_one_that_is_stated_at_once_loses_nothing() {
+        let short = [to(0, 0.5, 0), to(430, -1.0, 20), to(450, 1.0, 1280)];
+        assert_eq!(in_units(&[&short], UNIT)[0], short);
+        let put = [to(0, -1.0, 0), to(410, 0.0, 0), to(410, 1.0, 100)];
+        let restated = in_units(&[&short, &put], UNIT);
+        let places = said(&restated[0]).split_off(1);
+        let [(410, half, 0), (440, there, 0), (480, 1.0, 1250)] = places[..] else {
+            panic!("{places:?}")
+        };
+        assert!((half + 0.25).abs() < 1e-9, "{half}");
+        assert!(
+            (there - (2.0 * 30.0 / 1280.0 - 1.0)).abs() < 1e-9,
+            "{there}"
+        );
+        assert_eq!(
+            said(&restated[1])[1..],
+            [(410, 0.3, 0), (440, 0.7, 0), (480, 1.0, 30)]
+        );
     }
 
     /// The furthest two paths are apart, over `samples`.

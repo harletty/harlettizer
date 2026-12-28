@@ -430,6 +430,120 @@ fn a_stream_of_a_curved_description_has_its_path() {
     }
 }
 
+/// An object that is put somewhere and slides on from there in one access unit is
+/// there for a decoder, whatever the others do that share the payload's ramp: it is
+/// where its path is from the end of that unit on, but for what a step rounds, and
+/// what it moves in a unit. And so for one that is kept by an overlay, and for a
+/// source in a spare element.
+#[test]
+fn an_object_goes_on_from_where_it_is_put() {
+    const PUT: u64 = 4_000;
+    let to = |sample_pos: u64, x: f64, ramp_samples: u32| Keyframe {
+        sample_pos,
+        position: [x, 1.0, 0.0],
+        ramp_samples,
+        ..Keyframe::default()
+    };
+    let slide = 1280;
+    // Still, moving just as long, in one move after another, arrived long ago, and
+    // first said in the same unit.
+    let all_along = |k: u64| to(k * 1280, (k % 2) as f64, 1280);
+    // Two that change in one unit do so together: a payload has one moment.
+    let others = |goes_on: u64| {
+        [
+            ("still", vec![to(0, 0.0, 0)]),
+            ("beside", vec![to(0, 0.0, 0), to(goes_on, 0.5, slide)]),
+            ("along", (0..8).map(all_along).collect()),
+            ("over", vec![to(0, 0.0, 1024), to(1_100, 0.5, 1024)]),
+            (
+                "later",
+                vec![to(goes_on + 5, 0.5, 0), to(goes_on + 10, -0.5, 200)],
+            ),
+        ]
+    };
+    let overlay = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
+    for (which, how, first) in [
+        ("plain", "--fast", 1),
+        ("kept", &overlay, 1),
+        ("source", &overlay, 13),
+    ] {
+        // At once, for a while, in a ramp that is a sample from over, or in one that
+        // is over in the next unit.
+        for (at, start, lasts, ramp) in [
+            (PUT, -1.0, 0, 0),
+            (PUT, 0.0, 20, 0),
+            (PUT, -1.0, 19, 20),
+            (PUT - 10, -1.0, 20, 20),
+            (0, -1.0, 0, 0),
+            (0, 0.0, 20, 0),
+        ] {
+            for (name, other) in &others(at + u64::from(lasts)) {
+                // Alone in its unit, it takes as long as the ramp of any other.
+                if at == PUT - 10 && ["along", "over"].contains(name) {
+                    continue;
+                }
+                let dir = fixtures::scratch("curves", &format!("put-{which}-{name}"));
+                let mut object = vec![
+                    to(at, start, ramp),
+                    to(at + u64::from(lasts), 1.0, slide - lasts),
+                ];
+                if at > 0 {
+                    object.insert(0, to(0, 0.5, 0));
+                }
+                let mut objects = vec![vec![to(0, 0.0, 0)]; 14];
+                objects[first - 1] = object.clone();
+                objects[first] = other.clone();
+                let input = stated(&dir, &objects);
+                let stream = written(&dir, &input, "encode", how);
+                // Of two sources the first element is for the one nearest the front.
+                let aside = |updates: &[Keyframe]| updates[0].position[0].abs();
+                let behind = which == "source" && aside(&object) > aside(other);
+                let mut both = played_from(&stream, false, first);
+                both.rotate_left(usize::from(behind));
+                let [played, beside] = &both[..] else {
+                    unreachable!("two of them")
+                };
+                let path = Trajectory::new(&object);
+                // One that starts to move later has the ramp of all start again.
+                let ends = (at + u64::from(lasts)) / 40 * 40 + 39;
+                for t in ends..at + 1_100 {
+                    let want = path.segment(t, &mut 0).at(t).position[0];
+                    let steps = (played[t as usize][0] - want).abs() * 31.0;
+                    assert!(
+                        steps < 2.6,
+                        "{which}, {name}, {at}, {start}: {steps} at {t}"
+                    );
+                }
+                // One that is said later is where that is until then.
+                let steps = (beside[3_000][0] - other[0].position[0]).abs() * 31.0;
+                assert!(
+                    *name != "later" || at == 0 || steps < 0.6,
+                    "{which}: {steps}"
+                );
+            }
+        }
+    }
+}
+
+/// A source takes a spare element by where it starts, whatever is restated of it.
+#[test]
+fn a_source_that_slides_at_once_starts_where_it_is_put() {
+    let dir = fixtures::scratch("curves", "put-spare");
+    let to = |x: f64, ramp_samples: u32| Keyframe {
+        position: [x, 1.0, 0.0],
+        ramp_samples,
+        ..Keyframe::default()
+    };
+    // One spare element, and both sources in front: it is for the first.
+    let mut objects: Vec<_> = (0..14).map(|k| vec![to(k as f64 / 14.0, 0)]).collect();
+    objects.extend([vec![to(0.0, 0), to(1.0, 1280)], vec![to(0.0, 0)]]);
+    let input = stated(&dir, &objects);
+    let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
+    let stream = written(&dir, &input, "encode", &how);
+    let played = &played_from(&stream, false, 14)[1];
+    assert_eq!(played[5_000][0], 1.0);
+}
+
 /// A source in a spare element moves over the ramps the path was given, though
 /// nothing among the kept ones moves, and though it is not the first of the
 /// sources; and one of the kept that jumps in the middle of its movement

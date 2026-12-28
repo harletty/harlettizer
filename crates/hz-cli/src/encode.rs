@@ -565,12 +565,30 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         _ => None,
     });
     let gains = Gains::new(updates, source.frames());
-    let precision = if config.curves {
+    // How many elements an overlay keeps, and which sources take a spare one.
+    let overlaying = |parts: &[Part]| -> Result<Option<(usize, Vec<usize>)>> {
+        let Some(sources) = config.overlay else {
+            return Ok(None);
+        };
+        let kept = overlay::kept(&config.input, parts.len(), sources)?;
+        let slots = spare_slots(parts, kept, sources, config.overlaying.spare);
+        Ok(Some((kept, slots)))
+    };
+    let (precision, overlaid) = if config.curves {
         in_step(&mut parts, &source, config.cluster.is_some());
-        Precision::Extended
+        (Precision::Extended, overlaying(&parts)?)
     } else {
         in_blocks(&mut parts, source.frames());
-        Precision::Standard
+        let overlaid = overlaying(&parts)?;
+        // What a payload states: of a clustering no object, and of an overlay no
+        // source that is only mixed.
+        let stated: Vec<usize> = match &overlaid {
+            _ if config.cluster.is_some() => Vec::new(),
+            Some((kept, slots)) => stated(*kept, slots),
+            None => (0..parts.len()).collect(),
+        };
+        in_units(&mut parts, &stated, source.sample_rate());
+        (Precision::Standard, overlaid)
     };
     if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
         let kept = parts.len().saturating_sub(sources);
@@ -693,13 +711,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 ..blank_fold(&config, f64::from(source.sample_rate()), clustered)?
             })
         }
-        None => match config.overlay {
+        None => match config.overlay.zip(overlaid) {
             // Keeping the master's elements and panning its last few objects
             // onto them. The stream is as wide as the master's elements —
             // plus, when `--overlay-spare` asks for it, whatever spare slots
             // the sources could take.
-            Some(sources) => {
-                let element_parts = overlay::kept(&config.input, parts.len(), sources)?;
+            Some((sources, (element_parts, slots))) => {
                 if !(hz_cluster::MIN_ELEMENTS..=hz_mlp::format::MAX_CHANNELS)
                     .contains(&element_parts)
                 {
@@ -725,7 +742,6 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 }
                 let options = &config.overlaying;
                 options.check(&config.input, &read, &config.out)?;
-                let slots = spare_slots(&parts, element_parts, sources, options.spare);
                 let width = element_parts + slots.len();
                 let channels = (0..element_parts)
                     .chain(slots.iter().map(|index| element_parts + index))
@@ -1967,6 +1983,27 @@ fn in_blocks(parts: &mut [Part], frames: u64) {
     }
 }
 
+/// The samples of an access unit, which has room for one update of each object.
+fn unit_samples(sample_rate: u32) -> u64 {
+    (overlay::block_samples(sample_rate) / BLOCK_UNITS) as u64
+}
+
+/// The parts `stated` as the access units can state them together: see
+/// [`cadence::in_units`].
+fn in_units(parts: &mut [Part], stated: &[usize], sample_rate: u32) {
+    let updates = |&part: &usize| match &parts[part] {
+        Part::Object { keyframes, .. } => &keyframes[..],
+        _ => &[],
+    };
+    let updates: Vec<&[Keyframe]> = stated.iter().map(updates).collect();
+    let restated = cadence::in_units(&updates, unit_samples(sample_rate));
+    for (&part, restated) in stated.iter().zip(restated) {
+        if let Part::Object { keyframes, .. } = &mut parts[part] {
+            *keyframes = restated;
+        }
+    }
+}
+
 /// Every object's path redrawn as the movement behind it: see
 /// [`hz_programme::curve`].
 fn curve(parts: &mut [Part], sample_rate: u32) {
@@ -2016,7 +2053,7 @@ fn in_step(parts: &mut [Part], source: &Source, clustering: bool) {
             _ => &[],
         })
         .collect();
-    let unit = (overlay::block_samples(sample_rate) / BLOCK_UNITS) as u64;
+    let unit = unit_samples(sample_rate);
     let stated = cadence::in_step(&paths, unit, cadence::SPAN, frames);
     for (part, stated) in parts.iter_mut().zip(stated) {
         if let Part::Object { keyframes, .. } = part {
@@ -2687,8 +2724,12 @@ fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], watched: &[u
 /// the ones it states, which are the kept elements and the sources in the
 /// spare slots — not the first of the sources, which need not be those.
 fn watched(overlaid: &Overlaid) -> Vec<usize> {
-    let kept = overlaid.elements;
-    let slots = overlaid.slots.iter().map(|index| kept + index);
+    stated(overlaid.elements, &overlaid.slots)
+}
+
+/// The parts an overlay states: the `kept` elements, and the sources of `slots`.
+fn stated(kept: usize, slots: &[usize]) -> Vec<usize> {
+    let slots = slots.iter().map(|index| kept + index);
     (0..kept).chain(slots).collect()
 }
 
