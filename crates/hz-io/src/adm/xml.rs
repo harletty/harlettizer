@@ -789,12 +789,15 @@ fn local(name: &[u8]) -> &str {
 
 /// Read the text of the element in progress, up to its end tag, without the
 /// space around it: its character data, sections of CDATA, and what references
-/// stand for. A reference to an entity that XML does not define is refused, as
+/// stand for. A `speakerLabel` is a name, and keeps the space that a reference
+/// spells at its ends, which [`leaf`] writes there. A reference to an entity that XML does not define is refused, as
 /// the text without it would be another. What elements inside this one hold is
 /// not its text; whether there are any is told beside it.
 fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<(String, bool)> {
     const VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Implicit1_0;
     let mut text = String::new();
+    // From the first character that a reference spells to past the last.
+    let mut spelled: Option<(usize, usize)> = None;
     let failed =
         |e: &dyn std::fmt::Display| Error::malformed(path, format!("axml text in `{name}`: {e}"));
     let nested = read_inside(path, reader, name, |event| {
@@ -803,7 +806,11 @@ fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<(Str
             Event::CData(t) => text.push_str(&t.xml_content(VERSION).map_err(|e| failed(&e))?),
             Event::GeneralRef(reference) => {
                 match reference.resolve_char_ref().map_err(|e| failed(&e))? {
-                    Some(character) => text.push(character),
+                    Some(character) => {
+                        let start = text.len();
+                        text.push(character);
+                        spelled = Some((spelled.map_or(start, |(first, _)| first), text.len()));
+                    }
                     None => {
                         let entity = reference.decode().map_err(|e| failed(&e))?;
                         let stands_for = quick_xml::escape::resolve_xml_entity(&entity);
@@ -817,7 +824,17 @@ fn read_text(path: &Path, reader: &mut Reader<&[u8]>, name: &str) -> Result<(Str
         }
         Ok(())
     })?;
-    Ok((text.trim().to_string(), nested))
+    let (mut start, mut end) = (text.len() - text.trim_start().len(), text.trim_end().len());
+    if let Some((first, last)) = spelled.filter(|_| name == "speakerLabel") {
+        (start, end) = (start.min(first), end.max(last));
+    }
+    // All of it is space, whatever spells it: it says nothing.
+    let said = if text.trim().is_empty() {
+        ""
+    } else {
+        &text[start..end]
+    };
+    Ok((said.to_string(), nested))
 }
 
 /// What was to come would be missing without a word.
@@ -1198,12 +1215,25 @@ fn close(out: &mut String, indent: usize, name: &str) {
     let _ = writeln!(out, "</{name}>");
 }
 
+/// An element that holds a text. Space at the ends of it is written as
+/// references: as it is, it would be read as laying the document out.
 fn leaf(out: &mut String, indent: usize, name: &str, attrs: &[(&str, &str)], text: &str) {
     pad(out, indent);
     let _ = write!(out, "<{name}");
     push_attrs(out, attrs);
-    let _ = write!(out, ">{}</{name}>", escape(text));
-    out.push('\n');
+    out.push('>');
+    let inner = text.trim_start();
+    let (before, inner) = (&text[..text.len() - inner.len()], inner.trim_end());
+    let after = &text[before.len() + inner.len()..];
+    let spell = |out: &mut String, space: &str| {
+        for c in space.chars() {
+            let _ = write!(out, "&#{};", u32::from(c));
+        }
+    };
+    spell(out, before);
+    out.push_str(&escape(inner));
+    spell(out, after);
+    let _ = writeln!(out, "</{name}>");
 }
 
 fn push_attrs(out: &mut String, attrs: &[(&str, &str)]) {
@@ -1212,7 +1242,8 @@ fn push_attrs(out: &mut String, attrs: &[(&str, &str)]) {
         if value.is_empty() {
             continue;
         }
-        let _ = write!(out, " {name}=\"{}\"", escape(value));
+        let value = escape(value).replace('\t', "&#9;").replace('\n', "&#10;");
+        let _ = write!(out, " {name}=\"{value}\"");
     }
 }
 
@@ -1220,6 +1251,9 @@ fn pad(out: &mut String, indent: usize) {
     out.extend(std::iter::repeat_n(' ', indent));
 }
 
+/// Text an element can hold. A carriage return written as it is would be read as
+/// a line feed; in an attribute, tabs and line feeds as spaces too, which
+/// [`push_attrs`] sees to.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1229,6 +1263,7 @@ fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }
@@ -1359,6 +1394,37 @@ mod tests {
 
     fn reparse(adm: &AudioFormatExtended) -> Parsed {
         parse(Path::new("t.wav"), &to_xml(adm)).unwrap()
+    }
+
+    /// XML reads a carriage return as a line feed, and any of these in an
+    /// attribute as a space, unless they are written as references. At the ends
+    /// of an element's text they are taken for the document's layout.
+    #[test]
+    fn a_name_keeps_its_tabs_and_line_breaks() {
+        let odd = [" ", "\t", "\n", "\r", "\r\n", "\n\r\t", "&#13;\r", "\u{a0}"];
+        let names = odd.iter().flat_map(|odd| {
+            [
+                format!("a{odd}b"),
+                format!("{odd}M+030"),
+                format!("M+030{odd}"),
+                format!("{odd}a {odd} b{odd}"),
+            ]
+        });
+        for name in names {
+            let mut adm = sample();
+            adm.programmes[0].name = name.clone();
+            adm.objects[0].name = name.clone();
+            let channel = &mut adm.channel_formats[0];
+            channel.name = name.clone();
+            channel.blocks[0].speaker_label = Some(name.clone());
+
+            let read = reparse(&adm).adm;
+            assert_eq!(read.programmes[0].name, name);
+            assert_eq!(read.objects[0].name, name);
+            let channel = &read.channel_formats[0];
+            assert_eq!(channel.name, name);
+            assert_eq!(channel.blocks[0].speaker_label, Some(name));
+        }
     }
 
     /// The same document with every time in the form the writer emits, so a
@@ -2032,6 +2098,28 @@ mod tests {
         ] {
             assert!(block_of(&format!("<gain>{bad}</gain>")).is_err(), "{bad}");
         }
+    }
+
+    /// The space that lays a document out is no part of a label, and one that a
+    /// reference spells is. Of nothing else there is no label, and no other value
+    /// has any.
+    #[test]
+    fn a_label_is_read_without_the_space_of_the_layout() {
+        for (written, read) in [
+            ("\n    M+030\n  ", Some("M+030")),
+            ("<![CDATA[ M+030 ]]>", Some("M+030")),
+            (" M&#43;030 ", Some("M+030")),
+            ("&#77;+030\n", Some("M+030")),
+            ("\n  &#10;M+030 &#9; \n", Some("\nM+030 \t")),
+            ("&#32;&#10;", None),
+            (" \n ", None),
+        ] {
+            let block = block_of(&format!("<speakerLabel>{written}</speakerLabel>"));
+            let label = block.ok().and_then(|block| block.speaker_label);
+            assert_eq!(label.as_deref(), read, "{written:?}");
+        }
+        let block = block_of("<gain>&#10;0.5&#32;</gain>").unwrap();
+        assert_eq!(block.gain, Some(0.5));
     }
 
     /// The first edition wrote a bare number of seconds there. Still read.
