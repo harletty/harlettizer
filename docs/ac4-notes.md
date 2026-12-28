@@ -25,6 +25,7 @@ The first rule is to not write what can be read in two ways.
 | `sequence_counter` above 1020 | 1 follows 1020 (part 1 §4.3.3.2.2) |
 | Presentation identifiers above 31 | refused: they need the last byte of the `dac4` presentation |
 | Noise fill, `b_snf_data_exists` 1 | nothing: a band without lines is silent |
+| `aspx_limiter` 0, `aspx_tsg_ptr` other than none, `aspx_balance` 1, `aspx_preflat` 1, interleaved coding and companding | 1, none, 0, 0, none ([below](#above-a-crossover)) |
 
 ## Frames and metadata
 
@@ -99,3 +100,57 @@ to 64 have them. *Ours.* Seen: baka-ac4 gives what the encoder reconstructs to
 whose first one follows a shorter block, in the same frame or the one before.
 Nothing in the text has grouping change a window; since no decoder of others
 confirms it, it is not written.
+
+## Above a crossover
+
+What is written where a stream has a crossover (A-SPX, part 1 §4.2.12 and §5.7.6).
+*Seen* is said here of what MacinDecode plays as `extender.rs`, written from the
+text, has it: on streams that say everything that is written, drawn at random, to
+106 dB or better of whole signals, noise and tones included. **baka-ac4 takes
+every frame and plays something else**, up to noise in place of silence: it tells
+of the syntax only.
+
+**The inverse filter has the sign that makes a prediction** (part 1 pseudocode
+87). As printed, `alpha0` is `(-cov01 + alpha1 · conj(cov12)) / cov11`. What
+leaves the least of the signal is `-(cov01 + alpha1 · conj(cov12)) / cov11`, and
+that is what is played: 110 to 140 dB from the model, where the printed sign gives
+4 to 48. *Ours.* Seen.
+
+**No noise in the subband of a tone.** Pseudocodes 94 and 102 to 104 can be read
+as adding both there. MacinDecode leaves the noise out: 97 dB from the model, and
+14.5 with it. *Ours.* Seen.
+
+**`aspx_limiter` is always 1.** With 0, decoders do not agree whether the boost of
+pseudocodes 99 to 101, which makes up for what the limiter took, is still applied:
+groups with a tone are then 0.8 dB apart. The text has the boost follow the
+limiter without saying what is left of it when that is off. *Ours.* Seen.
+
+**An envelope's level is the mean of its slots** and subbands, and noise and tones
+go on from one interval to the next where the last left them. *Ours*, from
+pseudocodes 90 and 102 to 105. Seen.
+
+**No envelope is marked as an attack.** `aspx_tsg_ptr` takes the noise out of one
+envelope; what the model makes of it is 12 dB from what is played, so it is always
+"none", and an attack gets its own envelope by the borders alone.
+
+**An end that may be past its frame may also be with it.** The text says of such
+ends (part 1 §5.7.6.3.3.1) that they are not at the frame's, and moved by more than
+a QMF slot. `aspx_var_bord_right` and `aspx_var_bord_left` have a 0 all the same,
+which no table excludes and pseudocode 76 adds like any other; and streams have it.
+In the 17 elementary streams of the AC-4 Online Delivery Kit 1.6, 1231 of 4780 such
+ends are at 0, and 59 of the 260 starts that independent frames tell. Without it,
+envelopes of different lengths could not end with their frame unless the one before
+had not. *Ours.* Seen.
+
+**No level is below nought**, which leaves out the one form of a signal envelope
+along frequency, 0 and then a negative difference, that streams were seen to be
+read apart on. *Shared.*
+
+**Silence is not exact above a crossover.** The lowest level is not nought: under
+silence a decoder plays noise there, in each subband some 170 dB under a sine of
+full scale.
+
+**What rounding does.** A decoder divides by the energy of what it copies. Where
+that is next to nothing, after an attack or at a rate that leaves a band without
+lines, 32 bits round it differently in each decoder, and some frames of a signal
+are the same to 40 dB only.
