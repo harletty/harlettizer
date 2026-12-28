@@ -183,7 +183,10 @@ impl<W: Write + Seek> Writer<W> {
         Ok(())
     }
 
-    /// Write the index, and give the output back.
+    /// Write the index, and give the output back, standing where the file ends.
+    ///
+    /// Nothing after that is touched: an output that was longer still has the rest
+    /// of what was in it, which is not of this file and is the caller's to cut off.
     pub fn finish(mut self) -> io::Result<W> {
         self.usable()?;
         if self.sync.first() != Some(&1) {
@@ -199,7 +202,8 @@ impl<W: Write + Seek> Writer<W> {
         self.out.write_all(&index)?;
         self.out.seek(SeekFrom::Start(self.start + 8))?;
         self.out.write_all(&(self.end - self.start).to_be_bytes())?;
-        self.out.seek(SeekFrom::End(0))?;
+        let end = self.end + index.len() as u64;
+        self.out.seek(SeekFrom::Start(end))?;
         self.out.flush()?;
         Ok(self.out)
     }
@@ -585,7 +589,6 @@ mod tests {
             fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
                 self.at = match to {
                     SeekFrom::Start(at) => at,
-                    SeekFrom::End(0) => self.end,
                     SeekFrom::Current(0) => self.at,
                     _ => unreachable!(),
                 };
@@ -669,6 +672,48 @@ mod tests {
             assert!(writer.frame(b"cc", true).is_err());
             assert!(writer.finish().is_err());
         }
+    }
+
+    /// Not where the output does, which may have been longer.
+    #[test]
+    fn what_is_given_back_stands_where_the_file_ends() {
+        fn write<W: Write + Seek>(mut out: W, start: u64) -> W {
+            out.seek(SeekFrom::Start(start)).unwrap();
+            let mut writer = Writer::new(out, track()).unwrap();
+            writer.frame(b"abc", true).unwrap();
+            writer.finish().unwrap()
+        }
+        let alone = write(Cursor::new(Vec::new()), 0);
+        let length = alone.position();
+        let alone = alone.into_inner();
+        assert_eq!(length, alone.len() as u64);
+
+        // A buffer of one size.
+        let mut buffer = [0xAA; 8192];
+        for start in [0, 100] {
+            let end = write(Cursor::new(&mut buffer[..]), start).position();
+            assert_eq!(end, start + length);
+            let (written, rest) = buffer[start as usize..].split_at(length as usize);
+            assert!(rest.iter().all(|&byte| byte == 0xAA));
+            assert_eq!(find(written, &[b"mdat"]), Some(&b"abc"[..]));
+            // The places the index gives count what is before the file.
+            assert_eq!(start == 0, written == alone);
+            buffer.fill(0xAA);
+        }
+
+        // A longer file, written over, and cut where this one ends.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-fixtures/hz-mp4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("longer.mp4");
+        std::fs::write(&path, [0xAA; 8192]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let mut file = write(io::BufWriter::new(file), 0).into_inner().unwrap();
+        assert_eq!(file.stream_position().unwrap(), length);
+        assert_eq!(file.metadata().unwrap().len(), 8192);
+        file.set_len(length).unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), alone);
     }
 
     /// Puts every write at its end, as a file opened to append does.
