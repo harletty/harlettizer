@@ -255,8 +255,23 @@ impl Writer {
     /// contain brackets, ampersands, quotes and non-ASCII — the decoder's
     /// writer once corrupted exactly these by rewriting scalar text, so this
     /// one leaves the content alone and adds quotes when it must.
+    ///
+    /// Line breaks and what else a document cannot hold as it is are escaped,
+    /// which only double quotes allow.
     fn push_scalar(&mut self, value: &str) {
-        if needs_quoting(value) {
+        if value.chars().any(needs_escaping) {
+            self.out.push('"');
+            for c in value.chars() {
+                match c {
+                    '"' | '\\' => self.out.extend(['\\', c]),
+                    c if needs_escaping(c) => {
+                        let _ = write!(self.out, "\\u{:04X}", c as u32);
+                    }
+                    c => self.out.push(c),
+                }
+            }
+            self.out.push('"');
+        } else if needs_quoting(value) {
             self.out.push('\'');
             for c in value.chars() {
                 if c == '\'' {
@@ -269,6 +284,17 @@ impl Writer {
             self.out.push_str(value);
         }
     }
+}
+
+/// Whether a character would be folded, dropped or refused inside quotes: the
+/// line breaks and the rest of the controls, and the byte order mark. All are
+/// of four digits.
+fn needs_escaping(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}' | '\u{2029}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}'
+        )
 }
 
 /// Whether a plain scalar would be misread if written bare.
@@ -302,6 +328,80 @@ fn needs_quoting(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever a string holds, it is the same string when it is read back.
+    #[test]
+    fn a_string_survives_whatever_it_holds() {
+        let read = |value: &str| {
+            let mut w = Writer::default();
+            w.dash(2);
+            w.text(4, "channel", value);
+            w.text(4, "after", "x");
+            let text = w.finish();
+            type Read = Vec<std::collections::BTreeMap<String, String>>;
+            let read: Result<Read, _> = serde_yaml_ng::from_str(&text);
+            read.ok().map(|read| read[0]["channel"].clone())
+        };
+        let mut lost = Vec::new();
+        let mut check = |value: String| {
+            if read(&value).as_ref() != Some(&value) {
+                lost.push(value);
+            }
+        };
+        let odd = (0..=0xA0).chain([0x2028, 0x2029, 0xFEFF, 0xFFFD, 0xFFFE, 0xFFFF, 0x1F600]);
+        for c in odd.filter_map(char::from_u32) {
+            for value in [
+                "{}",
+                "Top{}Left",
+                "{}Top",
+                "Top{}",
+                "Top {} Left",
+                "Top{} #'\"\\",
+            ] {
+                check(value.replace("{}", &c.to_string()));
+            }
+        }
+        for value in [
+            "",
+            "Top\r\nLeft",
+            "a\n\n b",
+            "\\n",
+            "it's \"so\"\n",
+            "- a",
+            "a: b",
+            "a:\tb",
+            "a\t#b",
+            "true",
+            "True",
+            "TRUE",
+            "null",
+            "Null",
+            "NULL",
+            "~",
+            "yes",
+            "off",
+            "0x1F",
+            "0o17",
+            "0b11",
+            "1_000",
+            ".inf",
+            "-.inf",
+            "+.INF",
+            ".nan",
+            ".NaN",
+            "1e3",
+            "+1",
+            "---",
+            "...",
+            "<<",
+            "=",
+            "2026-01-01",
+            "1:30",
+        ] {
+            check(value.into());
+        }
+        assert!(lost.is_empty(), "{lost:?}");
+    }
 
     #[test]
     fn numbers_are_written_the_way_masters_write_them() {
