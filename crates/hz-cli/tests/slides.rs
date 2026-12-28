@@ -52,7 +52,8 @@ fn harlettizer(args: &[&str], input: &Path, out: &[&Path]) {
 }
 
 /// The same bytes as of the movement spelled out in short ramps, with the fade on
-/// its samples: levels that a gain on the way makes whole numbers of.
+/// its samples: levels that a gain on the way makes whole numbers of. And the same
+/// of the master set it is converted to, for a move as short as a step too.
 #[test]
 fn a_slide_is_mixed_as_it_goes() {
     let dir = fixtures::scratch("slides", "mixed");
@@ -131,4 +132,93 @@ fn a_slide_is_mixed_as_it_goes() {
         assert!(written(&slides) == expected, "{args:?}");
         assert!(written(&jumped) != expected, "{args:?}: a jump");
     }
+
+    // A move that a payload can say in one, which a jump follows at once, or
+    // nothing, or that lasts to the end.
+    let short = |from: u64, to: u64, then: Option<bool>| {
+        let mut blocks = vec![block(0, from, 0.0, 1.0), block(from, to - from, 1.0, 0.25)];
+        blocks.extend(then.map(|jumps| {
+            let (way, gain) = if jumps { (0.5, 1.0) } else { (1.0, 0.25) };
+            let next = block(to, SAMPLES as u64 - to, way, gain);
+            if jumps { jump(next, 0) } else { next }
+        }));
+        blocks
+    };
+    let (step, last) = (START + STEP, SAMPLES as u64);
+    for (name, blocks) in [
+        ("long", slide.to_vec()),
+        ("step", short(START, step, None)),
+        ("off-step", short(START, START + 1920, None)),
+        ("still", short(START, step, Some(false))),
+        ("jump", short(START, step, Some(true))),
+        ("to-the-end", short(last - 1920, last, None)),
+    ] {
+        let input = file(&format!("{name}.wav"), &blocks, &loud);
+        let set = dir.join(format!("{name}.atmos"));
+        harlettizer(&["convert"], &input, &[&set]);
+        let at_once: Vec<_> = blocks.iter().map(|b| jump(b.clone(), 0)).collect();
+        let at_once = file("at-once.wav", &at_once, &loud);
+        for args in [
+            &["encode", "--cluster", "12"][..],
+            &[&["encode"][..], &overlay].concat(),
+            &[&["iamf", "--objects"][..], &overlay].concat(),
+        ] {
+            let [direct, converted, at_once] = [&input, &set, &at_once].map(|input| {
+                let out = dir.join("out");
+                harlettizer(args, input, &[Path::new("--out"), &out]);
+                fs::read(out).unwrap()
+            });
+            assert!(direct == converted, "{name}: {args:?}");
+            assert!(direct != at_once, "{name}: {args:?}: a jump");
+        }
+    }
+}
+
+/// A move that is over slows no later jump of another object, in a file or in the
+/// master set it is converted to.
+#[test]
+fn a_slide_that_is_over_is_over_in_a_master_too() {
+    let dir = fixtures::scratch("slides", "over");
+    let master = fixtures::master_of_objects(&dir, SAMPLES, 2);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let jump = |start: u64, length: u64, way: f64| AudioBlockFormat {
+        jump_position: Some(JumpPosition {
+            flag: true,
+            interpolation_length: None,
+        }),
+        ..block(start, length, way, 1.0)
+    };
+    // One object moves through its last block, or says that it is there after it;
+    // the other jumps long after that.
+    let file = |name: &str, slides: bool| {
+        let end = START + 1920;
+        let rest = SAMPLES as u64 - 10_000;
+        let input = fixtures::bw64_with(
+            &converted,
+            name,
+            |adm| {
+                let blocks = [block(0, START, 0.0, 1.0), block(START, 1920, 1.0, 1.0)];
+                adm.channel_formats[1].blocks = blocks.to_vec();
+                if !slides {
+                    // The same, and that it is over said in the file.
+                    let still = jump(end, SAMPLES as u64 - end, 1.0);
+                    adm.channel_formats[1].blocks.push(still);
+                }
+                let blocks = [jump(0, 10_000, 0.0), jump(10_000, rest, 1.0)];
+                adm.channel_formats[2].blocks = blocks.to_vec();
+            },
+            |_, _, sample| sample,
+        );
+        let set = input.with_extension("atmos");
+        harlettizer(&["convert"], &input, &[&set]);
+        [input, set].map(|input| {
+            let out = dir.join("out");
+            harlettizer(&["encode"], &input, &[Path::new("--out"), &out]);
+            fs::read(out).unwrap()
+        })
+    };
+    let [direct, converted] = file("over.wav", true);
+    assert!(direct == converted);
+    assert!(file("said.wav", false) == [direct, converted]);
 }

@@ -1301,9 +1301,7 @@ fn parse_interpolation_length(text: &str) -> Option<Time> {
         .ok()
         // Cast, any of these would read as a jump or as a ramp for ever.
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-        .map(|seconds| Time::Decimal {
-            nanos: (seconds * 1e9).round() as u64,
-        })
+        .map(|seconds| Time::from_nanos((seconds * 1e9).round() as u64))
 }
 
 fn pcm_definition(label: &str) -> &'static str {
@@ -1449,9 +1447,7 @@ mod tests {
                 convert(&mut block.duration);
                 if let Some(jump) = &mut block.jump_position {
                     if let Some(length) = jump.interpolation_length {
-                        jump.interpolation_length = Some(Time::Decimal {
-                            nanos: length.to_nanos(),
-                        });
+                        jump.interpolation_length = Some(length.to_decimal());
                     }
                 }
             }

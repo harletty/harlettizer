@@ -13,7 +13,7 @@ use crate::curve::{self, Settings};
 use crate::path;
 use crate::source::{Source, keyframes_of, tracks};
 use hz_core::{Error, Result, speakers};
-use hz_io::adm::model::{Placed, TypeDefinition};
+use hz_io::adm::model::TypeDefinition;
 use hz_render::Keyframe;
 use std::path::Path;
 
@@ -34,8 +34,9 @@ pub enum Part {
     Object {
         channel: usize,
         keyframes: Vec<Keyframe>,
-        /// Whether one of them moves it all through a block of a description, or
-        /// for longer than a payload can say ([`cadence::too_long`]). What
+        /// Whether one of them moves it all the way to the next
+        /// ([`cadence::glides`]), or for longer than a payload can say
+        /// ([`cadence::too_long`]). What
         /// places an object where an update sends it, as a fold does, has it
         /// there long before it is: it wants the path in short ramps
         /// ([`cadence::short_ramps`]).
@@ -140,12 +141,11 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
                 });
             }
             TypeDefinition::Objects => {
-                let rate = described.sample_rate;
-                let keyframes = keyframes_of(track.format, track.start, rate);
-                let placed = track.format.placed(track.start, rate);
+                let keyframes = keyframes_of(track.format, track.start, described.sample_rate);
                 rest.push(Part::Object {
                     channel: track.source_channel,
-                    slides: cadence::too_long(&keyframes) || placed.iter().any(Placed::slides),
+                    slides: cadence::too_long(&keyframes)
+                        || cadence::glides(&keyframes, source.frames()),
                     keyframes,
                 })
             }

@@ -36,8 +36,9 @@ const SECONDS_PER_HOUR: u64 = 3600;
 /// A point in time, in whichever form the document used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Time {
-    /// `hh:mm:ss.fffffffff` — resolution only, never exactness.
-    Decimal { nanos: u64 },
+    /// `hh:mm:ss.fffffffff` — resolution only, never exactness: `digits` is how
+    /// many the document has after the point.
+    Decimal { nanos: u64, digits: u8 },
     /// `hh:mm:ss.<numerator>S<denominator>` — exact for any sample rate whose
     /// period divides the denominator.
     Fractional {
@@ -95,7 +96,7 @@ impl Time {
                 };
                 narrow(u128::from(whole_seconds) * u128::from(rate) + fraction)
             }
-            Self::Decimal { nanos } => narrow(
+            Self::Decimal { nanos, .. } => narrow(
                 (u128::from(nanos) * u128::from(rate) + u128::from(NANOS_PER_SECOND) / 2)
                     / u128::from(NANOS_PER_SECOND),
             ),
@@ -116,7 +117,7 @@ impl Time {
                     numerator,
                     denominator,
                 } => (whole_seconds, numerator, denominator),
-                Self::Decimal { nanos } => (0, nanos, NANOS_PER_SECOND),
+                Self::Decimal { nanos, .. } => (0, nanos, NANOS_PER_SECOND),
             };
             whole += u128::from(seconds) * rate;
             if denominator > 0 {
@@ -130,30 +131,32 @@ impl Time {
     }
 
     /// How many nanoseconds this can be short of the time it stands for, not
-    /// quite: a decimal is cut where its digits end, and documents habitually
-    /// have five. A fraction is what it says, and so is 0.
+    /// quite: a decimal is cut where its digits end. BS.2076 has five of them at
+    /// least, so that of fewer nothing is lost but noughts. A fraction is what it
+    /// says, and so is 0.
     pub fn cut_short(self) -> u64 {
-        const LAST_OF_FIVE: u64 = 10_000;
         match self {
-            Self::Decimal { nanos: 0 } | Self::Fractional { .. } => 0,
-            Self::Decimal { nanos } if nanos % LAST_OF_FIVE == 0 => LAST_OF_FIVE,
-            Self::Decimal { .. } => 1,
+            Self::Decimal { nanos: 0, .. } | Self::Fractional { .. } => 0,
+            Self::Decimal { digits, .. } => 10u64.pow(9 - u32::from(digits.clamp(5, 9))),
         }
+    }
+
+    /// A time in nanoseconds, to the last of them.
+    pub fn from_nanos(nanos: u64) -> Self {
+        Self::Decimal { nanos, digits: 9 }
     }
 
     /// This time in the decimal form, which is what gets written.
     ///
     /// Nanoseconds, so the result names the same sample it went in as.
     pub fn to_decimal(self) -> Self {
-        Self::Decimal {
-            nanos: self.to_nanos(),
-        }
+        Self::from_nanos(self.to_nanos())
     }
 
     /// Nanoseconds since zero, rounded to nearest.
     pub fn to_nanos(self) -> u64 {
         match self {
-            Self::Decimal { nanos } => nanos,
+            Self::Decimal { nanos, .. } => nanos,
             Self::Fractional {
                 whole_seconds,
                 numerator,
@@ -240,6 +243,7 @@ impl Time {
                         nanos: whole_seconds
                             .saturating_mul(NANOS_PER_SECOND)
                             .saturating_add(nanos),
+                        digits: digits.len() as u8,
                     })
                 }
             },
@@ -255,7 +259,7 @@ impl fmt::Display for Time {
                 numerator,
                 denominator,
             } => (whole_seconds, format!("{numerator}S{denominator}")),
-            Self::Decimal { nanos } => (
+            Self::Decimal { nanos, .. } => (
                 nanos / NANOS_PER_SECOND,
                 format!("{:09}", nanos % NANOS_PER_SECOND),
             ),
@@ -278,8 +282,6 @@ mod tests {
         Time::parse(Path::new("t.wav"), text).unwrap()
     }
 
-    /// A time that is not all of the form it seems to be in is none, whichever
-    /// part of it is not.
     /// 1001/30000 s is 1601.6 samples: two of them are 3203.2, and not twice 1602.
     #[test]
     fn times_are_added_before_they_are_rounded() {
@@ -292,10 +294,7 @@ mod tests {
         assert_eq!(sum(&[film], 48_000), 1602);
         assert_eq!(sum(&[film; 2], 48_000), 3203);
         assert_eq!(sum(&[film; 3], 48_000), 4805);
-        assert_eq!(
-            sum(&[film, Time::Decimal { nanos: 33_366_667 }], 48_000),
-            3203
-        );
+        assert_eq!(sum(&[film, Time::from_nanos(33_366_667)], 48_000), 3203);
         assert_eq!(sum(&[], 48_000), 0);
         // One is where it is on its own, halves up, and the last there is.
         let third = |numerator, denominator| Time::Fractional {
@@ -310,7 +309,7 @@ mod tests {
                 third(1, 2 * u64::from(rate)),
                 third(u64::MAX, u64::MAX - 1),
                 third(1, 0),
-                Time::Decimal { nanos: 11_337_868 },
+                Time::from_nanos(11_337_868),
                 Time::at_sample(u64::MAX, rate),
             ] {
                 assert_eq!(sum(&[time], rate), time.to_samples(rate), "{time:?}");
@@ -321,6 +320,26 @@ mod tests {
         assert_eq!(sum(&[Time::at_sample(u64::MAX, 1); 3], 192_000), u64::MAX);
     }
 
+    /// What was written tells how much can be missing, not the value: noughts at
+    /// the end of nine digits are digits.
+    #[test]
+    fn a_time_is_as_exact_as_it_is_written() {
+        for (text, nanos) in [
+            ("00:00:00.01000", 10_000),
+            ("00:00:00.010000", 1000),
+            ("00:00:00.010000000", 1),
+            ("00:00:00.0100000009", 1),
+            ("00:00:00.5", 10_000),
+            ("00:00:00.00000", 0),
+            ("00:00:01", 0),
+            ("00:00:00.480S48000", 0),
+        ] {
+            assert_eq!(parse(text).cut_short(), nanos, "{text}");
+        }
+    }
+
+    /// A time that is not all of the form it seems to be in is none, whichever
+    /// part of it is not.
     #[test]
     fn a_time_with_anything_else_in_it_is_refused() {
         for text in [
@@ -353,7 +372,7 @@ mod tests {
             assert!(Time::parse(Path::new("t.wav"), text).is_err(), "{text}");
         }
         // More digits than are kept, and all of them digits.
-        assert_eq!(parse("00:00:00.0100000009"), parse("00:00:00.01"));
+        assert_eq!(parse("00:00:00.0100000009"), parse("00:00:00.010000000"));
     }
 
     #[test]
@@ -413,12 +432,7 @@ mod tests {
                 denominator: 48_000
             }
         );
-        assert_eq!(
-            parse("00:00:01.500000000"),
-            Time::Decimal {
-                nanos: 1_500_000_000
-            }
-        );
+        assert_eq!(parse("00:00:01.500000000"), Time::from_nanos(1_500_000_000));
     }
 
     #[test]
@@ -429,7 +443,7 @@ mod tests {
     /// A short decimal fraction is padded, not read as though it were nanos.
     #[test]
     fn a_short_fraction_is_scaled_not_misread() {
-        assert_eq!(parse("00:00:00.5"), Time::Decimal { nanos: 500_000_000 });
+        assert_eq!(parse("00:00:00.5").to_nanos(), 500_000_000);
     }
 
     #[test]
@@ -476,7 +490,7 @@ mod overflow_tests {
         // number of nanoseconds there is comes to 3.5e15 samples at 192 kHz —
         // but it does overflow on the way *in* to the multiplication, which is
         // what the wide intermediate is for. The answer is the exact one.
-        let nanos = Time::Decimal { nanos: u64::MAX };
+        let nanos = Time::from_nanos(u64::MAX);
         assert_eq!(nanos.to_samples(192_000), 3_541_774_862_152_234);
     }
 

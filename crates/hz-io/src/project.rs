@@ -838,7 +838,10 @@ fn object_events(
     let blocks = channel_format.placed(from, sample_rate);
     // The encoders pass over these too. An event without a position would keep
     // the one before it, and undo its gain.
-    let unplaced = channel_format.blocks.len() - blocks.len();
+    // One can be there twice: as it starts to move the object, and once it has.
+    let mut kept: Vec<_> = blocks.iter().map(|placed| placed.block).collect();
+    kept.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    let unplaced = channel_format.blocks.len() - kept.len();
     for placed in blocks {
         let block = placed.block;
         let position = match placed.position {
@@ -1321,7 +1324,10 @@ mod tests {
             [
                 (0, true, Some(Num(linear_to_decibels(0.5)))),
                 (4800, true, silent),
-                (14_400, true, Some(Num(0.0)))
+                // As it was, at the end of a block that fades it out, and in.
+                (9600, true, silent),
+                (14_400, true, Some(Num(0.0))),
+                (19_200, true, Some(Num(0.0)))
             ]
         );
         assert!(said);
@@ -1392,8 +1398,14 @@ mod tests {
                 block(9600, 4800, -0.5),
             ]
         };
-        assert_eq!(said(moved(), 0), [(0, 0), (4800, 0), (9600, 4800)]);
-        assert_eq!(said(moved(), 700), [(700, 0), (5500, 0), (10_300, 4800)]);
+        assert_eq!(
+            said(moved(), 0),
+            [(0, 0), (4800, 0), (9600, 4800), (14_400, 0)]
+        );
+        assert_eq!(
+            said(moved(), 700),
+            [(700, 0), (5500, 0), (10_300, 4800), (15_100, 0)]
+        );
         // Blocks of 1001/30000 s: their times round to 1602 and 3203, and the
         // third still starts where the second ends.
         let film = [0, 1602, 3203].map(|start| block(start, 1602, 0.5));

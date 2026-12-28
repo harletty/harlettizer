@@ -8,6 +8,7 @@
 //! leaves it out: a master set has no other way to say when an object starts.
 
 use hz_core::{Error, Result};
+use hz_io::adm::Time;
 use hz_io::adm::bw64;
 use hz_io::adm::model::{AudioFormatExtended, TypeDefinition};
 use hz_io::container::caf::{CafReader, CafWriter};
@@ -16,7 +17,7 @@ use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavReader, WavWriter};
 use hz_io::master::MasterSet;
 use hz_io::project;
 use hz_programme::part::Redrawn;
-use hz_programme::source::{Described, Reader, Sounds, curve_blocks};
+use hz_programme::source::{Described, Reader, Sounds, curve_blocks, tracks};
 use std::path::{Path, PathBuf};
 
 /// Frames per block. Large enough that the per-call cost disappears, small
@@ -88,6 +89,7 @@ fn master_to_adm(
     if curves {
         curve(
             &mut projected.adm,
+            &[],
             source.sample_rate_hz(),
             reader.frames(),
             Reader::Renderer,
@@ -138,12 +140,21 @@ fn master_to_adm(
 // ADM BW64 -> master set
 // ---------------------------------------------------------------------------
 
-/// Draw every object's movements as curves, and say how many.
-fn curve(adm: &mut AudioFormatExtended, sample_rate: u32, frames: u64, reader: Reader) {
+/// Draw every object's movements as curves, and say how many. `starts` has the
+/// channel formats whose blocks count from a start of their object, and that.
+fn curve(
+    adm: &mut AudioFormatExtended,
+    starts: &[(String, Time)],
+    sample_rate: u32,
+    frames: u64,
+    reader: Reader,
+) {
     let mut redrawn = Redrawn::default();
     for format in &mut adm.channel_formats {
         if format.type_definition == TypeDefinition::Objects {
-            curve_blocks(format, sample_rate, frames, reader, &mut redrawn);
+            let start = starts.iter().find(|(id, _)| *id == format.id);
+            let start = start.map(|&(_, start)| start);
+            curve_blocks(format, start, sample_rate, frames, reader, &mut redrawn);
         }
     }
     eprintln!("note: {redrawn}");
@@ -179,14 +190,20 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     };
     let sounds = Sounds::of(input, &described, source.pcm.channels, reader.frames())?;
     if curves {
+        let tracks = tracks(input, &described, source.pcm.channels as usize)?;
+        let starts = tracks.iter();
+        let starts: Vec<_> = starts
+            .filter_map(|track| Some((track.format.id.clone(), track.start?)))
+            .collect();
         curve(
             &mut described.adm,
+            &starts,
             sample_rate,
             reader.frames(),
             Reader::Encoder,
         );
     }
-    let recovered = project::to_master(
+    let mut recovered = project::to_master(
         input,
         &described.chna,
         &described.adm,
@@ -194,6 +211,10 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         source.pcm.channels,
     )?;
     report(&recovered.notes);
+    // Nothing is heard of an object that arrives, or jumps, as the programme ends.
+    let end = Some(reader.frames());
+    let events = &mut recovered.events.events;
+    events.retain(|event| event.sample_pos != end || event.ramp_length != Some(0));
 
     // A master set is three files that name each other, so the names have to
     // be settled before the config is written.
@@ -269,7 +290,6 @@ mod tests {
     use super::*;
     use crate::fixtures;
     use hz_io::adm::model::Position;
-    use hz_io::adm::time::Time;
     use hz_programme::source::Source;
     use hz_programme::{Part, parts_of};
     use hz_render::Keyframe;
@@ -473,7 +493,9 @@ mod tests {
         let expected = [
             (0, -1.0, 0.0, 0),
             (2000, -1.0, 1.0, 2000),
+            (4000, -1.0, 1.0, 0),
             (6000, 1.0, 1.0, 2000),
+            (8000, 1.0, 1.0, 0),
         ];
         assert_eq!(said(&early), expected);
         let set = dir.join("early.atmos");

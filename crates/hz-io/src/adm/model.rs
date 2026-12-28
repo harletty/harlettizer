@@ -206,6 +206,13 @@ impl AudioChannelFormat {
     ///
     /// A block without a position after that is left out: the one before it
     /// stays in force.
+    ///
+    /// # After a move through a block
+    ///
+    /// An object that moves all through a block is said to have arrived at the
+    /// end of it, by the block again without a ramp, where no other starts there.
+    /// So no more is to be known of the move than its ramp: one that ends where an
+    /// update without one follows is the whole of the way, in a master set too.
     pub fn placed(&self, start: Option<Time>, sample_rate: u32) -> Vec<Placed<'_>> {
         let blocks = self.in_order(sample_rate);
         let clock = Clock { start, sample_rate };
@@ -235,13 +242,27 @@ impl AudioChannelFormat {
                 .checked_sub(1)
                 .is_some_and(|before| !clock.gap(blocks[before], block));
             let ramp = block.ramp(position, out.last().filter(|_| touches), clock);
+            let start = clock.sample([block.rtime]);
+            if let Some(last) = out.last_mut() {
+                let arrives = last.arrives();
+                let up = Some(cut_short([block.rtime, None]));
+                let near = clock.sample([block.rtime, up]) >= arrives;
+                let next = touches && std::ptr::eq(last.block, blocks[index - 1]);
+                if last.slides() && next && start != arrives && (start > arrives || near) {
+                    // The same moment, but for the digits of the two times.
+                    last.ramp = u32::try_from(start - last.start).unwrap_or(u32::MAX);
+                } else if start > arrives {
+                    out.extend(out.last().and_then(Placed::settled));
+                }
+            }
             out.push(Placed {
                 block,
-                start: clock.sample([block.rtime]),
+                start,
                 position,
                 ramp,
             });
         }
+        out.extend(out.last().and_then(Placed::settled));
         out
     }
 }
@@ -260,10 +281,22 @@ pub struct Placed<'a> {
 }
 
 impl Placed<'_> {
-    /// Whether the object moves there all through the block, which only a
-    /// description says: a master set says how long it takes.
-    pub fn slides(&self) -> bool {
+    /// Whether the object moves there all through the block.
+    fn slides(&self) -> bool {
         self.ramp > 0 && !self.block.jump_position.is_some_and(|jump| jump.flag)
+    }
+
+    fn arrives(&self) -> u64 {
+        self.start.saturating_add(u64::from(self.ramp))
+    }
+
+    /// That the object is there, at the end of a move through a block.
+    fn settled(&self) -> Option<Self> {
+        self.slides().then(|| Self {
+            start: self.arrives(),
+            ramp: 0,
+            ..*self
+        })
     }
 }
 
@@ -296,9 +329,7 @@ impl Clock {
 
 /// How much later these times can be, added up.
 fn cut_short(times: [Option<Time>; 2]) -> Time {
-    Time::Decimal {
-        nanos: times.into_iter().flatten().map(Time::cut_short).sum(),
-    }
+    Time::from_nanos(times.into_iter().flatten().map(Time::cut_short).sum())
 }
 
 /// One object update: where it is, how loud, and for how long.

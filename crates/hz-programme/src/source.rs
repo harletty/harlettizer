@@ -470,10 +470,12 @@ pub enum Reader {
 /// them, and so are those of an object that came with them, whose curve was
 /// drawn before; an update that is neither is the source's own.
 ///
-/// The blocks are put in order. An object with one that does not say where it
-/// is is left alone. The programme is `frames` long.
+/// The blocks are put in order, and count from `start`, that of their object. An
+/// object with one that does not say where it is is left alone. The programme is
+/// `frames` long.
 pub fn curve_blocks(
     channel_format: &mut AudioChannelFormat,
+    start: Option<Time>,
     sample_rate: u32,
     frames: u64,
     reader: Reader,
@@ -483,9 +485,9 @@ pub fn curve_blocks(
     channel_format
         .blocks
         .sort_by_key(|block| block.start(sample_rate));
-    let blocks = &channel_format.blocks;
-    let mut keyframes = keyframes_of(channel_format, None, sample_rate);
+    let mut keyframes = keyframes_of(channel_format, start, sample_rate);
     let source = keyframes.clone();
+    let blocks = &channel_format.blocks;
     if blocks.iter().any(|block| block.position.is_none()) {
         redrawn.of += 1;
         return;
@@ -501,9 +503,14 @@ pub fn curve_blocks(
         return;
     }
     let end = blocks.last().and_then(|last| {
-        let times = last.rtime.into_iter().chain([last.duration?]);
+        let times = start.into_iter().chain(last.rtime).chain([last.duration?]);
         Some(Time::sum_to_samples(times, sample_rate))
     });
+    // A whole number of samples after the start comes to the sample meant, once
+    // the two are added up and rounded.
+    let before = Time::sum_to_samples(start, sample_rate);
+    let since = |sample: u64| Time::at_sample(sample.saturating_sub(before), sample_rate);
+    let placed = channel_format.placed(start, sample_rate);
     let prefix = blocks[0]
         .id
         .rsplit_once('_')
@@ -518,13 +525,17 @@ pub fn curve_blocks(
             let after = source.partition_point(|k| k.sample_pos <= keyframe.sample_pos);
             let here = source.partition_point(|k| k.sample_pos < keyframe.sample_pos);
             let own = (here..after).find(|&i| source[i] == *keyframe);
-            let mut block = blocks[own.unwrap_or(after.saturating_sub(1))].clone();
+            let mut block = placed[own.unwrap_or(after.saturating_sub(1))].block.clone();
             if own.is_none() {
                 let [x, y, z] = keyframe.position;
                 block.cartesian = Some(true);
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
-                block.rtime = Some(Time::at_sample(keyframe.sample_pos, sample_rate));
+            }
+            // Nor is it where a block starts that an object has moved through it.
+            let starts = start.into_iter().chain(block.rtime);
+            if own.is_none() || Time::sum_to_samples(starts, sample_rate) != keyframe.sample_pos {
+                block.rtime = Some(since(keyframe.sample_pos));
             }
             // One that states no jump takes as long as it lasts, which is until
             // the next update: a drawn one can come sooner than its own did.
@@ -662,7 +673,14 @@ mod tests {
         let mut format = channel_format(blocks);
         let before = crate::path::Path::new(&keyframes_of(&format, None, 48_000));
         let mut redrawn = Redrawn::default();
-        curve_blocks(&mut format, 48_000, 48_000, Reader::Encoder, &mut redrawn);
+        curve_blocks(
+            &mut format,
+            None,
+            48_000,
+            48_000,
+            Reader::Encoder,
+            &mut redrawn,
+        );
         let after = keyframes_of(&format, None, 48_000);
         assert_eq!((redrawn.movements, redrawn.of), (0, 1));
         assert_eq!(after.len(), 1 + 5);
@@ -723,13 +741,13 @@ mod tests {
         assert_eq!(ramps(still), [0, 0]);
         // After a gap it is there at once, be it of a sample.
         let after = |start| ramps(vec![block(0, 0.5, None), block(start, 1.0, None)]);
-        assert_eq!((after(1000), after(1001)), (vec![0, 1000], vec![0, 0]));
+        assert_eq!((after(1000), after(1001)), (vec![0, 1000, 0], vec![0, 0]));
         // A length it states is kept, and one that does not end leaves no gap.
         let stated = vec![block(0, 0.5, None), block(5000, 1.0, Some((true, 7)))];
         assert_eq!(ramps(stated), [0, 7]);
         let mut endless = block(0, 0.5, None);
         endless.duration = None;
-        assert_eq!(ramps(vec![endless, block(5000, 1.0, None)]), [0, 1000]);
+        assert_eq!(ramps(vec![endless, block(5000, 1.0, None)]), [0, 1000, 0]);
     }
 
     /// The blocks of an object count from its start.
@@ -765,7 +783,8 @@ mod tests {
     /// that touch, and a gap is one if there is more of it than they can lose.
     #[test]
     fn a_gap_is_one_that_no_cut_time_can_leave() {
-        let nanos = |nanos| Some(Time::Decimal { nanos });
+        let five = |nanos| Some(Time::Decimal { nanos, digits: 5 });
+        let nanos = |nanos| Some(Time::from_nanos(nanos));
         let slides = |rate: u32, end: Option<Time>, start: Option<Time>| {
             let block = |rtime, duration, x| AudioBlockFormat {
                 rtime,
@@ -780,14 +799,36 @@ mod tests {
         // 1.123 456 789 s, of which five digits: at 192 kHz a sample is 5.2 µs.
         let whole = nanos(1_123_456_789);
         for rate in [44_100, 48_000, 96_000, 192_000] {
-            assert!(slides(rate, nanos(1_123_450_000), whole), "{rate}");
+            assert!(slides(rate, five(1_123_450_000), whole), "{rate}");
             assert!(slides(rate, whole, whole), "{rate}");
-            assert!(!slides(rate, nanos(1_123_420_000), whole), "{rate}");
+            assert!(!slides(rate, five(1_123_420_000), whole), "{rate}");
         }
         // Nine digits lose nothing to speak of, but can be on either side of half
         // a sample: 1/24 s is 1837.5 of them at 44.1 kHz.
         assert!(!slides(192_000, nanos(1_123_450_001), whole));
         assert!(slides(44_100, nanos(41_666_666), nanos(41_666_667)));
+        // Nor do they if they end in noughts, and six lose up to a microsecond.
+        let read = |text: &str| Time::parse(Path::new("a.wav"), text).ok();
+        assert!(!slides(
+            192_000,
+            read("00:00:00.010000000"),
+            read("00:00:00.010005208")
+        ));
+        assert!(slides(
+            192_000,
+            read("00:00:00.01000"),
+            read("00:00:00.010005208")
+        ));
+        assert!(slides(
+            44_100,
+            read("00:00:00.124999"),
+            read("00:00:00.125000")
+        ));
+        assert!(!slides(
+            44_100,
+            read("00:00:00.124900"),
+            read("00:00:00.125000")
+        ));
         // A fraction loses nothing.
         let at = |sample| Some(Time::at_sample(sample, 48_000));
         assert!(slides(48_000, at(48_000), at(48_000)));
@@ -838,20 +879,21 @@ mod tests {
             span.end
         };
         let end_of = |rate, frames, duration| span_from(None, rate, frames, duration);
-        let nanos = |nanos| Time::Decimal { nanos };
-        assert_eq!(end_of(96_000, 96_013, nanos(1_000_130_000)), 96_013);
-        assert_eq!(end_of(192_000, 192_023, nanos(1_000_110_000)), 192_023);
+        let five = |nanos| Time::Decimal { nanos, digits: 5 };
+        let nanos = Time::from_nanos;
+        assert_eq!(end_of(96_000, 96_013, five(1_000_130_000)), 96_013);
+        assert_eq!(end_of(192_000, 192_023, five(1_000_110_000)), 192_023);
         // Shorter than that, or to the sample, is what it says.
-        assert_eq!(end_of(192_000, 192_024, nanos(1_000_110_000)), 192_021);
-        assert_eq!(end_of(48_000, 48_001, nanos(1_000_000_000)), 48_000);
+        assert_eq!(end_of(192_000, 192_024, five(1_000_110_000)), 192_021);
+        assert_eq!(end_of(48_000, 48_001, five(1_000_000_000)), 48_000);
         let exact = Time::at_sample(96_012, 96_000);
         assert_eq!(end_of(96_000, 96_013, exact), 96_012);
         assert_eq!(end_of(96_000, 96_000, exact), 96_000);
         // Nine digits are enough, and a start at 0 is no shorter than it says.
         assert_eq!(end_of(96_000, 16_000, nanos(166_656_250)), 15_999);
         // Of a sample more, five digits would be 1.00001.
-        assert_eq!(end_of(96_000, 96_001, nanos(1_000_000_000)), 96_000);
-        assert_eq!(end_of(96_000, 96_001, nanos(1_000_010_000)), 96_001);
+        assert_eq!(end_of(96_000, 96_001, five(1_000_000_000)), 96_000);
+        assert_eq!(end_of(96_000, 96_001, five(1_000_010_000)), 96_001);
         // A start and a duration of 1601.6 samples end at 3203.2.
         let film = Time::Fractional {
             whole_seconds: 0,
@@ -891,7 +933,10 @@ mod tests {
                 .collect()
         };
         let silent = vec![early(0, Some(0.0)), placed(1000, Some(1.0))];
-        assert_eq!(said(silent), [(0, 0.0, 0), (1000, 1.0, 1000)]);
+        assert_eq!(
+            said(silent),
+            [(0, 0.0, 0), (1000, 1.0, 1000), (2000, 1.0, 0)]
+        );
         // Loud again before it has a place, so that nothing is left to ramp.
         let back = vec![
             early(0, Some(0.0)),
@@ -955,10 +1000,17 @@ mod tests {
         ]);
         let source = keyframes_of(&format, None, 48_000);
         let ramps: Vec<u32> = source.iter().map(|k| k.ramp_samples).collect();
-        assert_eq!(ramps, [0, 500, 0, 1000, 0, 9000]);
+        assert_eq!(ramps, [0, 500, 0, 0, 1000, 0, 9000, 0]);
         for reader in [Reader::Encoder, Reader::Renderer] {
             let mut drawn = format.clone();
-            curve_blocks(&mut drawn, 48_000, 48_000, reader, &mut Redrawn::default());
+            curve_blocks(
+                &mut drawn,
+                None,
+                48_000,
+                48_000,
+                reader,
+                &mut Redrawn::default(),
+            );
             let after = keyframes_of(&drawn, None, 48_000);
             assert!(after.len() > source.len());
             let [a, b] = [&source, &after].map(|k| crate::path::Path::new(k));
@@ -973,8 +1025,51 @@ mod tests {
         format.blocks[0].gain = Some(0.0);
         let before = format.clone();
         let reader = Reader::Encoder;
-        curve_blocks(&mut format, 48_000, 48_000, reader, &mut Redrawn::default());
+        curve_blocks(
+            &mut format,
+            None,
+            48_000,
+            48_000,
+            reader,
+            &mut Redrawn::default(),
+        );
         assert_eq!(format, before);
+    }
+
+    /// A move is where it was once it is cut in parts, whatever part of a sample
+    /// its object starts at: 1601.6 of them after 1601.6, for 3203.2.
+    #[test]
+    fn a_move_that_is_cut_stays_at_its_samples() {
+        let film = |times: u64| {
+            Some(Time::Fractional {
+                whole_seconds: 0,
+                numerator: 1001 * times,
+                denominator: 30_000,
+            })
+        };
+        let block = |rtime, duration, x| AudioBlockFormat {
+            id: "AB_00031001_00000001".into(),
+            rtime,
+            duration,
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            ..AudioBlockFormat::default()
+        };
+        let blocks = vec![block(None, film(1), -1.0), block(film(1), film(2), 1.0)];
+        let mut format = channel_format(blocks);
+        let source = keyframes_of(&format, film(1), 48_000);
+        let said = |k: &Keyframe| (k.sample_pos, k.ramp_samples, k.position[0]);
+        let expected = [(1602, 0, -1.0), (3203, 3203, 1.0), (6406, 0, 1.0)];
+        assert!(source.iter().map(said).eq(expected));
+        let (reader, redrawn) = (Reader::Encoder, &mut Redrawn::default());
+        curve_blocks(&mut format, film(1), 48_000, 48_000, reader, redrawn);
+        let cut = keyframes_of(&format, film(1), 48_000);
+        let expected = [
+            (1602, 0, -1.0),
+            (3203, 1601, 2.0 * 1601.0 / 3203.0 - 1.0),
+            (4804, 1602, 1.0),
+            (6406, 0, 1.0),
+        ];
+        assert!(cut.iter().map(said).eq(expected), "{cut:?}");
     }
 
     /// Whatever the blocks it is read in, to the sample.

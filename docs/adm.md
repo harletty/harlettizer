@@ -200,8 +200,13 @@ A block without `jumpPosition`, or with it 0, is moved to all through its
 (BS.2076-2 § 10.3). The first block of a channel has nothing to move from, and
 neither has one that starts after a gap: the object is there at once (BS.2127-0 §
 7.2). A gap is one of a sample or more, beyond what the digits of the two times can
-have lost: up to 10 µs each for decimals of five, nothing for a fraction. An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
+have lost: up to 10 µs each for decimals written with five, 1 ns for nine, nothing
+for a fraction. An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
 block that says again where the object already is moves nothing.
+
+`convert` writes such a move into a master set as a ramp, and an update without one
+where the object arrives, if no other is there. A ramp that ends at an update
+without one, or with the programme, is read as such a move from a master set too.
 
 What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
 that moves all through a block, or for more than 2047 samples, where it is as each
