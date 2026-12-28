@@ -376,6 +376,37 @@ impl Event {
         }
     }
 
+    /// What it states that is no value of its kind, if anything: a position
+    /// that is not three coordinates, a number that is not finite, or a gain
+    /// that is no finite factor. `-inf` decibels are, that of silence.
+    pub(crate) fn misstated(&self) -> Option<&'static str> {
+        let not_finite = |value: &Option<Real>| value.is_some_and(|v| !v.0.is_finite());
+        let numbers = |list: &Option<Vec<Num>>| {
+            let mut numbers = list.iter().flatten();
+            numbers.all(|n| n.0.is_finite())
+        };
+        if self.pos.as_ref().is_some_and(|pos| pos.len() != 3) {
+            return Some("the position, which is not three coordinates,");
+        }
+        if !numbers(&self.pos) {
+            return Some("the position, which is not in finite numbers,");
+        }
+        let gain = self.gain.map_or(1.0, |gain| 10f64.powf(gain.0 / 20.0));
+        if !gain.is_finite() {
+            return Some("the gain, which is no finite factor,");
+        }
+        [
+            (not_finite(&self.size), "the size"),
+            (!numbers(&self.size_3d), "the size"),
+            (not_finite(&self.importance), "the importance"),
+            (not_finite(&self.distance), "the distance"),
+            (not_finite(&self.screen_factor), "the screen factor"),
+            (not_finite(&self.depth_factor), "the depth factor"),
+        ]
+        .into_iter()
+        .find_map(|(wrong, what)| wrong.then_some(what))
+    }
+
     fn write_into(&self, w: &mut Writer, indent: usize) {
         w.pair_opt(indent, "ID", self.id);
         w.pair_opt(indent, "samplePos", self.sample_pos);
