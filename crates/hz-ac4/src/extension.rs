@@ -560,7 +560,7 @@ impl Signal {
         let mut whitening = [0; MOST_NOISE_GROUPS];
         let mut tones = 0;
         if effort == Effort::Whole {
-            (whitening, floors[0], tones) = self.texture(groups);
+            (whitening, floors[0], tones) = self.texture(groups, framing.span());
             floors[1] = floors[0];
         }
         let envelopes: [Envelope; MOST_ENVELOPES] = std::array::from_fn(|index| {
@@ -590,8 +590,12 @@ impl Signal {
         interval
     }
 
-    /// Each of the finer groups, as one subband.
-    fn fine(&self, groups: &Groups) -> [Option<Subband>; MOST_GROUPS] {
+    /// Each of the finer groups, as one subband, over the A-SPX slots `span`.
+    fn fine(
+        &self,
+        groups: &Groups,
+        span: std::ops::Range<usize>,
+    ) -> [Option<Subband>; MOST_GROUPS] {
         let mut fine = [const { None }; MOST_GROUPS];
         let borders = groups.signal(true).windows(2);
         for (fine, borders) in fine.iter_mut().zip(borders) {
@@ -602,18 +606,23 @@ impl Signal {
             let sources = groups.sources().skip(borders[0] - groups.crossover());
             let subbands = sources
                 .take(borders[1] - borders[0])
-                .map(|(to, from)| self.subband(to, from, &chirps));
+                .map(|(to, from)| self.subband(to, from, &chirps, kept(span.clone())));
             *fine = subbands.reduce(Subband::with);
         }
         fine
     }
 
-    /// The modes of the inverse filtering, the noise floor and the tones.
-    fn texture(&self, groups: &Groups) -> ([u8; MOST_NOISE_GROUPS], [i8; MOST_NOISE_GROUPS], u32) {
+    /// The modes of the inverse filtering, the noise floor and the tones of an
+    /// interval of the A-SPX slots `span`: what comes after it is of the next.
+    fn texture(
+        &self,
+        groups: &Groups,
+        span: std::ops::Range<usize>,
+    ) -> ([u8; MOST_NOISE_GROUPS], [i8; MOST_NOISE_GROUPS], u32) {
         let mut whitening = [0; MOST_NOISE_GROUPS];
         let mut floors = [MOST_FLOOR; MOST_NOISE_GROUPS];
         let mut tones = 0;
-        let fine = self.fine(groups);
+        let fine = self.fine(groups, span.clone());
         let energy_of = |index: usize| -> f64 {
             let fine = fine.get(index).and_then(Option::as_ref);
             fine.map_or(0.0, |fine| fine.original.energy)
@@ -632,7 +641,7 @@ impl Signal {
                 } else {
                     LEFT_OF_TONE
                 };
-                let count = FRAME_SLOTS * (borders[1] - borders[0]) / 2;
+                let count = span.len() * (borders[1] - borders[0]);
                 let energy = fine.original.energy;
                 let beside = energy_of(index.wrapping_sub(1)).max(energy_of(index + 1));
                 if energy > (QUIET * count as f64).max(LEAKED * beside)
@@ -673,19 +682,28 @@ impl Signal {
         (whitening, floors, tones)
     }
 
-    fn covariance(&self, subband: usize) -> Covariance {
-        let column: [Complex; KNOWN] = std::array::from_fn(|slot| self.slots[slot][subband]);
-        Covariance::new(&column)
+    fn column(&self, subband: usize) -> [Complex; KNOWN] {
+        std::array::from_fn(|slot| self.slots[slot][subband])
     }
 
-    fn subband(&self, to: usize, from: usize, chirps: &[f64; 4]) -> Subband {
-        let original = self.covariance(to);
-        let copied = self.covariance(from);
+    /// What is left of each in the slots `span`. A decoder takes off the copy
+    /// what goes on in all it knows, whatever of that the interval has.
+    fn subband(
+        &self,
+        to: usize,
+        from: usize,
+        chirps: &[f64; 4],
+        span: std::ops::Range<usize>,
+    ) -> Subband {
+        let original = Covariance::over(&self.column(to), span.clone());
+        let source = self.column(from);
+        let copied = Covariance::over(&source, span);
+        let prediction = Covariance::new(&source).prediction();
         let left = |covariance: &Covariance| covariance.left(covariance.prediction());
         // As loud as the original, as a decoder makes it.
         let left_of_copy = left(&copied);
         let copies = chirps.map(|chirp| {
-            let filter = extender::whitened(copied.prediction(), chirp);
+            let filter = extender::whitened(prediction, chirp);
             let energy = copied.left(filter);
             // What cannot be predicted stays that.
             Predicted {
@@ -1394,6 +1412,57 @@ mod tests {
         for interval in said(12_000, usize::MAX, |_| source()) {
             assert_eq!(interval.tones, 0);
         }
+    }
+
+    /// The frame whose interval ends right before what [`after`] says.
+    const CLOSES: usize = 15;
+
+    /// Whether sample `n` is of no slot of that interval, nor of one before.
+    fn after(n: usize) -> bool {
+        n as isize >= ((CLOSES + 1) * FRAME) as isize - BEFORE
+    }
+
+    /// A tone that lasts to the end of an interval is one, however loud what comes
+    /// right after it is.
+    #[test]
+    fn an_attack_after_an_interval_is_not_in_its_texture() {
+        let tone = tone(13_300.0, 0.03);
+        let [quiet, attacked] = [0.0, 1.0].map(|level| {
+            let (mut under, mut attack) = (noise(0.001), noise(0.4));
+            let intervals = said(12_000, usize::MAX, |n| {
+                let on = if after(n) { level } else { 0.0 };
+                tone(n) + under() + on * attack()
+            });
+            intervals[CLOSES].clone()
+        });
+        assert_eq!(quiet.tones, 2);
+        assert_eq!(attacked.framing().span(), quiet.framing().span());
+        assert_eq!(attacked.tones, quiet.tones);
+        assert_eq!(attacked.whitening, quiet.whitening);
+    }
+
+    /// Nor is one in that of what is copied, which is as tonal as it was.
+    #[test]
+    fn an_attack_after_an_interval_is_not_in_its_copy() {
+        let tones: Vec<_> = (3..32)
+            .map(|n| tone(375.0 * n as f64 + 170.0, 0.02))
+            .collect();
+        let (mut source, mut attack) = (noise(0.02), noise(0.4));
+        let (mut before, mut low) = ([0.0f32; 2], [0.0f32; 4]);
+        let intervals = said(12_000, usize::MAX, |n| {
+            // The noise is above, and the attack below.
+            let now = source();
+            let high = now - 2.0 * before[0] + before[1];
+            before = [now, before[0]];
+            low.rotate_right(1);
+            low[0] = if after(n) { attack() } else { 0.0 };
+            tones.iter().map(|tone| tone(n)).sum::<f32>() + high + low.iter().sum::<f32>()
+        });
+        let interval = &intervals[CLOSES];
+        assert_eq!(interval.framing().span().end, SLOTS);
+        // No filter does for it here, after what a decoder has to take it from.
+        let floor = interval.floors()[0].levels[1];
+        assert!(floor < 7, "{interval:?}");
     }
 
     /// Each group comes back as loud as it was, one with a tone and those that

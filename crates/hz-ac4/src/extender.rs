@@ -55,11 +55,17 @@ pub(crate) struct Covariance {
 impl Covariance {
     /// Of a subband in the slots [`KNOWN`] in a frame.
     pub fn new(subband: &[Complex; KNOWN]) -> Self {
+        Self::over(subband, BACK..KNOWN)
+    }
+
+    /// Of a subband in some of these slots, the first of which is of a pair and
+    /// has [`BACK`] before it.
+    pub fn over(subband: &[Complex; KNOWN], slots: std::ops::Range<usize>) -> Self {
         let mut all = Self {
             powers: [0.0; 3],
             across: [(0.0, 0.0); 3],
         };
-        for slot in (BACK..KNOWN).step_by(2) {
+        for slot in slots.step_by(2) {
             let last = [subband[slot], subband[slot - 2], subband[slot - 4]];
             for (all, x) in all.powers.iter_mut().zip(last) {
                 *all += power(x);
