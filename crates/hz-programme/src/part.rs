@@ -72,6 +72,13 @@ impl Part {
     }
 }
 
+/// The master's name for a bed channel, from any spelling of it: an ADM label,
+/// its URN form, an alias, a room-centric `RC_` label, or that name.
+pub fn bed_name(label: &str) -> Option<&'static str> {
+    speakers::master_name_for_label(label)
+        .or_else(|| speakers::by_master_name(label).map(|speaker| speaker.master))
+}
+
 /// The master's tracks, the LFE first and the rest in track order — the
 /// order every writer numbers a programme's elements in, which an overlay's
 /// arithmetic depends on.
@@ -100,11 +107,7 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
                     }
                     continue;
                 }
-                // Any spelling — an ADM label, its URN form, an alias, a
-                // room-centric `RC_` label, or a master's channel name — to
-                // the master's name for it.
-                let name = speakers::master_name_for_label(label)
-                    .or_else(|| speakers::by_master_name(label).map(|s| s.master));
+                let name = bed_name(label);
                 let place = name.and_then(|name| {
                     hz_render::fold::bed_position(name).map(|position| (name, position))
                 });

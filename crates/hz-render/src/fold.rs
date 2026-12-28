@@ -115,7 +115,7 @@ fn cube_position(label: &str) -> Option<(f64, f64)> {
 ///
 /// Those two only. A label as a file spells it — an alias such as `M+110`,
 /// its URN form, a room-centric `RC_L` — is `None` here: resolve it to the
-/// master's name with `speakers::master_name_for_label` first, as
+/// master's name with `hz_programme::bed_name` first, as
 /// `hz_programme::parts_of` does. An alias is deliberately not resolved: its
 /// angle is not its channel's, and a cube position is a position.
 pub fn bed_position(name: &str) -> Option<[f64; 3]> {

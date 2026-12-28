@@ -205,7 +205,8 @@ pub fn run(options: Options) -> Result<()> {
                 lfe += 1;
                 continue;
             }
-            match hz_render::fold::bed_position(&channel.channel) {
+            let name = hz_programme::bed_name(&channel.channel);
+            match name.and_then(hz_render::fold::bed_position) {
                 Some(position) => bed.push((here, position)),
                 None => unplaced.push(&channel.channel),
             }

@@ -28,4 +28,4 @@ pub mod progress;
 pub mod quantise;
 pub mod source;
 
-pub use part::{Part, curve_parts, parts_of};
+pub use part::{Part, bed_name, curve_parts, parts_of};

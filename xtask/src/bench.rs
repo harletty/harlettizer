@@ -120,7 +120,9 @@ pub fn run(options: Options) -> Result<()> {
             channel_index += 1;
             if hz_core::speakers::is_lfe_label(&channel.channel) {
                 lfe = Some(here);
-            } else if let Some(position) = hz_render::fold::bed_position(&channel.channel) {
+            } else if let Some(position) =
+                hz_programme::bed_name(&channel.channel).and_then(hz_render::fold::bed_position)
+            {
                 bed.push((here, position));
             }
         }
