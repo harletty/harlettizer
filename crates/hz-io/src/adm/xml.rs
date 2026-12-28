@@ -1212,7 +1212,8 @@ fn push_attrs(out: &mut String, attrs: &[(&str, &str)]) {
         if value.is_empty() {
             continue;
         }
-        let _ = write!(out, " {name}=\"{}\"", escape(value));
+        let value = escape(value).replace('\t', "&#9;").replace('\n', "&#10;");
+        let _ = write!(out, " {name}=\"{value}\"");
     }
 }
 
@@ -1220,6 +1221,9 @@ fn pad(out: &mut String, indent: usize) {
     out.extend(std::iter::repeat_n(' ', indent));
 }
 
+/// Text an element can hold. A carriage return written as it is would be read as
+/// a line feed; in an attribute, tabs and line feeds as spaces too, which
+/// [`push_attrs`] sees to.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1229,6 +1233,7 @@ fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
             _ => out.push(c),
         }
     }
@@ -1359,6 +1364,28 @@ mod tests {
 
     fn reparse(adm: &AudioFormatExtended) -> Parsed {
         parse(Path::new("t.wav"), &to_xml(adm)).unwrap()
+    }
+
+    /// XML reads a carriage return as a line feed, and any of these in an
+    /// attribute as a space, unless they are written as references.
+    #[test]
+    fn a_name_keeps_its_tabs_and_line_breaks() {
+        for odd in ["\t", "\n", "\r", "\r\n", "\n\r\t", "&#13;\r"] {
+            let name = format!("a{odd}b");
+            let mut adm = sample();
+            adm.programmes[0].name = name.clone();
+            adm.objects[0].name = name.clone();
+            let channel = &mut adm.channel_formats[0];
+            channel.name = name.clone();
+            channel.blocks[0].speaker_label = Some(name.clone());
+
+            let read = reparse(&adm).adm;
+            assert_eq!(read.programmes[0].name, name);
+            assert_eq!(read.objects[0].name, name);
+            let channel = &read.channel_formats[0];
+            assert_eq!(channel.name, name);
+            assert_eq!(channel.blocks[0].speaker_label, Some(name));
+        }
     }
 
     /// The same document with every time in the form the writer emits, so a
