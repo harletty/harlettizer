@@ -203,7 +203,7 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
             Reader::Encoder,
         );
     }
-    let mut recovered = project::to_master(
+    let recovered = project::to_master(
         input,
         &described.chna,
         &described.adm,
@@ -211,10 +211,6 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         source.pcm.channels,
     )?;
     report(&recovered.notes);
-    // Nothing is heard of an object that arrives, or jumps, as the programme ends.
-    let end = Some(reader.frames());
-    let events = &mut recovered.events.events;
-    events.retain(|event| event.sample_pos != end || event.ramp_length != Some(0));
 
     // A master set is three files that name each other, so the names have to
     // be settled before the config is written.

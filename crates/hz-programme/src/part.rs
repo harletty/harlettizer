@@ -144,8 +144,7 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
                 let keyframes = keyframes_of(track.format, track.start, described.sample_rate);
                 rest.push(Part::Object {
                     channel: track.source_channel,
-                    slides: cadence::too_long(&keyframes)
-                        || cadence::glides(&keyframes, source.frames()),
+                    slides: cadence::too_long(&keyframes) || cadence::glides(&keyframes),
                     keyframes,
                 })
             }

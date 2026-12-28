@@ -205,8 +205,9 @@ for a fraction. An `interpolationLength` after a gap is kept, where BS.2127 has 
 block that says again where the object already is moves nothing.
 
 `convert` writes such a move into a master set as a ramp, and an update without one
-where the object arrives, if no other is there. A ramp that ends at an update
-without one, or with the programme, is read as such a move from a master set too.
+where the object arrives, if no other is there: at the end of the programme too. A
+ramp that ends at an update without one is read as such a move from a master set
+as well.
 
 What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
 that moves all through a block, or for more than 2047 samples, where it is as each

@@ -91,23 +91,18 @@ pub fn settled(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
 }
 
 /// Whether an object goes all the way to where an update has it, and is not sent
-/// there for the update's sake: a ramp ends where the next update has none, or
-/// with the programme. A description's block that moves an object all through
-/// itself reads so ([`hz_io::adm::model::AudioChannelFormat::placed`]), and so
-/// does the master set it is converted to. What a master set says of its own is
-/// the ramp to an update's place, over long before the next.
+/// there for the update's sake: a ramp ends where the next update has none. A
+/// description's block that moves an object all through itself reads so
+/// ([`hz_io::adm::model::AudioChannelFormat::placed`]), and so does the master set
+/// it is converted to. What a master set says of its own is the ramp to an update's
+/// place, over long before the next, or with the programme if it is the last.
 ///
-/// The keyframes are in order. The programme is over at `end`.
-pub fn glides(keyframes: &[Keyframe], end: u64) -> bool {
-    keyframes.iter().enumerate().any(|(index, keyframe)| {
-        let arrives = keyframe
-            .sample_pos
-            .saturating_add(u64::from(keyframe.ramp_samples));
-        keyframe.ramp_samples > 0
-            && match keyframes.get(index + 1) {
-                Some(next) => next.sample_pos == arrives && next.ramp_samples == 0,
-                None => arrives == end,
-            }
+/// The keyframes are in order.
+pub fn glides(keyframes: &[Keyframe]) -> bool {
+    keyframes.windows(2).any(|two| {
+        let ramp = u64::from(two[0].ramp_samples);
+        let arrives = two[0].sample_pos.saturating_add(ramp);
+        ramp > 0 && two[1].sample_pos == arrives && two[1].ramp_samples == 0
     })
 }
 
@@ -427,8 +422,8 @@ fn moments(
 
 #[cfg(test)]
 mod tests {
-    /// A ramp that ends where something without one follows, or as the programme
-    /// does. The rampLength of a master is over before, or cut short.
+    /// A ramp that ends where something without one follows. The rampLength of a
+    /// master is over before, or cut short, or the last there is.
     #[test]
     fn what_goes_all_the_way_glides() {
         let object = |updates: &[(u64, u32)]| -> Vec<Keyframe> {
@@ -444,9 +439,8 @@ mod tests {
         for updates in [
             &[(0, 0), (1000, 500), (1500, 0)][..],
             &[(0, 0), (1000, 500), (1500, 500), (2000, 0)],
-            &[(0, 0), (8000, 2000)],
         ] {
-            assert!(glides(&object(updates), 10_000), "{updates:?}");
+            assert!(glides(&object(updates)), "{updates:?}");
         }
         for updates in [
             &[][..],
@@ -457,7 +451,7 @@ mod tests {
             &[(0, 0), (8000, 1536)],
             &[(0, 0), (9000, 1536)],
         ] {
-            assert!(!glides(&object(updates), 10_000), "{updates:?}");
+            assert!(!glides(&object(updates)), "{updates:?}");
         }
     }
 
