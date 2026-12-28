@@ -573,7 +573,8 @@ fn a_panned_source_does_not_move_when_a_payload_takes_effect() {
 /// Without `--curves` too, a source in a spare element takes the time the
 /// master gives it to arrive. A payload has one ramp for all it states, so an
 /// element kept that jumps meanwhile arrives when the source does; and one
-/// that jumps when the source has arrived jumps.
+/// that jumps when the source has arrived jumps. Longer than a payload can say,
+/// the source goes in steps, each to where the grid has it.
 #[test]
 fn a_source_in_a_spare_element_ramps_without_curves() {
     let dir = fixtures::scratch("curves", "spare-ramps");
@@ -584,15 +585,16 @@ fn a_source_in_a_spare_element_ramps_without_curves() {
             .collect()
     };
     let still = || vec![on_a_step(0, 1.0, -1.0, 0)];
-    // The ramp the source asks for and the one a payload can state of it, how
-    // long after the source starts the kept element jumps, and the ramp that
-    // gives the jump.
-    for (asked, said, later, slides) in [
-        (1_500, 1_500, 0, 1_500),
-        (1_500, 1_500, 700, 800),
-        (1_500, 1_500, 1_500, 0),
-        (1_500, 1_500, 2_500, 0),
-        (3_000, 2_047, 2_500, 0),
+    // The ramp the source asks for, how long after the source starts the kept
+    // element jumps, the ramp that gives the jump, and how many steps of the
+    // grid out it all is.
+    for (asked, later, slides, most) in [
+        (1_500, 0, 1_500, 1e-6),
+        (1_500, 700, 800, 1e-6),
+        (1_500, 1_500, 0, 1e-6),
+        (1_500, 2_500, 0, 1e-6),
+        (3_000, 3_000, 0, 0.5 + 1e-6),
+        (3_000, 3_500, 0, 0.5 + 1e-6),
     ] {
         let source = 30;
         let objects = revoiced(
@@ -606,10 +608,10 @@ fn a_source_in_a_spare_element_ramps_without_curves() {
         let played = played_from(&stream, true, 14);
         let want = [
             moving(source + later, 0.5, slides),
-            moving(source, 1.0, said),
+            moving(source, 1.0, asked),
         ];
         let out = furthest(&want, &played);
-        assert!(out < 1e-6, "asked {asked}, {later} later: {out} steps out");
+        assert!(out < most, "asked {asked}, {later} later: {out} steps out");
     }
 }
 

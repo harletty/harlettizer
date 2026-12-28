@@ -319,7 +319,9 @@ fn encode_under(config: Config, threads: usize, peak: hz_dca::peak::Config) -> R
                     placed += 1;
                 }
             }
-            Part::Object { channel, keyframes } => {
+            Part::Object {
+                channel, keyframes, ..
+            } => {
                 following.object(channel, &keyframes);
                 objects += 1;
             }

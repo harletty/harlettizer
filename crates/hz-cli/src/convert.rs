@@ -274,9 +274,7 @@ mod tests {
     use hz_programme::{Part, parts_of};
     use hz_render::Keyframe;
 
-    /// The master `input` as a BW64 file `name` beside it, its description as
-    /// `edit` leaves it, and the sample `n` of a channel as
-    /// `sound(n, channel, sample)` has it.
+    /// The master `input` as a BW64 file: see [`fixtures::bw64_with`].
     fn bw64_with(
         input: &Path,
         name: &str,
@@ -285,33 +283,7 @@ mod tests {
     ) -> PathBuf {
         let converted = input.with_file_name("converted.wav");
         run(input, &converted, 0, false).unwrap();
-        let mut reader = WavReader::open(&converted).unwrap();
-        let mut description = bw64::read(&converted, &reader).unwrap().unwrap();
-        edit(&mut description.parsed.adm);
-        let chunks = bw64::chunks(&description.chna, description.adm());
-        let layout = [
-            Slot::Ds64,
-            Slot::Fmt,
-            Slot::Other(chunks[0].clone()),
-            Slot::Data,
-            Slot::Other(chunks[1].clone()),
-        ];
-        let path = input.with_file_name(name);
-        let format = *reader.format();
-        let mut writer =
-            WavWriter::create_with_layout(&path, RiffKind::Bw64, format, &layout).unwrap();
-        let channels = format.pcm.channels as usize;
-        let mut samples = vec![0; reader.frames() as usize * channels];
-        assert_eq!(
-            reader.read_frames(&mut samples).unwrap() as u64,
-            reader.frames()
-        );
-        for (index, sample) in samples.iter_mut().enumerate() {
-            *sample = sound((index / channels) as u64, index % channels, *sample);
-        }
-        writer.write_frames(&samples).unwrap();
-        writer.finish().unwrap();
-        path
+        fixtures::bw64_with(&converted, name, edit, sound)
     }
 
     /// What an encoder is given of this input: the samples, and the updates of
@@ -374,6 +346,30 @@ mod tests {
         assert_ne!(expected, heard(&input));
         assert_eq!(expected.1[1][0].sample_pos, 3001);
         assert!(heard(&stated) == expected);
+        // And to the same sample, whatever the rounding of each time.
+        let film = Some(Time::Fractional {
+            whole_seconds: 0,
+            numerator: 1001,
+            denominator: 30_000,
+        });
+        let film = bw64_with(
+            &input,
+            "film.wav",
+            |adm| {
+                (adm.objects[2].start, adm.objects[2].duration) = (film, film);
+                adm.channel_formats[2].blocks[0].rtime = film;
+                adm.channel_formats[2].blocks.truncate(1);
+            },
+            |_, _, _| 1000,
+        );
+        let set = dir.join("film.atmos");
+        run(&film, &set, 0, false).unwrap();
+        for path in [&film, &set] {
+            let (samples, updates) = heard(path);
+            let there = (0..FRAMES).filter(|&n| samples[n as usize * 3 + 2] != 0);
+            assert!(there.eq(1602..3203), "{path:?}");
+            assert_eq!(updates[1][0].sample_pos, 3203, "{path:?}");
+        }
         let set = dir.join("again.atmos");
         run(&stated, &set, 0, false).unwrap();
         assert!(heard(&set) == expected);

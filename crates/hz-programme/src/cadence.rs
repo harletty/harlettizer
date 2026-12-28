@@ -68,6 +68,28 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
     out
 }
 
+/// The same path, with one update more where a ramp ends and nothing follows at
+/// once: that the object is there now, and asks for no time. A payload has one
+/// ramp for all of its objects, and takes the longest that those in force ask.
+///
+/// The keyframes are in order. The programme is over at `end`.
+pub fn settled(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+    let mut out = Vec::with_capacity(keyframes.len());
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        out.push(*keyframe);
+        let arrives = stops(keyframes, index);
+        let next = keyframes.get(index + 1).map_or(end, |k| k.sample_pos);
+        if keyframe.ramp_samples > 0 && arrives < next.min(end) {
+            out.push(Keyframe {
+                sample_pos: arrives,
+                ramp_samples: 0,
+                ..*keyframe
+            });
+        }
+    }
+    out
+}
+
 /// The longest ramp a payload of object metadata states outright.
 pub const LONGEST: u32 = 2047;
 

@@ -182,6 +182,25 @@ impl Path {
     }
 }
 
+/// The gains of the objects of a programme that have a path here, a sample at a
+/// time. For a mix that takes one gain a block, which an object that fades for
+/// longer has on its samples instead.
+#[derive(Debug, Clone, Default)]
+pub struct Gains(Vec<Option<(Path, usize)>>);
+
+impl Gains {
+    /// By the number of each object, those without a path here too.
+    pub fn new(paths: impl IntoIterator<Item = Option<Path>>) -> Self {
+        Self(paths.into_iter().map(|path| Some((path?, 0))).collect())
+    }
+
+    /// The gain of object `index` so many samples after `at`.
+    pub fn of(&mut self, index: usize, at: u64) -> Option<impl FnMut(usize) -> f64 + '_> {
+        let (path, hint) = self.0.get_mut(index)?.as_mut()?;
+        Some(move |n| path.gain(at + n as u64, hint))
+    }
+}
+
 /// What an object is before its first update, `keyframes` in order: what that
 /// update says. Without one it is silent, and in front for want of a place:
 /// nobody has said where it would be heard.

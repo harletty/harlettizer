@@ -51,7 +51,7 @@ use hz_programme::fold::Placer;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
 use hz_programme::part::Redrawn;
-use hz_programme::path;
+use hz_programme::path::{self, Gains};
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
@@ -272,6 +272,11 @@ struct Fold {
     /// blocks, and what the fold has cost so far over every presentation the
     /// stream will be played through — see [`Mixer`].
     mixer: Mixer,
+    /// The gains of the objects that have theirs on their samples, those that
+    /// slide: the others are as loud all through a block as at its end.
+    gains: Gains,
+    /// The sample the next block starts at.
+    at: u64,
     /// What a mixed sample is rounded to — see [`hz_programme::mix::FOLD_BITS`]
     /// — in the codec's twenty-four bit domain.
     quantiser: Quantiser,
@@ -382,6 +387,8 @@ fn energies_of(
     block: &[i32],
     source_channels: usize,
     frames: usize,
+    at: u64,
+    gains: &mut Gains,
     live: &[Live],
     parts: &[Part],
     pin_beds: bool,
@@ -397,17 +404,19 @@ fn energies_of(
         else {
             continue;
         };
+        let mut gain = gains.of(entry.part_index, at);
         scene.push(
             &SceneSource {
                 position: entry.state.position,
-                gain: entry.state.gain,
+                gain: gain.as_ref().map_or(entry.state.gain, |_| 1.0),
                 size: entry.state.spread,
                 importance: entry.state.importance,
                 pinned: bed.filter(|_| pin_beds),
                 mode: entry.state.mode,
             },
             (0..frames).map(|sample| {
-                f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE
+                let gain = gain.as_mut().map_or(1.0, |gain| gain(sample));
+                f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE * gain
             }),
         );
     }
@@ -446,6 +455,8 @@ fn blank_fold(config: &Config, sample_rate: f64, width: usize) -> Result<Fold> {
             width,
         )
         .map_err(fail)?,
+        gains: Gains::default(),
+        at: 0,
         quantiser: Quantiser::new(FULL_SCALE, fold_step(mixing.fold_depth)),
         levels: Levels::default(),
         last_payload: Vec::new(),
@@ -543,11 +554,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     // a master wider than a plain encode would: a clustering because it folds
     // it down, an overlay because the sources ride after the elements.
     let folding = config.cluster.is_some() || config.overlay.is_some();
-    let mut parts = parts_of(&config.input, &source, folding)?;
+    let (mut parts, slides) = parts_of(&config.input, &source, folding)?;
     let precision = if config.curves {
         curve(&mut parts, &source, config.cluster.is_some());
         Precision::Extended
     } else {
+        in_steps(&mut parts, &slides, source.frames());
         Precision::Standard
     };
     if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
@@ -736,6 +748,17 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             None => None,
         },
     };
+    if let Some(fold) = &mut folded {
+        // The elements an overlay keeps have theirs in their metadata.
+        let kept = config.overlay.map_or(0, |sources| parts.len() - sources);
+        let paths = parts.iter().zip(&slides).enumerate();
+        fold.gains = Gains::new(paths.map(|(index, (part, &slides))| match part {
+            Part::Object { keyframes, .. } if slides && index >= kept => {
+                Some(path::Path::new(keyframes))
+            }
+            _ => None,
+        }));
+    }
     let elements = match &folded {
         Some(fold) => match &fold.shape {
             Shape::Clustered(clustered) => clustered.clustered + usize::from(lfe_channel.is_some()),
@@ -909,6 +932,8 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             // own is: a second `Scene` because a weighted one carries filter
             // state and these two are reading different spans, each of them
             // contiguous.
+            // And so do the paths it reads the gains of.
+            let mut ahead_gains = fold.gains.clone();
             let mut ahead_scene = Scene::weighed(sample_rate, config.mixing.weighing)
                 .map_err(|why| Error::unsupported(input, why.to_string()))?;
 
@@ -1165,17 +1190,19 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                         live.iter().map(|entry| (entry.part_index, entry.state)),
                                     );
                                 }
-                                at += frames as u64;
                                 energies_of(
                                     &mut ahead_scene,
                                     &block,
                                     source_channels,
                                     frames,
+                                    at,
+                                    &mut ahead_gains,
                                     live,
                                     parts,
                                     pin_beds,
                                     &mut ahead,
                                 );
+                                at += frames as u64;
                                 let states = std::mem::take(&mut per_unit);
                                 // `per_unit` is refilled from the span that
                                 // leaves the queue below, so this is a swap
@@ -1868,9 +1895,20 @@ impl Part {
 /// The low frequency channel goes first because the payload's own flag says it
 /// does: when a programme declares one, it is the first element and everything
 /// after it is a dynamic object.
-fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Vec<Part>> {
+///
+/// With whether each slides: see [`hz_programme::Part::Object`].
+fn parts_of(
+    path: &std::path::Path,
+    source: &Source,
+    folding: bool,
+) -> Result<(Vec<Part>, Vec<bool>)> {
     let mut parts = Vec::with_capacity(MIN_ELEMENTS);
+    let mut slides = Vec::with_capacity(MIN_ELEMENTS);
     for part in hz_programme::parts_of(path, source)? {
+        slides.push(matches!(
+            part,
+            hz_programme::Part::Object { slides: true, .. }
+        ));
         parts.push(match part {
             hz_programme::Part::Lfe { channel } => Part::Lfe {
                 source_channel: channel,
@@ -1897,7 +1935,9 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
                     ),
                 ));
             }
-            hz_programme::Part::Object { channel, keyframes } => Part::Object {
+            hz_programme::Part::Object {
+                channel, keyframes, ..
+            } => Part::Object {
                 source_channel: channel,
                 keyframes,
                 bed: None,
@@ -1924,7 +1964,21 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
     while !folding && parts.len() < MIN_ELEMENTS {
         parts.push(Part::Absent);
     }
-    Ok(parts)
+    slides.resize(parts.len(), false);
+    Ok((parts, slides))
+}
+
+/// The objects that slide, in short ramps: a block is folded where its objects are
+/// as it ends, and a payload can say no longer ramp than [`cadence::LONGEST`].
+/// Once there they ask for no time, or every later jump of another object would
+/// take as long as the last of their ramps.
+fn in_steps(parts: &mut [Part], slides: &[bool], frames: u64) {
+    for (part, _) in parts.iter_mut().zip(slides).filter(|(_, slides)| **slides) {
+        if let Part::Object { keyframes, .. } = part {
+            let short = cadence::short_ramps(keyframes, cadence::SPAN, frames);
+            *keyframes = cadence::settled(&short, frames);
+        }
+    }
 }
 
 /// Every object's path redrawn as the movement behind it — see
@@ -2344,10 +2398,13 @@ fn fold_span(
         let signal = &mut fold.mixer.signals[object];
         signal.clear();
         signal.reserve(frames);
+        let mut gain = fold.gains.of(*part_index, fold.at);
         for sample in 0..frames {
             let value = f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE;
-            signal.push(value as f32);
+            let gain = gain.as_mut().map_or(1.0, |gain| gain(sample));
+            signal.push((value * gain) as f32);
         }
+        let level = gain.map_or(state.gain, |_| 1.0);
         // The energy is not computed here: it is what the clustering is
         // steered by, and two places computing it is two answers. Averaged
         // over a block rather than over forty samples, which is the difference
@@ -2356,7 +2413,7 @@ fn fold_span(
         fold.mixer.scene.push(
             &SceneSource {
                 position: state.position,
-                gain: state.gain,
+                gain: level,
                 size: state.spread,
                 importance: state.importance,
                 pinned: bed.filter(|_| pin_beds),
@@ -2364,9 +2421,10 @@ fn fold_span(
             },
             signal.iter().map(|sample| f64::from(*sample)),
         );
-        fold.mixer.gains.push(state.gain);
+        fold.mixer.gains.push(level);
         object += 1;
     }
+    fold.at += frames as u64;
     fold.mixer.signals.truncate(object);
     // Weighed against each other, now that every object is in — which is a
     // step only the perceptual rule has anything to do in.
@@ -3199,6 +3257,8 @@ mod tests {
                 floor: hz_cluster::floor::Floor::relative_only(),
                 ..Mixer::new(48_000.0, Weighing::Flat, -31.0, false, width).expect("a mixer")
             },
+            gains: Gains::default(),
+            at: 0,
             // Every bit the mix made: a test about what the arithmetic does
             // should not be reading the fold's rounding noise.
             quantiser: Quantiser::new(FULL_SCALE, fold_step(24)),
@@ -5128,6 +5188,46 @@ mod tests {
         // The field is eleven bits; a longer ramp is stated as the longest it
         // can say rather than wrapping to a jump.
         assert_eq!(ramp_of(&live([9000, 0]), &parts), Ramp::Samples(2047));
+    }
+
+    /// An object that has slid to its place asks for no time: what another does
+    /// later is not slowed down by it. While it moves, it does.
+    #[test]
+    fn a_slide_that_is_over_slows_no_later_jump() {
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let object = |keyframes| Part::Object {
+            source_channel: 0,
+            keyframes,
+            bed: None,
+        };
+        let mut parts = vec![
+            object(vec![update(0, -1.0, 0), update(4800, 1.0, 1920)]),
+            object(vec![update(0, 0.0, 0), update(20_000, 1.0, 0)]),
+        ];
+        in_steps(&mut parts, &[true, false], 48_000);
+        let mut live: Vec<Live> = (0..parts.len())
+            .map(|part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            })
+            .collect();
+        let mut ramp_at = |at| {
+            advance(&mut live, &parts, at);
+            (ramp_of(&live, &parts), live[0].state.position[0])
+        };
+        assert_eq!(ramp_at(4799), (Ramp::None, -1.0));
+        let (ramp, x) = ramp_at(5119);
+        assert_eq!(ramp, Ramp::Samples(320));
+        assert!((x - (-1.0 + 2.0 * 320.0 / 1920.0)).abs() < 1e-12);
+        assert_eq!(ramp_at(6719).0, Ramp::Samples(320));
+        assert_eq!(ramp_at(6720), (Ramp::None, 1.0));
+        assert_eq!(ramp_at(20_000), (Ramp::None, 1.0));
     }
 
     #[test]

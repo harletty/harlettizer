@@ -183,7 +183,9 @@ ear-render -s 0+5+0 out_adm.wav rendered.wav   # renders ours
 ## When an object sounds, and how it moves
 
 The blocks of an `audioObject` count from its `start` (BS.2076-2 § 5.4.1,
-BS.2127-0 § 6.5). What its tracks hold before that, or from the end of its
+BS.2127-0 § 6.5). Those times are added up as they are written and rounded to a
+sample once: 1001/30000 s after 1001/30000 s is sample 3203, and not twice 1602.
+What its tracks hold before that, or from the end of its
 `duration` on, is silence, to the sample: for every encoder and for `convert`,
 and for a bed as for an object. One that states neither sounds all through. A
 track of objects that sound at different times is refused: a stream has one
@@ -197,10 +199,16 @@ A block without `jumpPosition`, or with it 0, is moved to all through its
 `duration`; with it 1 the object is there at once, or after `interpolationLength`
 (BS.2076-2 § 10.3). The first block of a channel has nothing to move from, and
 neither has one that starts after a gap: the object is there at once (BS.2127-0 §
-7.2). An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
-block that says again where the object already is moves nothing. A TrueHD stream
-states one ramp of at most 2047 samples for all of its objects, so without
-`--curves` `encode` reaches the end of a longer move early.
+7.2). A gap is one of a sample or more, beyond what the digits of the two times can
+have lost: up to 10 µs each for decimals of five, nothing for a fraction. An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
+block that says again where the object already is moves nothing.
+
+What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
+that moves all through a block, or for more than 2047 samples, where it is as each
+block of the mix ends, and its fade on its samples. A TrueHD stream states one ramp
+of at most 2047 samples for all of its objects, so `encode` states such a move in
+steps of 1280 samples or less. An object that jumps while another is on such a step
+takes as long; one that jumps later does not.
 
 BS.2076 has every block of an object give a position. One that does not can still
 have a gain before the first that does, in a master set or in an ADM file: it is

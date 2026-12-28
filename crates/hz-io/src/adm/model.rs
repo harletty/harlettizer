@@ -148,13 +148,6 @@ pub struct AudioObject {
     pub track_uid_refs: Vec<String>,
 }
 
-impl AudioObject {
-    /// The sample it starts at, from which its blocks count.
-    pub fn first_sample(&self, sample_rate: u32) -> u64 {
-        self.start.map_or(0, |start| start.to_samples(sample_rate))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioPackFormat {
     pub id: String,
@@ -199,7 +192,8 @@ impl AudioChannelFormat {
     }
 
     /// The blocks that place an object, in the order of their times, and where:
-    /// what the encoders and a conversion to a master set both take of them.
+    /// what the encoders and a conversion to a master set both take of them. Their
+    /// times count from `start`, that of the `audioObject`.
     ///
     /// # Before the first position
     ///
@@ -212,8 +206,9 @@ impl AudioChannelFormat {
     ///
     /// A block without a position after that is left out: the one before it
     /// stays in force.
-    pub fn placed(&self, sample_rate: u32) -> Vec<Placed<'_>> {
+    pub fn placed(&self, start: Option<Time>, sample_rate: u32) -> Vec<Placed<'_>> {
         let blocks = self.in_order(sample_rate);
+        let clock = Clock { start, sample_rate };
         let first = blocks
             .iter()
             .enumerate()
@@ -238,10 +233,11 @@ impl AudioChannelFormat {
             // object is still says that there is none.
             let touches = index
                 .checked_sub(1)
-                .is_some_and(|before| !block.starts_after_a_gap(blocks[before], sample_rate));
-            let ramp = block.ramp(position, out.last().filter(|_| touches), sample_rate);
+                .is_some_and(|before| !clock.gap(blocks[before], block));
+            let ramp = block.ramp(position, out.last().filter(|_| touches), clock);
             out.push(Placed {
                 block,
+                start: clock.sample([block.rtime]),
                 position,
                 ramp,
             });
@@ -254,11 +250,55 @@ impl AudioChannelFormat {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placed<'a> {
     pub block: &'a AudioBlockFormat,
+    /// The sample of the programme it starts at.
+    pub start: u64,
     /// The block's own, or for one that has none the first the object is given.
     pub position: Position,
     /// How many samples it takes to get there, from the block's start; 0 where
     /// it is there at once.
     pub ramp: u32,
+}
+
+impl Placed<'_> {
+    /// Whether the object moves there all through the block, which only a
+    /// description says: a master set says how long it takes.
+    pub fn slides(&self) -> bool {
+        self.ramp > 0 && !self.block.jump_position.is_some_and(|jump| jump.flag)
+    }
+}
+
+/// Where the times of an object's blocks are in the programme: a time and those
+/// it counts from are added up and then rounded to a sample.
+#[derive(Clone, Copy)]
+struct Clock {
+    /// Of the `audioObject`.
+    start: Option<Time>,
+    sample_rate: u32,
+}
+
+impl Clock {
+    fn sample<const N: usize>(&self, times: [Option<Time>; N]) -> u64 {
+        Time::sum_to_samples(
+            self.start.into_iter().chain(times.into_iter().flatten()),
+            self.sample_rate,
+        )
+    }
+
+    /// Whether `before` ends before `block` starts. One of no duration does not
+    /// end, and one whose times are cut short may end that much later.
+    fn gap(&self, before: &AudioBlockFormat, block: &AudioBlockFormat) -> bool {
+        before.duration.is_some() && {
+            let short = cut_short([before.rtime, before.duration]);
+            self.sample([before.rtime, before.duration, Some(short)]) < self.sample([block.rtime])
+        }
+    }
+}
+
+/// How much later these times can be, added up.
+fn cut_short(times: [Option<Time>; 2]) -> Time {
+    Time::Decimal {
+        nanos: times.into_iter().flatten().map(Time::cut_short).sum(),
+    }
 }
 
 /// One object update: where it is, how loud, and for how long.
@@ -292,18 +332,6 @@ impl AudioBlockFormat {
         self.rtime.map_or(0, |start| start.to_samples(sample_rate))
     }
 
-    /// Whether the block before this one ends before it starts. One of no
-    /// duration does not end. Two times cut to five digits of a second and
-    /// rounded to samples can leave that much between blocks that touch.
-    fn starts_after_a_gap(&self, before: &Self, sample_rate: u32) -> bool {
-        let rounding = 1 + u64::from(sample_rate.div_ceil(50_000));
-        before.duration.is_some_and(|duration| {
-            let end = before.start(sample_rate);
-            let end = end.saturating_add(duration.to_samples(sample_rate));
-            end.saturating_add(rounding) < self.start(sample_rate)
-        })
-    }
-
     /// How many samples an object takes to get where this block says, from the
     /// block's start; 0 where it is there at once. BS.2076-2 § 10.3: with
     /// `jumpPosition` set it jumps, or gets there over `interpolationLength`;
@@ -312,15 +340,12 @@ impl AudioBlockFormat {
     /// moving to where it has already got is no move. Left a ramp, a still object
     /// cut in blocks would lend its length to the others of a stream that states
     /// one for all.
-    fn ramp(&self, position: Position, previous: Option<&Placed>, sample_rate: u32) -> u32 {
-        let samples = |time: Option<Time>| {
-            time.map_or(0, |length| {
-                // One longer than this holds is as long as it holds.
-                u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
-            })
-        };
+    fn ramp(&self, position: Position, previous: Option<&Placed>, clock: Clock) -> u32 {
+        // One longer than this holds is as long as it holds.
+        let length = |samples: u64| u32::try_from(samples).unwrap_or(u32::MAX);
         if let Some(jump) = self.jump_position.filter(|jump| jump.flag) {
-            return samples(jump.interpolation_length);
+            let taken = jump.interpolation_length;
+            return length(taken.map_or(0, |taken| taken.to_samples(clock.sample_rate)));
         }
         let Some(&Placed {
             block: previous,
@@ -334,17 +359,18 @@ impl AudioBlockFormat {
             Some(jump) => jump.interpolation_length,
             None => previous.duration,
         };
-        // A sample over is the two times rounded each on its own: 1602 after
-        // 1602 is a block that starts at 3203, at 1001/30000 s each.
-        let arrived = previous
-            .start(sample_rate)
-            .saturating_add(u64::from(samples(taken)))
-            <= self.start(sample_rate).saturating_add(1);
+        let start = clock.sample([self.rtime]);
+        // A sample over is times rounded to samples as they were written: 1602
+        // and 1602 before a block that starts at 3203, at 1001/30000 s each.
+        // Those of five digits can be rounded up by more.
+        let up = Some(cut_short([previous.rtime, taken]));
+        let arrived = clock.sample([previous.rtime, taken])
+            <= clock.sample([self.rtime, up]).saturating_add(1);
         let state = |b: &Self| (b.gain.unwrap_or(1.0), b.width.unwrap_or(0.0));
         if arrived && from == position && state(previous) == state(self) {
             0
         } else {
-            samples(self.duration)
+            length(clock.sample([self.rtime, self.duration]) - start)
         }
     }
 }

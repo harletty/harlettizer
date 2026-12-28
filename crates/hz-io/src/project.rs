@@ -755,7 +755,7 @@ pub fn to_master(
                 // Its blocks count from there. A track that objects share at
                 // different times is refused where its audio is opened.
                 let object = adm.objects_of_track(uid).next();
-                let from = object.map_or(0, |object| object.first_sample(sample_rate));
+                let from = object.and_then(|object| object.start);
                 events.extend(object_events(
                     id,
                     channel_format,
@@ -823,19 +823,19 @@ pub fn to_master(
     })
 }
 
-/// The blocks of one object as the updates of a master, `from` the sample its
-/// `audioObject` starts at.
+/// The blocks of one object as the updates of a master, `from` where its
+/// `audioObject` starts.
 fn object_events(
     id: u32,
     channel_format: &AudioChannelFormat,
-    from: u64,
+    from: Option<Time>,
     sample_rate: u32,
     notes: &mut Vec<String>,
 ) -> Vec<Event> {
     let mut out = Vec::with_capacity(channel_format.blocks.len());
     let mut polar_reported = false;
 
-    let blocks = channel_format.placed(sample_rate);
+    let blocks = channel_format.placed(from, sample_rate);
     // The encoders pass over these too. An event without a position would keep
     // the one before it, and undo its gain.
     let unplaced = channel_format.blocks.len() - blocks.len();
@@ -867,7 +867,7 @@ fn object_events(
 
         out.push(Event {
             id: Some(id),
-            sample_pos: Some(from.saturating_add(block.start(sample_rate))),
+            sample_pos: Some(placed.start),
             active: Some(true),
             pos: Some(position),
             // All of these on every event, what a block leaves out as what it
@@ -1219,7 +1219,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let events = object_events(10, &channel_format, 0, 48_000, &mut Vec::new());
+        let events = object_events(10, &channel_format, None, 48_000, &mut Vec::new());
         assert_eq!(events[0].ramp_length, Some(u32::MAX));
     }
 
@@ -1371,6 +1371,7 @@ mod tests {
             ..AudioBlockFormat::default()
         };
         let said = |blocks: Vec<AudioBlockFormat>, from: u64| -> Vec<_> {
+            let from = Time::at_sample(from, 48_000);
             let channel_format = AudioChannelFormat {
                 id: "AC_00031001".into(),
                 name: "one object".into(),
@@ -1378,7 +1379,7 @@ mod tests {
                 frequency: Default::default(),
                 blocks,
             };
-            let events = object_events(10, &channel_format, from, 48_000, &mut Vec::new());
+            let events = object_events(10, &channel_format, Some(from), 48_000, &mut Vec::new());
             let events = events.iter();
             events
                 .map(|e| (e.sample_pos.unwrap(), e.ramp_length.unwrap()))

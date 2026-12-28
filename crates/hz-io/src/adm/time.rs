@@ -102,6 +102,45 @@ impl Time {
         }
     }
 
+    /// The sample that times one after the other come to, rounded once: each
+    /// rounded on its own, two of them can be a sample out.
+    pub fn sum_to_samples(times: impl IntoIterator<Item = Self>, sample_rate: u32) -> u64 {
+        let rate = u128::from(sample_rate);
+        // Whole samples, and what is over in parts of 2⁶⁴: up to the next part,
+        // so that a half is no less than one.
+        let (mut whole, mut parts) = (0u128, 0u128);
+        for time in times {
+            let (seconds, numerator, denominator) = match time {
+                Self::Fractional {
+                    whole_seconds,
+                    numerator,
+                    denominator,
+                } => (whole_seconds, numerator, denominator),
+                Self::Decimal { nanos } => (0, nanos, NANOS_PER_SECOND),
+            };
+            whole += u128::from(seconds) * rate;
+            if denominator > 0 {
+                let (samples, denominator) =
+                    (u128::from(numerator) * rate, u128::from(denominator));
+                whole += samples / denominator;
+                parts += ((samples % denominator) << 64).div_ceil(denominator);
+            }
+        }
+        narrow(whole + ((parts + (1 << 63)) >> 64))
+    }
+
+    /// How many nanoseconds this can be short of the time it stands for, not
+    /// quite: a decimal is cut where its digits end, and documents habitually
+    /// have five. A fraction is what it says, and so is 0.
+    pub fn cut_short(self) -> u64 {
+        const LAST_OF_FIVE: u64 = 10_000;
+        match self {
+            Self::Decimal { nanos: 0 } | Self::Fractional { .. } => 0,
+            Self::Decimal { nanos } if nanos % LAST_OF_FIVE == 0 => LAST_OF_FIVE,
+            Self::Decimal { .. } => 1,
+        }
+    }
+
     /// This time in the decimal form, which is what gets written.
     ///
     /// Nanoseconds, so the result names the same sample it went in as.
@@ -241,6 +280,47 @@ mod tests {
 
     /// A time that is not all of the form it seems to be in is none, whichever
     /// part of it is not.
+    /// 1001/30000 s is 1601.6 samples: two of them are 3203.2, and not twice 1602.
+    #[test]
+    fn times_are_added_before_they_are_rounded() {
+        let film = Time::Fractional {
+            whole_seconds: 0,
+            numerator: 1001,
+            denominator: 30_000,
+        };
+        let sum = |times: &[Time], rate| Time::sum_to_samples(times.iter().copied(), rate);
+        assert_eq!(sum(&[film], 48_000), 1602);
+        assert_eq!(sum(&[film; 2], 48_000), 3203);
+        assert_eq!(sum(&[film; 3], 48_000), 4805);
+        assert_eq!(
+            sum(&[film, Time::Decimal { nanos: 33_366_667 }], 48_000),
+            3203
+        );
+        assert_eq!(sum(&[], 48_000), 0);
+        // One is where it is on its own, halves up, and the last there is.
+        let third = |numerator, denominator| Time::Fractional {
+            whole_seconds: 2,
+            numerator,
+            denominator,
+        };
+        for rate in [44_100, 48_000, 192_000] {
+            for time in [
+                film,
+                third(1, 3),
+                third(1, 2 * u64::from(rate)),
+                third(u64::MAX, u64::MAX - 1),
+                third(1, 0),
+                Time::Decimal { nanos: 11_337_868 },
+                Time::at_sample(u64::MAX, rate),
+            ] {
+                assert_eq!(sum(&[time], rate), time.to_samples(rate), "{time:?}");
+            }
+        }
+        // Two halves of a sample are one.
+        assert_eq!(sum(&[third(1, 96_000); 2], 48_000), 4 * 48_000 + 1);
+        assert_eq!(sum(&[Time::at_sample(u64::MAX, 1); 3], 192_000), u64::MAX);
+    }
+
     #[test]
     fn a_time_with_anything_else_in_it_is_refused() {
         for text in [

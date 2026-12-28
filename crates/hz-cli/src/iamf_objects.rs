@@ -66,7 +66,7 @@ use hz_programme::fold::{Folder, Member, Mix, Reader};
 use hz_programme::follow::Following;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
-use hz_programme::path::Path;
+use hz_programme::path::{Gains, Path};
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
@@ -673,7 +673,10 @@ fn run_plain(
             carried.push(Carried::still(bed_width + carried.len(), channel, position));
         }
         for &index in &carried_objects {
-            let Part::Object { channel, keyframes } = &parts[index] else {
+            let Part::Object {
+                channel, keyframes, ..
+            } = &parts[index]
+            else {
                 unreachable!("an object")
             };
             carried.push(Carried::moving(
@@ -734,9 +737,9 @@ fn run_plain(
                 _ => unreachable!("only bed channels are left over"),
             })
             .chain(carried_objects.iter().map(|&index| match &parts[index] {
-                Part::Object { channel, keyframes } => {
-                    (*channel, Member::Moving(Path::new(keyframes), 0))
-                }
+                Part::Object {
+                    channel, keyframes, ..
+                } => (*channel, Member::Moving(Path::new(keyframes), 0)),
                 _ => unreachable!("an object"),
             }))
             .collect();
@@ -941,7 +944,12 @@ fn run_overlay(
                     *position,
                 ));
             }
-            (Part::Object { channel, keyframes }, None) => {
+            (
+                Part::Object {
+                    channel, keyframes, ..
+                },
+                None,
+            ) => {
                 to_channel.push(bed_width + carried.len());
                 carried.push(Carried::moving(
                     bed_width + carried.len(),
@@ -972,7 +980,10 @@ fn run_overlay(
         options.spare,
     );
     for &index in &slots {
-        let Part::Object { channel, keyframes } = &parts[kept + index] else {
+        let Part::Object {
+            channel, keyframes, ..
+        } = &parts[kept + index]
+        else {
             unreachable!("a source is an object")
         };
         to_channel.push(bed_width + carried.len());
@@ -1058,10 +1069,25 @@ fn run_overlay(
 
     // The paths are taken from the updates as they are; what is left to do
     // with them is to place an element by the one in force at a block's end,
-    // which with `--curves` is where the element then is, whoever drew it.
+    // which with `--curves`, or for an object that slides, is where the
+    // element then is, whoever drew it.
     let mut parts = parts;
-    for part in parts.iter_mut().filter(|_| config.curves) {
-        if let Part::Object { keyframes, .. } = part {
+    let sliding = parts.iter().enumerate().map(|(index, part)| match part {
+        // The kept elements have theirs in `gains`.
+        Part::Object {
+            keyframes,
+            slides: true,
+            ..
+        } if index >= kept => Some(Path::new(keyframes)),
+        _ => None,
+    });
+    let sliding = Gains::new(sliding);
+    for part in &mut parts {
+        if let Part::Object {
+            keyframes, slides, ..
+        } = part
+            && (config.curves || *slides)
+        {
             *keyframes = short_ramps(keyframes, SPAN, source.frames());
         }
     }
@@ -1077,6 +1103,7 @@ fn run_overlay(
         overlaid,
         parts,
         gains,
+        sliding,
         to_channel,
         first,
         block,
@@ -1157,7 +1184,10 @@ impl Voices {
             .iter()
             .enumerate()
             .map(|(index, &part)| {
-                let Part::Object { channel, keyframes } = &parts[part] else {
+                let Part::Object {
+                    channel, keyframes, ..
+                } = &parts[part]
+                else {
                     unreachable!("a voice is an object")
                 };
                 if restate[part] {
@@ -1535,6 +1565,9 @@ struct Overlay {
     /// for a bed channel, which carries none — over the kept elements and
     /// then the spare slots.
     gains: Vec<Option<(Path, usize)>>,
+    /// The gains of the sources that slide, on their samples as they are mixed:
+    /// the others are as loud all through a block as at its end.
+    sliding: Gains,
     /// Each element's channel in a pushed frame.
     to_channel: Vec<usize>,
     /// One when the first element is the LFE.
@@ -1618,14 +1651,16 @@ impl Overlay {
             let channel = self.parts[part_index].channel();
             let signal = &mut self.mixer.signals[object];
             signal.clear();
-            signal.extend(
-                (0..frames)
-                    .map(|n| (f64::from(self.raw[n * stride + channel]) * scale.input) as f32),
-            );
+            let mut gain = self.sliding.of(part_index, at);
+            signal.extend((0..frames).map(|n| {
+                let gain = gain.as_mut().map_or(1.0, |gain| gain(n));
+                (f64::from(self.raw[n * stride + channel]) * scale.input * gain) as f32
+            }));
+            let level = gain.map_or(state.gain, |_| 1.0);
             self.mixer.scene.push(
                 &SceneSource {
                     position: state.position,
-                    gain: state.gain,
+                    gain: level,
                     size: state.spread,
                     importance: state.importance,
                     pinned: None,
@@ -1633,7 +1668,7 @@ impl Overlay {
                 },
                 signal.iter().map(|sample| f64::from(*sample)),
             );
-            self.mixer.gains.push(state.gain);
+            self.mixer.gains.push(level);
             if part_index < kept
                 && let Some((gain_path, hint)) = &mut self.gains[part_index]
             {
@@ -3497,6 +3532,7 @@ mod tests {
         Part::Object {
             channel,
             keyframes: vec![keyframe(0, 0.0, 1.0, 0)],
+            slides: false,
         }
     }
 
@@ -3569,6 +3605,7 @@ mod tests {
                     ..Keyframe::default()
                 })
                 .collect(),
+            slides: false,
         }
     }
 
