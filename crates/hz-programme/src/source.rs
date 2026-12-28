@@ -102,7 +102,9 @@ impl Source {
                 described: Described {
                     chna: projected.chna,
                     adm: projected.adm,
-                    sample_rate: events.sample_rate.unwrap_or(48_000),
+                    // The projection's times are at the audio's rate, whatever
+                    // the metadata declares.
+                    sample_rate: format.sample_rate_hz(),
                 },
                 format,
                 files,
@@ -115,8 +117,10 @@ impl Source {
                 ));
             }
             let reader = WavReader::open(path)?;
+            reader.check_whole()?;
             let description = bw64::read(path, &reader)?
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
+            description.adm().check_speaker_gains(path)?;
             let format = reader.format().pcm;
             Ok(Self {
                 reader: Box::new(reader),
@@ -434,6 +438,47 @@ mod tests {
             }),
             importance,
             ..AudioBlockFormat::default()
+        }
+    }
+
+    /// An update is at its sample of the audio, whatever rate the metadata
+    /// declares, or none.
+    #[test]
+    fn a_master_moves_at_the_rate_of_its_audio() {
+        use hz_io::container::caf::CafWriter;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-fixtures/hz-programme/source-rate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("t.atmos");
+        std::fs::write(
+            &config,
+            "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
+             metadata: t.atmos.metadata\n    audio: t.atmos.audio\n    offset: 0.0\n    \
+             bedInstances: []\n    objects:\n      - ID: 10\n",
+        )
+        .unwrap();
+        for rate in [48_000, 44_100] {
+            let layout = PcmFormat::master(f64::from(rate), 1);
+            let mut audio = CafWriter::create(&dir.join("t.atmos.audio"), layout).unwrap();
+            audio.write_frames(&[0; 4800]).unwrap();
+            audio.finish().unwrap();
+            for head in ["", "sampleRate: 48000\n", "sampleRate: 96000\n"] {
+                let events = format!(
+                    "{head}events:\n  - ID: 10\n    samplePos: 0\n    active: true\n    \
+                     pos: [0, 1, 0]\n    rampLength: 0\n  - ID: 10\n    samplePos: 1920\n    \
+                     active: true\n    pos: [1, 1, 0]\n    rampLength: 640\n"
+                );
+                std::fs::write(dir.join("t.atmos.metadata"), events).unwrap();
+                let source = Source::open(&config, None).unwrap();
+                let described = source.adm();
+                let tracks = tracks(&config, described, 1).unwrap();
+                let moves: Vec<_> = keyframes_of(tracks[0].format, described.sample_rate)
+                    .iter()
+                    .map(|keyframe| (keyframe.sample_pos, keyframe.ramp_samples))
+                    .collect();
+                assert_eq!(moves, [(0, 0), (1920, 640)], "{rate}, {head}");
+            }
         }
     }
 

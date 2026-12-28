@@ -151,10 +151,19 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     let mut reader = WavReader::open(input)?;
     let mut description = bw64::read(input, &reader)?
         .ok_or_else(|| Error::malformed(input, "no ADM: this is a plain WAV"))?;
+    // Before any of the three files is written.
+    reader.check_whole()?;
 
-    if !description.parsed.ignored.is_empty() {
+    let ignored = &description.parsed.ignored;
+    if !ignored.elements.is_empty() {
         eprintln!("note: elements this converter does not model, and did not carry:");
-        for (name, count) in &description.parsed.ignored.elements {
+        for (name, count) in &ignored.elements {
+            eprintln!("        {name} ×{count}");
+        }
+    }
+    if !ignored.unreadable.is_empty() {
+        eprintln!("note: values that cannot be read, and that change nothing here:");
+        for (name, count) in &ignored.unreadable {
             eprintln!("        {name} ×{count}");
         }
     }

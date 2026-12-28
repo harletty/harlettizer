@@ -95,6 +95,61 @@ redefines it is asking the renderer to choose. The renderer said so:
 common-definition element"*. Minted identifiers now start above the reserved
 range.
 
+## What a block states
+
+A `gain` is a linear factor, or decibels with `gainUnit="dB"`, where `-inf` is
+silence. A Cartesian position may leave out Z, which is then 0, and a polar one
+its distance, which is then 1.
+
+What cannot be read of a description is refused where it would change what is
+heard, or where, without a word. That is done as the file is read, by every
+command, for:
+
+- a linear gain below 0, which would turn the sound over and which a master, in
+  decibels, cannot state;
+- a gain, a coordinate or a `width` that is not a finite number, and an
+  `importance` that is not a whole one, even where a later one replaces it; and a
+  `gainUnit` other than those two;
+- a flag, `jumpPosition` or `cartesian`, that is not 0, 1, `true` or `false`, the
+  two words in capitals or not;
+- a time of an object or a block, or an `interpolationLength`, that is not all of
+  the form it is in, such as one over a denominator of 0;
+- a position with neither X and Y nor azimuth and elevation, which would otherwise
+  leave its object silent, or of a coordinate that is none of the six;
+- a type of audio of a channel that is none;
+- any of these, a `speakerLabel`, or a reference on the way from a track to its
+  channel, that is there and is empty, or holds other elements;
+- a description that ends before its elements do.
+
+What nothing is made of is no reason to refuse a file. It is left out if it cannot
+be read, and `convert` and `cargo xtask adm` say so: the `height`, `depth` and
+`diffuse` of a block, the band limits of a channel, the `sampleRate` and
+`bitDepth` of a track, for which the audio is gone by, the times of a programme,
+the type of a pack, and the references that only group.
+
+The bounds of a speaker's position, `bound="min"` and `bound="max"`, are not
+modelled, and are told from the position itself.
+
+A bed channel of a master set needs a name, which need not be one that is known.
+The events of the set are held to the same as they are read: three coordinates to
+a position, and finite numbers, where a `gain` of `-inf` is silence. A
+`sampleRate` of 0 is refused with them. Any other changes nothing: a sample of
+the metadata is one of the audio, at the audio's rate.
+
+Refused too is a file whose samples stop before the size it states, except by
+`cargo xtask adm`, which reads the description all the same and says that the
+file is cut short.
+
+A `gain` other than 1 on a `DirectSpeakers` block is refused by `convert` and the
+encoders: none of them puts a gain on a speaker feed, and one that the
+description turns down would come out whole. So is one that names no speaker.
+
+A block starts afresh, and says nothing of a value it leaves out. A master's
+events carry on from one another, so `convert` states all of them on each.
+
+A block of an object that gives no position is passed over, by the encoders and by
+`convert`, which says how many it left out. The block before it stays in force.
+
 ## Polar positions convert now
 
 BS.2127-0 §10, in `hz-core::coords`. It looks like a spherical-to-rectangular

@@ -93,6 +93,7 @@ fn rewrite_caf(path: &Path, copy: &Path) -> Result<()> {
 
 fn rewrite_wav(path: &Path, copy: &Path) -> Result<()> {
     let mut reader = WavReader::open(path)?;
+    reader.check_whole()?;
     let kind = reader.kind();
     let format = *reader.format();
     let layout = reader.layout().to_vec();

@@ -50,6 +50,7 @@ impl MonoSet {
         for n in 0..channels {
             let path = Self::path(prefix, n);
             let reader = WavReader::open(&path)?;
+            reader.check_whole()?;
             let pcm = reader.format().pcm;
             if pcm.channels != 1 {
                 return Err(Error::malformed(

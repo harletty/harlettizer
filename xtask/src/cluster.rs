@@ -20,14 +20,15 @@
 //! by the rule it was steered by and by the other one — and both are printed.
 //! What the rule gains is what moves on the *other* ruler.
 
+use crate::curves::objects_of;
 use hz_cluster::floor::Floor;
 use hz_cluster::scene::{Loudness, Masker, Perception, Scene, Source};
 use hz_cluster::smooth::{Rule, Smoother, Smoothing};
 use hz_cluster::{Clusterer, Clustering, Object, Weighting, metric};
 use hz_core::{Error, Result};
 use hz_io::container::caf::CafReader;
-use hz_io::master::{Event, MasterSet, screen_codes};
-use hz_render::Mode;
+use hz_io::master::MasterSet;
+use hz_render::{Keyframe, Mode};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -165,7 +166,7 @@ fn describe(loudness: Loudness) -> String {
 /// hear. See `hz_cluster::metric::delivery`.
 pub fn run(options: Options) -> Result<()> {
     let master = MasterSet::open(&options.input)?;
-    let events = master.read_events(0)?;
+    let (_, updates) = objects_of(&options.input)?;
     let programme = &master.config.presentations[0];
     let ids: Vec<u32> = programme.objects.iter().map(|object| object.id).collect();
     let pin_beds = match options.beds.as_str() {
@@ -240,11 +241,12 @@ pub fn run(options: Options) -> Result<()> {
              not decode"
         );
     }
-    let sample_rate = events.sample_rate.unwrap_or(audio.rate);
+    let sample_rate = audio.rate;
     let step = options
         .block
         .filter(|block| *block > 0)
-        .unwrap_or_else(|| u64::from(sample_rate / options.rate.max(1)));
+        // No less than a sample, of audio that has fewer than so many blocks.
+        .unwrap_or_else(|| u64::from(sample_rate / options.rate.max(1)).max(1));
 
     println!("{}", options.input.display());
     println!(
@@ -386,8 +388,7 @@ pub fn run(options: Options) -> Result<()> {
     // them.
     let first_object = audio.channels - ids.len();
 
-    let mut state: Vec<Track> = ids.iter().map(|id| Track::new(*id)).collect();
-    let mut next_event = 0usize;
+    let mut state: Vec<Track> = updates.into_iter().map(Track::new).collect();
     // The last block's answer, and what each of its elements carried.
     let mut previous: Option<(Clustering, Vec<f64>)> = None;
 
@@ -585,18 +586,8 @@ pub fn run(options: Options) -> Result<()> {
         // land a few samples in was folded with every object at the default
         // centre, and the warm start then carried a different numbering
         // through the whole programme. See `docs/clustering.md`.
-        while next_event < events.events.len() {
-            let event = &events.events[next_event];
-            if event.sample_pos.unwrap_or(0) > at + step {
-                break;
-            }
-            if let Some(track) = event
-                .id
-                .and_then(|id| state.iter_mut().find(|track| track.id == id))
-            {
-                track.apply(event);
-            }
-            next_event += 1;
+        for track in &mut state {
+            track.advance(at.saturating_add(step));
         }
 
         // The bed first, pinned, then the objects — the same order the encoder
@@ -1089,88 +1080,56 @@ fn build(
     }
     for (index, track) in state.iter().enumerate() {
         scene.push(
-            &Source {
-                position: track.position,
-                gain: track.gain,
-                size: track.size,
-                importance: track.importance,
-                pinned: None,
-                mode: track.mode,
-            },
+            &track.source(),
             audio.samples_of(first_object + index, at, step),
         );
     }
 }
 
-/// One object's state, walked forward through the delta stream.
+/// One object, walked forward through its updates as the encoders have them.
+#[derive(Clone)]
 pub(crate) struct Track {
-    pub(crate) id: u32,
-    pub(crate) position: [f64; 3],
-    pub(crate) gain: f64,
-    pub(crate) size: f64,
-    /// What the master says this object is worth, 0 to 1. Absent means one:
-    /// an object a mix says nothing about is an object that matters.
-    pub(crate) importance: f64,
-    /// How the master says it is to be rendered, in the payload's codes, and
-    /// the two screen factors it is made from.
-    pub(crate) mode: Mode,
-    screen_factor: f64,
-    depth_factor: f64,
+    keyframes: Vec<Keyframe>,
+    next: usize,
+    state: Keyframe,
 }
 
 impl Track {
-    pub(crate) fn new(id: u32) -> Self {
+    /// Where and as loud as its first update says until that comes, and silent
+    /// if there is none: what [`hz_programme::follow`] and the paths of
+    /// [`hz_programme::path`] make of it.
+    pub(crate) fn new(mut keyframes: Vec<Keyframe>) -> Self {
+        keyframes.sort_by_key(|keyframe| keyframe.sample_pos);
+        let nowhere = Keyframe {
+            gain: 0.0,
+            ..Keyframe::default()
+        };
         Self {
-            id,
-            position: [0.0, 1.0, 0.0],
-            gain: 1.0,
-            size: 0.0,
-            importance: 1.0,
-            mode: Mode::default(),
-            screen_factor: 0.0,
-            depth_factor: 0.25,
+            state: keyframes.first().copied().unwrap_or(nowhere),
+            keyframes,
+            next: 0,
         }
     }
 
-    /// An entry states what changed; what it omits stays in force.
-    pub(crate) fn apply(&mut self, event: &Event) {
-        if let Some(position) = &event.pos
-            && position.len() == 3
-        {
-            self.position = [position[0].0, position[1].0, position[2].0];
+    /// To its last update up to sample `at`, that one included.
+    pub(crate) fn advance(&mut self, at: u64) {
+        while let Some(keyframe) = self.keyframes.get(self.next) {
+            if keyframe.sample_pos > at {
+                break;
+            }
+            self.state = *keyframe;
+            self.next += 1;
         }
-        if let Some(gain) = &event.gain {
-            // Decibels, and `-inf` for silence.
-            self.gain = if gain.0.is_finite() {
-                10f64.powf(gain.0 / 20.0)
-            } else {
-                0.0
-            };
-        }
-        if let Some(size) = &event.size {
-            self.size = size.0;
-        }
-        if let Some(importance) = &event.importance {
-            self.importance = importance.0.clamp(0.0, 1.0);
-        }
-        if let Some(snap) = event.snap {
-            self.mode.snap = snap;
-        }
-        if let Some(elevation) = event.elevation {
-            self.mode.elevation = elevation;
-        }
-        if let Some(zones) = event.zones {
-            self.mode.zones = zones.code();
-        }
-        if let Some(factor) = &event.screen_factor {
-            self.screen_factor = factor.0;
-        }
-        if let Some(factor) = &event.depth_factor {
-            self.depth_factor = factor.0;
-        }
-        self.mode.screen = screen_codes(self.screen_factor, self.depth_factor);
-        if event.active == Some(false) {
-            self.gain = 0.0;
+    }
+
+    pub(crate) fn source(&self) -> Source {
+        Source {
+            position: self.state.position,
+            gain: self.state.gain,
+            size: self.state.spread,
+            importance: self.state.importance,
+            pinned: None,
+            mode: self.state.mode,
         }
     }
 }
@@ -1201,7 +1160,7 @@ impl Audio {
         frames: u64,
     ) -> impl Iterator<Item = f64> + '_ {
         let start = (at as usize * self.channels + channel).min(self.samples.len());
-        let end = ((at + frames) as usize * self.channels).min(self.samples.len());
+        let end = at.saturating_add(frames).min(self.frames) as usize * self.channels;
         self.samples[start..end]
             .iter()
             .step_by(self.channels)
@@ -1219,6 +1178,22 @@ pub(crate) fn programme_audio(master: &MasterSet, presentation: usize) -> Result
     let mut reader = CafReader::open(&path)?;
     let format = *reader.format();
     let channels = format.channels as usize;
+    let programme = &master.config.presentations[presentation];
+    let bed: usize = programme
+        .bed_instances
+        .iter()
+        .map(|instance| instance.channels.len())
+        .sum();
+    let objects = programme.objects.len();
+    if channels < bed + objects {
+        return Err(Error::malformed(
+            &path,
+            format!(
+                "{channels} channels, for the {bed} bed channels and {objects} objects of the \
+                 config"
+            ),
+        ));
+    }
     let mut samples = Vec::new();
     let mut block = vec![0i32; 8192 * channels];
     loop {
@@ -1248,4 +1223,152 @@ fn angle_between(a: [f64; 3], b: [f64; 3]) -> f64 {
         .clamp(-1.0, 1.0)
         .acos()
         .to_degrees()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use hz_programme::path::Path as Curve;
+
+    pub(crate) const FRAMES: u64 = 2048;
+    pub(crate) const STEP: u64 = 256;
+
+    /// The events of an object, and how loud it is in the first block and in the
+    /// last.
+    pub(crate) const CASES: [(&str, f64, f64); 6] = [
+        ("[]", 0.0, 0.0),
+        // Of an object with no place.
+        ("\n  - ID: 10\n    samplePos: 0\n    gain: 0", 0.0, 0.0),
+        // Late, and with a level that came before the place.
+        (
+            "\n  - ID: 10\n    samplePos: 1000\n    pos: [1, 1, 0]\n    gain: -20",
+            0.1,
+            0.1,
+        ),
+        (
+            "\n  - ID: 10\n    samplePos: 0\n    gain: 0\n  - ID: 10\n    samplePos: 1000\n    \
+             pos: [1, 1, 0]\n    gain: -inf",
+            0.0,
+            0.0,
+        ),
+        // Silent, and then not.
+        (
+            "\n  - ID: 10\n    samplePos: 0\n    pos: [1, 1, 0]\n    gain: -inf\n  - ID: 10\n    \
+             samplePos: 1000\n    gain: 0",
+            0.0,
+            1.0,
+        ),
+        (
+            "\n  - ID: 10\n    samplePos: 0\n    active: false\n    pos: [1, 1, 0]\n    gain: 0\n  \
+             - ID: 10\n    samplePos: 1000\n    active: true",
+            0.0,
+            1.0,
+        ),
+    ];
+
+    /// The updates of the one object of a master, from its files.
+    pub(crate) fn updates(name: &str, events: &str) -> Vec<Keyframe> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-fixtures/xtask")
+            .join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("t.atmos");
+        std::fs::write(
+            &config,
+            "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
+             metadata: t.atmos.metadata\n    audio: t.atmos.audio\n    offset: 0.0\n    \
+             bedInstances: []\n    objects:\n      - ID: 10\n",
+        )
+        .unwrap();
+        let text = format!("sampleRate: 48000\nevents: {events}\n");
+        std::fs::write(dir.join("t.atmos.metadata"), text).unwrap();
+        let (_, mut objects) = objects_of(&config).unwrap();
+        assert_eq!(objects.len(), 1);
+        objects.remove(0)
+    }
+
+    pub(crate) fn full_scale() -> Audio {
+        Audio {
+            samples: vec![1 << 22; FRAMES as usize],
+            channels: 1,
+            frames: FRAMES,
+            rate: 48_000,
+        }
+    }
+
+    /// No sample is too late to be said.
+    #[test]
+    fn an_update_at_the_last_sample_there_is_is_read() {
+        let last = u64::MAX;
+        let events =
+            format!("\n  - ID: 10\n    samplePos: {last}\n    pos: [1, 1, 0]\n    gain: 0");
+        let updates = updates("cluster-last", &events);
+        assert_eq!(updates[0].sample_pos, last);
+        let mut track = Track::new(updates);
+        track.advance(last);
+        assert_eq!(track.source().gain, 1.0);
+    }
+
+    /// A block longer than any audio is what audio there is.
+    #[test]
+    fn a_block_past_the_end_stops_at_the_end() {
+        let audio = full_scale();
+        assert_eq!(audio.samples_of(0, 8, u64::MAX).count() as u64, FRAMES - 8);
+        assert_eq!(audio.samples_of(0, FRAMES, 1).count(), 0);
+    }
+
+    /// Fewer channels than the config describes: whose each one is, nothing says.
+    #[test]
+    fn audio_with_a_channel_missing_is_refused() {
+        updates("cluster-missing", "[]");
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test-fixtures/xtask/cluster-missing/t.atmos");
+        let text = std::fs::read_to_string(&config).unwrap();
+        for (more, fine) in [("", true), ("      - ID: 11\n", false)] {
+            std::fs::write(&config, format!("{text}{more}")).unwrap();
+            let mut caf = b"caff\0\x01\0\0desc".to_vec();
+            caf.extend(32u64.to_be_bytes());
+            caf.extend(48_000f64.to_be_bytes());
+            caf.extend(b"lpcm");
+            for field in [0u32, 3, 1, 1, 24] {
+                caf.extend(field.to_be_bytes());
+            }
+            caf.extend(b"data");
+            caf.extend((4 + 3 * 8u64).to_be_bytes());
+            caf.extend([0; 4 + 3 * 8]);
+            std::fs::write(config.with_extension("atmos.audio"), caf).unwrap();
+            let read = programme_audio(&MasterSet::open(&config).unwrap(), 0);
+            match read {
+                Ok(audio) => assert!(fine && audio.frames == 8),
+                Err(said) => assert!(!fine && said.to_string().contains("2 objects"), "{said}"),
+            }
+        }
+    }
+
+    /// In the scene this folds, an object is heard where the encoders have it.
+    #[test]
+    fn an_object_starts_as_the_encoders_have_it() {
+        let audio = full_scale();
+        for (index, (events, first, last)) in CASES.into_iter().enumerate() {
+            let updates = updates(&format!("cluster-{index}"), events);
+            let curve = Curve::new(&updates);
+            let mut state = [Track::new(updates)];
+            for (at, gain) in [(0, first), (FRAMES - STEP, last)] {
+                state[0].advance(at + STEP);
+                let source = state[0].source();
+                assert!((source.gain - gain).abs() < 1e-12, "{events} at {at}");
+                let theirs = curve.segment(at, &mut 0).at(at);
+                assert_eq!(
+                    (source.position, source.gain),
+                    (theirs.position, theirs.gain)
+                );
+
+                let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
+                let beds = Placing { pin: true };
+                build(&mut scene, &[], beds, &state, &audio, 0, at, STEP);
+                let heard = scene.finish()[0].energy > 0.0;
+                assert_eq!(heard, gain > 0.0, "{events} at {at}");
+            }
+        }
+    }
 }

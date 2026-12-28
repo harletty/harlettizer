@@ -147,14 +147,22 @@ impl Time {
             return Err(bad("expected hh:mm:ss"));
         };
 
-        let hours: u64 = hours.trim().parse().map_err(|_| bad("hours"))?;
-        let minutes: u64 = minutes.trim().parse().map_err(|_| bad("minutes"))?;
+        // Digits and nothing else: a number parses with a sign too.
+        let whole = |text: &str, what: &str| -> Result<u64> {
+            let digits = text.bytes().all(|b| b.is_ascii_digit());
+            let value = text.parse().ok().filter(|_| digits);
+            value.ok_or_else(|| bad(what))
+        };
+
+        let hours = whole(hours.trim_start(), "hours")?;
+        let minutes = whole(minutes, "minutes")?;
+        let rest = rest.trim_end();
 
         let (seconds, fraction) = match rest.split_once('.') {
             Some((seconds, fraction)) => (seconds, Some(fraction)),
             None => (rest, None),
         };
-        let seconds: u64 = seconds.trim().parse().map_err(|_| bad("seconds"))?;
+        let seconds = whole(seconds, "seconds")?;
         // Saturating, as `narrow` is: wrapped, a time past the end of the clock
         // is one near the start of the programme.
         let whole_seconds = hours
@@ -169,19 +177,26 @@ impl Time {
                 denominator: 1,
             }),
             Some(fraction) => match fraction.split_once('S') {
-                Some((numerator, denominator)) => Ok(Self::Fractional {
-                    whole_seconds,
-                    numerator: numerator.parse().map_err(|_| bad("numerator"))?,
-                    denominator: denominator.parse().map_err(|_| bad("denominator"))?,
-                }),
+                Some((numerator, denominator)) => {
+                    let denominator = whole(denominator, "denominator")?;
+                    if denominator == 0 {
+                        return Err(bad("a denominator of 0"));
+                    }
+                    Ok(Self::Fractional {
+                        whole_seconds,
+                        numerator: whole(numerator, "numerator")?,
+                        denominator,
+                    })
+                }
                 None => {
-                    // A decimal fraction, padded or truncated to nanoseconds.
-                    let digits: String = fraction.chars().take(9).collect();
-                    if !digits.chars().all(|c| c.is_ascii_digit()) {
+                    // A decimal fraction, padded or truncated to nanoseconds:
+                    // all of it digits, those that are left out too.
+                    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
                         return Err(bad("fraction"));
                     }
+                    let digits = &fraction[..fraction.len().min(9)];
                     let scale = 10u64.pow(9 - digits.len() as u32);
-                    let nanos = digits.parse::<u64>().map_err(|_| bad("fraction"))? * scale;
+                    let nanos = whole(digits, "fraction")? * scale;
                     Ok(Self::Decimal {
                         nanos: whole_seconds
                             .saturating_mul(NANOS_PER_SECOND)
@@ -222,6 +237,43 @@ mod tests {
 
     fn parse(text: &str) -> Time {
         Time::parse(Path::new("t.wav"), text).unwrap()
+    }
+
+    /// A time that is not all of the form it seems to be in is none, whichever
+    /// part of it is not.
+    #[test]
+    fn a_time_with_anything_else_in_it_is_refused() {
+        for text in [
+            "00:00:00.1S0",
+            "00:00:00.010000000oops",
+            "00:00:00.0100000001x",
+            "00:00:00.01 ",
+            " 00:00:00.01",
+        ] {
+            let read = Time::parse(Path::new("t.wav"), text);
+            // Space around it is none of it.
+            assert_eq!(read.is_ok(), text.trim() != text, "{text}");
+        }
+        for text in [
+            "+0:00:00.0",
+            "00:+1:00.0",
+            "00:00:+1.0",
+            "00:00:00.+1",
+            "0: 0:0.0",
+        ] {
+            assert!(Time::parse(Path::new("t.wav"), text).is_err(), "{text}");
+        }
+        for text in [
+            "00:00:00.+1S48000",
+            "00:00:00.1S+48000",
+            "00:00:00.",
+            "::.",
+            "00:00:00.1é",
+        ] {
+            assert!(Time::parse(Path::new("t.wav"), text).is_err(), "{text}");
+        }
+        // More digits than are kept, and all of them digits.
+        assert_eq!(parse("00:00:00.0100000009"), parse("00:00:00.01"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use hz_core::{Error, Result};
 /// Every master seen carries this, and a set written with a version nothing
 /// recognises is a set nothing will open.
 pub const DAMF_VERSION: &str = "0.5.1";
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// A master set on disk: the config, plus where its components actually are.
@@ -110,13 +111,44 @@ impl MasterSet {
     }
 
     /// Read one presentation's event stream.
+    ///
+    /// Refused where what it states of one of the presentation's objects is
+    /// none of its kind, whatever the events are read for: a position that is
+    /// not three coordinates would leave the object silent or where it was, and
+    /// a value that is not a finite number is written as one that cannot be
+    /// read back. A gain of `-inf` is silence. A rate of 0 Hz is refused too:
+    /// no sample has a time by it. So is a bed channel of no name, here because
+    /// what reads the events is what goes on to the sound.
     pub fn read_events(&self, presentation: usize) -> Result<EventStream> {
         let components = self.components.get(presentation).ok_or_else(|| {
             Error::malformed(&self.config_path, format!("no presentation {presentation}"))
         })?;
 
+        self.config.presentations[presentation].check_bed_names(&self.config_path)?;
+
         match components.metadata.path() {
-            Some(path) => EventStream::read(path),
+            Some(path) => {
+                let stream = EventStream::read(path)?;
+                if stream.sample_rate == Some(0) {
+                    return Err(Error::malformed(path, "a sampleRate of 0 Hz"));
+                }
+                let objects = &self.config.presentations[presentation].objects;
+                let objects: BTreeSet<u32> = objects.iter().map(|object| object.id).collect();
+                // What is wrong with an event before whose it is: next to none
+                // has anything to look up.
+                let wrong = stream.events.iter().find_map(|event| {
+                    let what = event.misstated()?;
+                    let id = event.id.filter(|id| objects.contains(id))?;
+                    Some((event.sample_pos.unwrap_or(0), id, what))
+                });
+                if let Some((sample, id, what)) = wrong {
+                    return Err(Error::malformed(
+                        path,
+                        format!("{what} of object {id} at sample {sample}"),
+                    ));
+                }
+                Ok(stream)
+            }
             None => Err(Error::MissingComponent {
                 referenced_by: self.config_path.clone(),
                 reference: self.config.presentations[presentation].metadata.clone(),
@@ -207,5 +239,87 @@ mod tests {
         let set = MasterSet::open(&config).unwrap();
         let err = set.read_events(0).unwrap_err();
         assert!(err.to_string().contains("gone.metadata"), "{err}");
+    }
+
+    /// Read in the writer's shape or by the parser. None at all is the audio's.
+    #[test]
+    fn a_rate_of_nothing_is_refused_as_the_events_are_read() {
+        let dir = fixture_dir("no-rate");
+        let config = dir.join("t.atmos");
+        fs::write(&config, config_text("t.atmos.metadata", "t.atmos.audio")).unwrap();
+        for (head, fine) in [
+            ("sampleRate: 0\n", false),
+            ("sampleRate:   0\n", false),
+            ("sampleRate: 48000\n", true),
+            ("", true),
+        ] {
+            let events = format!("{head}events:\n  - ID: 10\n    samplePos: 0\n");
+            fs::write(dir.join("t.atmos.metadata"), events).unwrap();
+            let read = MasterSet::open(&config).unwrap().read_events(0);
+            assert_eq!(read.is_ok(), fine, "{head}");
+            if let Err(error) = read {
+                assert!(error.to_string().contains("0 Hz"), "{error}");
+            }
+        }
+    }
+
+    /// By every command that reads the set itself, and not its projection.
+    #[test]
+    fn a_bed_channel_with_no_name_is_refused_with_the_events() {
+        let dir = fixture_dir("no-name");
+        let config = dir.join("t.atmos");
+        fs::write(dir.join("t.atmos.metadata"), "events: []\n").unwrap();
+        for (name, fine) in [
+            ("L", true),
+            ("Attic", true),
+            ("''", false),
+            ("\"  \"", false),
+        ] {
+            let text = config_text("t.atmos.metadata", "t.atmos.audio");
+            let text = text.replace("channel: LFE", &format!("channel: {name}"));
+            fs::write(&config, text).unwrap();
+            let read = MasterSet::open(&config).unwrap().read_events(0);
+            assert_eq!(read.is_ok(), fine, "{name}: {read:?}");
+        }
+    }
+
+    /// Whatever command reads them, and before it does anything with them. Only
+    /// what is said of the presentation's objects counts: nothing is made of the
+    /// rest.
+    #[test]
+    fn events_that_state_no_value_are_refused_as_they_are_read() {
+        let dir = fixture_dir("misstated");
+        let config = dir.join("t.atmos");
+        fs::write(&config, config_text("t.atmos.metadata", "t.atmos.audio")).unwrap();
+        let read = |id: u32, said: &str| {
+            let events = format!(
+                "events:\n  - ID: 10\n    samplePos: 0\n    pos: [0, 0, 0]\n  - ID: {id}\n    \
+                 samplePos: 77\n    {said}\n"
+            );
+            fs::write(dir.join("t.atmos.metadata"), events).unwrap();
+            MasterSet::open(&config).unwrap().read_events(0)
+        };
+        for (said, named) in [
+            ("pos: [0, 1]", "three coordinates"),
+            ("pos: []", "three coordinates"),
+            ("pos: [-inf, 1, 0]", "the position"),
+            ("size: -inf", "the size"),
+            ("size: nan", "the size"),
+            ("size3D: [0, inf, 0]", "the size"),
+            ("importance: nan", "the importance"),
+            ("gain: 99999", "the gain"),
+            ("gain: inf", "the gain"),
+            ("gain: nan", "the gain"),
+            ("screenFactor: inf", "the screen factor"),
+        ] {
+            let error = read(10, said).unwrap_err().to_string();
+            assert!(error.contains(named), "{said}: {error}");
+            assert!(error.contains("object 10 at sample 77"), "{said}: {error}");
+            // Of no object of the presentation.
+            assert!(read(11, said).is_ok(), "{said}");
+        }
+        for said in ["pos: [0, 1, 0]", "gain: -inf", "gain: -99999", "size: 1.0"] {
+            assert!(read(10, said).is_ok(), "{said}");
+        }
     }
 }

@@ -151,6 +151,18 @@ pub fn to_adm(
         ));
     }
 
+    presentation.check_bed_names(path)?;
+    // Each takes the identifiers of its track, which have four digits.
+    if elements.len() > MOST_ELEMENTS {
+        return Err(Error::malformed(
+            path,
+            format!(
+                "the presentation declares {} elements; ADM can number {MOST_ELEMENTS}",
+                elements.len()
+            ),
+        ));
+    }
+
     let mut notes = Vec::new();
     if let Some(declared) = events.sample_rate
         && declared != sample_rate
@@ -362,6 +374,9 @@ struct Ids {
 /// choose between two answers. The EBU's renderer says so out loud, which is
 /// how this was found.
 const FIRST_FREE_ID: u16 = 0x1000;
+
+/// As many tracks as there are identifiers past that one.
+const MOST_ELEMENTS: usize = (u16::MAX - FIRST_FREE_ID) as usize;
 
 impl Ids {
     fn new(kind: TypeDefinition, track: u16) -> Self {
@@ -653,6 +668,7 @@ pub fn to_master(
     sample_rate: u32,
     channels: u32,
 ) -> Result<Recovered> {
+    adm.check_speaker_gains(path)?;
     let mut notes = Vec::new();
     let mut bed = Vec::new();
     let mut objects = Vec::new();
@@ -700,7 +716,12 @@ pub fn to_master(
                     .blocks
                     .first()
                     .and_then(|b| b.speaker_label.as_deref())
-                    .unwrap_or_default();
+                    .ok_or_else(|| {
+                        Error::unsupported(
+                            path,
+                            format!("track {track} is a speaker feed that names no speaker"),
+                        )
+                    })?;
                 let name = match speakers::master_name_for_label(label) {
                     Some(name) => name.to_string(),
                     None => {
@@ -800,10 +821,11 @@ fn object_events(
 ) -> Vec<Event> {
     let mut out = Vec::with_capacity(channel_format.blocks.len());
     let mut polar_reported = false;
+    let mut unplaced = 0;
 
     for block in &channel_format.blocks {
         let position = match block.position {
-            Some(Position::Cartesian { x, y, z }) => Some(vec![Num(x), Num(y), Num(z)]),
+            Some(Position::Cartesian { x, y, z }) => vec![Num(x), Num(y), Num(z)],
             Some(Position::Polar {
                 azimuth,
                 elevation,
@@ -822,28 +844,44 @@ fn object_events(
                     polar_reported = true;
                 }
                 let [x, y, z] = hz_core::coords::polar_to_cartesian(azimuth, elevation, distance);
-                Some(vec![Num(x), Num(y), Num(z)])
+                vec![Num(x), Num(y), Num(z)]
             }
-            None => None,
+            // The encoders pass over it, and the block before stays in force.
+            // An event without a position would keep that one's and undo its
+            // gain.
+            None => {
+                unplaced += 1;
+                continue;
+            }
         };
 
         out.push(Event {
             id: Some(id),
             sample_pos: Some(block.rtime.map(|t| t.to_samples(sample_rate)).unwrap_or(0)),
             active: Some(true),
-            pos: position,
-            size: block.width.map(Real),
-            importance: block.importance.map(|i| Real(i as f64 / 10.0)),
-            gain: block.gain.map(|g| Num(linear_to_decibels(g))),
-            // Stated on every event, a jump as 0: an event that leaves the
-            // ramp out keeps the one before it in force.
-            ramp_length: block.jump_position.map(|jump| {
-                jump.interpolation_length.map_or(0, |length| {
-                    u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
-                })
-            }),
+            pos: Some(position),
+            // All of these on every event, what a block leaves out as what it
+            // is without it: a block starts afresh, and an event that leaves
+            // one out keeps the one before it in force.
+            size: Some(Real(block.width.unwrap_or(0.0))),
+            importance: Some(Real(f64::from(block.importance.unwrap_or(10)) / 10.0)),
+            gain: Some(Num(linear_to_decibels(block.gain.unwrap_or(1.0)))),
+            ramp_length: Some(
+                block
+                    .jump_position
+                    .and_then(|jump| jump.interpolation_length)
+                    .map_or(0, |length| {
+                        u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
+                    }),
+            ),
             ..Event::default()
         });
+    }
+    if unplaced > 0 {
+        notes.push(format!(
+            "{unplaced} block(s) of the object on `{}` give no position and were left out",
+            channel_format.id
+        ));
     }
     out
 }
@@ -1170,11 +1208,137 @@ mod tests {
                     flag: true,
                     interpolation_length: Some(Time::at_sample((1 << 32) + 5, 48_000)),
                 }),
+                position: Some(Position::Cartesian {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                }),
                 ..Default::default()
             }],
         };
         let events = object_events(10, &channel_format, 48_000, &mut Vec::new());
         assert_eq!(events[0].ramp_length, Some(u32::MAX));
+    }
+
+    /// A block starts afresh and an event does not: what a block leaves out is
+    /// what it is without it, not what the block before it had.
+    #[test]
+    fn what_a_block_leaves_out_is_not_kept_from_the_one_before() {
+        let block = |start: u64| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(4800, 48_000)),
+            position: Some(Position::Cartesian {
+                x: 0.5,
+                y: 0.0,
+                z: 0.0,
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        for gain in [0.5, 0.0] {
+            let stated = AudioBlockFormat {
+                gain: Some(gain),
+                width: Some(0.25),
+                importance: Some(3),
+                jump_position: Some(JumpPosition {
+                    flag: true,
+                    interpolation_length: Some(Time::at_sample(700, 48_000)),
+                }),
+                ..block(0)
+            };
+            projected.adm.channel_formats[2].blocks = vec![stated, block(4800)];
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3).unwrap();
+            let again = to_adm(
+                path(),
+                &recovered.config,
+                0,
+                &recovered.events,
+                3,
+                48_000,
+                48_000,
+            )
+            .unwrap();
+            let blocks = &again.adm.channel_formats[2].blocks;
+            let first = blocks[0].gain.unwrap();
+            assert!((first - gain).abs() < 1e-12, "{first}");
+            assert_eq!(
+                (blocks[0].width, blocks[0].importance),
+                (Some(0.25), Some(3))
+            );
+            assert_eq!(blocks[1].gain, Some(1.0));
+            assert_eq!(
+                (blocks[1].width, blocks[1].importance),
+                (Some(0.0), Some(10))
+            );
+            let lengths = [0, 1].map(|i| blocks[i].jump_position.unwrap().interpolation_length);
+            assert_eq!(
+                lengths.map(|l| l.map_or(0, |l| l.to_samples(48_000))),
+                [700, 0]
+            );
+        }
+    }
+
+    /// The encoders pass over a block that does not say where the object is. Made
+    /// an event of, it would have the object back at full level where it was.
+    #[test]
+    fn a_block_without_a_position_undoes_nothing() {
+        let block = |start: u64, x: Option<f64>, gain| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(4800, 48_000)),
+            position: x.map(|x| Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            gain,
+            ..AudioBlockFormat::default()
+        };
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        let mut events_of = |blocks| {
+            projected.adm.channel_formats[2].blocks = blocks;
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3).unwrap();
+            let object = recovered.config.presentations[0].objects[0].id;
+            let said = recovered.notes.iter().any(|n| n.contains("no position"));
+            let events = recovered.events.events.into_iter();
+            let events: Vec<_> = events
+                .filter(|event| event.id == Some(object))
+                .map(|event| (event.sample_pos.unwrap(), event.pos.is_some(), event.gain))
+                .collect();
+            (events, said)
+        };
+        let silent = Some(Num(f64::NEG_INFINITY));
+        let (events, said) = events_of(vec![
+            block(0, None, Some(0.5)),
+            block(4800, Some(0.5), Some(0.0)),
+            block(9600, None, None),
+            block(14_400, Some(-0.5), None),
+            block(19_200, None, Some(0.0)),
+        ]);
+        assert_eq!(
+            events,
+            [(4800, true, silent), (14_400, true, Some(Num(0.0)))]
+        );
+        assert!(said);
+        let (events, said) = events_of(vec![block(0, Some(0.5), None)]);
+        assert_eq!((events.len(), said), (1, false));
+        let (events, said) = events_of(vec![block(0, None, None)]);
+        assert_eq!((events.len(), said), (0, true));
+    }
+
+    /// Nothing puts a gain on a speaker feed, so one the description turns down
+    /// is refused, not given back at full level.
+    #[test]
+    fn a_speaker_feed_with_a_gain_is_refused() {
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        for (gain, fine) in [
+            (None, true),
+            (Some(1.0), true),
+            (Some(0.5), false),
+            (Some(0.0), false),
+        ] {
+            projected.adm.channel_formats[0].blocks[0].gain = gain;
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3);
+            assert_eq!(recovered.is_ok(), fine, "{gain:?}");
+        }
     }
 
     /// The ramp is state like the rest. A master states `rampLength` once
@@ -1396,6 +1560,73 @@ mod tests {
                 recovered.notes
             );
         }
+    }
+
+    #[test]
+    fn more_elements_than_there_are_identifiers_are_refused() {
+        let (mut config, _) = master();
+        let presentation = &mut config.presentations[0];
+        presentation.bed_instances[0].channels.truncate(1);
+        for (count, fine) in [
+            (MOST_ELEMENTS, true),
+            (MOST_ELEMENTS + 1, false),
+            (1 << 16, false),
+            ((1 << 16) + 3, false),
+        ] {
+            let presentation = &mut config.presentations[0];
+            presentation.objects = (1..count as u32)
+                .map(|id| Object {
+                    description: None,
+                    group_name: None,
+                    id: id + 9,
+                })
+                .collect();
+            let events = EventStream {
+                sample_rate: None,
+                events: Vec::new(),
+            };
+            let projected = to_adm(path(), &config, 0, &events, count as u32, 480, 48_000);
+            assert_eq!(projected.is_ok(), fine, "{count}");
+            match projected {
+                Ok(projected) => {
+                    let last = &projected.adm.channel_formats[count - 1];
+                    assert_eq!(last.id, "AC_0003FFFF");
+                }
+                Err(said) => assert!(said.to_string().contains("can number 61439"), "{said}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_bed_channel_with_no_name_is_refused() {
+        for (name, fine) in [("", false), (" \t", false), ("Attic", true)] {
+            let (mut config, events) = master();
+            config.presentations[0].bed_instances[0].channels[0].channel = name.into();
+            let projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000);
+            assert_eq!(projected.is_ok(), fine, "`{name}`");
+            match projected {
+                // What is written is read again.
+                Ok(projected) => {
+                    let xml = crate::adm::xml::to_xml(&projected.adm);
+                    let again = crate::adm::xml::parse(path(), &xml).unwrap();
+                    let label = &again.adm.channel_formats[0].blocks[0].speaker_label;
+                    assert_eq!(label.as_deref(), Some(name));
+                }
+                Err(said) => assert!(said.to_string().contains("track 1 has no name")),
+            }
+        }
+    }
+
+    /// By its place alone, which is legal ADM: a master names its channels, and
+    /// one of no name would be read by nothing.
+    #[test]
+    fn a_speaker_feed_that_names_no_speaker_is_refused() {
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        projected.adm.channel_formats[0].blocks[0].speaker_label = None;
+        let said = to_master(path(), &projected.chna, &projected.adm, 48_000, 3)
+            .expect_err("a feed of no speaker was carried");
+        assert!(said.to_string().contains("names no speaker"), "{said}");
     }
 
     /// A track two elements share is legal ADM with no master-set equivalent.

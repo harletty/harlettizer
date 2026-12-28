@@ -204,6 +204,8 @@ impl Redrawn {
 mod tests {
     use super::*;
     use hz_io::adm::bw64;
+    use hz_io::adm::model::{AudioBlockFormat, Position};
+    use hz_io::adm::time::Time;
     use hz_io::container::pcm::PcmFormat;
     use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavWriter};
     use hz_io::master::{Config, EventStream};
@@ -229,6 +231,15 @@ mod tests {
     /// bed labels are what `relabel` makes of the common-definition label
     /// each would otherwise carry.
     fn bw64_relabelled(name: &str, relabel: impl Fn(&str) -> String) -> PathBuf {
+        bw64_edited(name, |block| {
+            if let Some(label) = &mut block.speaker_label {
+                *label = relabel(label);
+            }
+        })
+    }
+
+    /// The same with every block of it as `edit` leaves it.
+    fn bw64_edited(name: &str, edit: impl Fn(&mut AudioBlockFormat)) -> PathBuf {
         let mut config = String::from(
             "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
              metadata: t.atmos.metadata\n    audio: t.atmos.audio\n    offset: 0.0\n    \
@@ -259,12 +270,7 @@ mod tests {
         let mut projected =
             project::to_adm(&path, &config, 0, &events, channels, frames, 48_000).unwrap();
         for format in &mut projected.adm.channel_formats {
-            if format.type_definition == TypeDefinition::DirectSpeakers {
-                for block in &mut format.blocks {
-                    let label = block.speaker_label.as_deref().expect("a bed label");
-                    block.speaker_label = Some(relabel(label));
-                }
-            }
+            format.blocks.iter_mut().for_each(&edit);
         }
 
         let format = WavFormat::plain(PcmFormat::wav(48_000.0, channels, 24));
@@ -315,6 +321,47 @@ mod tests {
             ["L", "R", "C", "Lss", "Rss", "Lrs", "Rrs", "Lts", "Rts"]
         );
         assert!(matches!(common.last(), Some(Part::Object { .. })));
+    }
+
+    /// Whichever value of a block it is that is heard, one included that its
+    /// keyframe clamps; no decibels there, so no infinite gain either. Those that
+    /// nothing is made of are no reason to refuse the file.
+    #[test]
+    fn a_block_with_a_value_that_is_no_number_is_refused() {
+        type Edit = fn(&mut AudioBlockFormat);
+        let edits: [(&str, Edit); 8] = [
+            ("none", |_| ()),
+            ("gain", |b| b.gain = Some(f64::NEG_INFINITY)),
+            ("width", |b| b.width = Some(f64::INFINITY)),
+            ("height", |b| b.height = Some(f64::NAN)),
+            ("depth", |b| b.depth = Some(f64::NAN)),
+            ("diffuse", |b| b.diffuse = Some(f64::NAN)),
+            ("cartesian", |b| {
+                b.position = Some(Position::Cartesian {
+                    x: 0.0,
+                    y: 0.0,
+                    z: f64::NAN,
+                })
+            }),
+            ("polar", |b| {
+                b.position = Some(Position::Polar {
+                    azimuth: f64::INFINITY,
+                    elevation: 0.0,
+                    distance: 1.0,
+                })
+            }),
+        ];
+        for (name, edit) in edits {
+            let path = bw64_edited(&format!("no-number-{name}"), |block| {
+                if block.speaker_label.is_none() {
+                    block.rtime = Some(Time::at_sample(77, 48_000));
+                    edit(block);
+                }
+            });
+            let opened = Source::open(&path, None);
+            let unheard = ["none", "height", "depth", "diffuse"].contains(&name);
+            assert_eq!(opened.is_ok(), unheard, "{name}");
+        }
     }
 
     /// The URN form of each label is the same bed.
