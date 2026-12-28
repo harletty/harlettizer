@@ -208,14 +208,16 @@ impl Fade {
 
 impl Gains {
     /// By the number of each object, from its updates as the master has them:
-    /// before they are restated for whoever writes them. `None` for what has no
-    /// gain to be put on its samples.
-    pub fn new<'a>(objects: impl IntoIterator<Item = Option<&'a [Keyframe]>>) -> Self {
+    /// before they are restated for whoever writes them. `None` for what is no
+    /// object. The programme is over at `end`: what is said of a gain after it is
+    /// not heard.
+    pub fn new<'a>(objects: impl IntoIterator<Item = Option<&'a [Keyframe]>>, end: u64) -> Self {
         let changing = |keyframes| {
             let path = Path::new(keyframes);
             let first = path.segments[0].from.gain;
             let changes = |s: &Segment| s.from.gain != first || s.to.gain != first;
-            path.segments.iter().any(changes).then_some((path, 0))
+            let mut heard = path.segments.iter().take_while(|s| s.start < end);
+            heard.any(changes).then_some((path, 0))
         };
         Self(objects.into_iter().map(|o| changing(o?)).collect())
     }
@@ -355,7 +357,7 @@ mod tests {
             keyframe(3000, 0.0, 0.25, 700),
         ];
         let still = [keyframe(0, 0.0, 0.5, 0), keyframe(1000, 1.0, 0.5, 700)];
-        let mut gains = Gains::new([None, Some(&still[..]), Some(&fading[..])]);
+        let mut gains = Gains::new([None, Some(&still[..]), Some(&fading[..])], 5120);
         assert!(gains.of(0, 0).is_none() && gains.of(1, 0).is_none());
         assert!(gains.fades(1, 0, 1280).is_none());
         let path = Path::new(&fading);
@@ -370,6 +372,9 @@ mod tests {
                 assert!((written - wanted).abs() < 1e-12, "{at} + {n}");
             }
         }
+        // Nothing of it is heard before the programme is over.
+        assert!(Gains::new([Some(&fading[..])], 1000).is_empty());
+        assert!(!Gains::new([Some(&fading[..])], 1001).is_empty());
         assert_eq!(gains.of(2, 0).unwrap()(999), 0.0);
         assert_eq!(gains.of(2, 0).unwrap()(1000), 1.0);
     }

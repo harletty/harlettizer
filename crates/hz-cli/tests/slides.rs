@@ -388,11 +388,14 @@ fn the_account_says_how_a_source_fades() {
         },
         |_, _, sample| sample,
     );
-    let report = dir.join("report.txt");
-    let told = format!("--overlay-report={}", report.display());
-    let args = [&["encode"][..], &OVERLAY, &[&told[..]]].concat();
-    harlettizer(&args, &fades, &[Path::new("--out"), &dir.join("out")]);
-    let report = fs::read_to_string(report).unwrap();
+    let [report, iamf] = [&["encode"][..], &["iamf", "--objects"]].map(|command| {
+        let report = dir.join("report.txt");
+        let told = format!("--overlay-report={}", report.display());
+        let args = [command, &OVERLAY, &[&told[..]]].concat();
+        harlettizer(&args, &fades, &[Path::new("--out"), &dir.join("out")]);
+        fs::read_to_string(report).unwrap()
+    });
+    assert!(report == iamf);
     let (mut at, mut fading, mut seen) = (0, false, 0);
     for line in report.lines() {
         let words: Vec<&str> = line.split(' ').collect();

@@ -16,7 +16,7 @@
 //! for what it guarantees and why it refuses.
 
 use crate::part::Part;
-use crate::path::Fade;
+use crate::path::{Fade, Gains};
 use hz_cluster::Clustering;
 use hz_cluster::mix::Limiter;
 use hz_cluster::scene::Scene;
@@ -624,8 +624,8 @@ pub struct Overlaid {
     pub kept: Vec<Option<Kept>>,
     pub voices: Vec<Voice>,
     /// How loud each source is over the block, where that is on its samples
-    /// already and its gain is one: for the account, and only filled for it.
-    pub fades: Vec<Vec<Fade>>,
+    /// already and its gain is one: for the account, see [`Overlaid::faded`].
+    fades: Vec<Vec<Fade>>,
 }
 
 impl Overlaid {
@@ -732,6 +732,19 @@ impl Overlaid {
             voices: Vec::new(),
             fades: Vec::new(),
         })
+    }
+
+    /// What the account says of the sources' gains over the `frames` samples from
+    /// `at`, from what puts them on their samples: `gains`, by the number of each
+    /// among the master's elements and sources. For before each block's
+    /// [`Overlaid::span`].
+    pub fn faded(&mut self, gains: &Gains, at: u64, frames: usize) {
+        self.fades.clear();
+        if self.report.is_some() {
+            let sources = self.elements..self.elements + self.sources;
+            let fades = sources.map(|index| gains.fades(index, at, frames));
+            self.fades.extend(fades.map(Option::unwrap_or_default));
+        }
     }
 
     /// Keep the master's elements and pan its last few objects onto them, for

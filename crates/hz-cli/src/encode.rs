@@ -559,15 +559,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         curve(&mut parts, source.sample_rate());
     }
     // How loud each object of a mix is, before its updates are restated for a
-    // payload. The elements an overlay keeps have theirs in their metadata.
-    let kept = match (config.cluster, config.overlay) {
-        (Some(_), _) => 0,
-        (None, sources) => parts.len().saturating_sub(sources.unwrap_or(0)),
-    };
-    let gains = Gains::new(parts.iter().enumerate().map(|(index, part)| match part {
-        Part::Object { keyframes, .. } if index >= kept => Some(&keyframes[..]),
+    // payload.
+    let updates = parts.iter().map(|part| match part {
+        Part::Object { keyframes, .. } => Some(&keyframes[..]),
         _ => None,
-    }));
+    });
+    let gains = Gains::new(updates, source.frames());
     let precision = if config.curves {
         in_step(&mut parts, &source, config.cluster.is_some());
         Precision::Extended
@@ -575,7 +572,8 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         in_blocks(&mut parts, source.frames());
         Precision::Standard
     };
-    if let (Some(_), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
+    if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
+        let kept = parts.len().saturating_sub(sources);
         for part in &mut parts[kept..] {
             drop_still_ramps(part, precision);
         }
@@ -2347,7 +2345,7 @@ fn emit(
 /// went.
 ///
 /// The scene is the live objects at the *end* of the block: where the master
-/// has put each one, how loud it is over the whole block, and how wide. The
+/// has put each one, how loud it is, at each sample if that changes, and how wide. The
 /// clustering decides which elements carry it; [`hz_cluster::mix`] makes their
 /// audio, ramping the weights across the block from what the previous one
 /// ended at so that a weight changing is a crossfade and not a step — over the
@@ -2381,6 +2379,12 @@ fn fold_span(
     // The scene, and each object's signal for this block. The buffers are the
     // fold's own and are refilled, not reallocated.
     let pin_beds = matches!(&fold.shape, Shape::Clustered(clustered) if clustered.pin_beds);
+    // The elements an overlay keeps, whose gain is in their metadata: weighed as
+    // loud as they are, and mixed without it.
+    let kept = match &fold.shape {
+        Shape::Clustered(_) => 0,
+        Shape::Overlaid(overlaid) => overlaid.elements,
+    };
     fold.mixer.scene.start();
     fold.mixer.gains.clear();
     fold.mixer.signals.resize_with(states.len(), Vec::new);
@@ -2397,13 +2401,15 @@ fn fold_span(
         let signal = &mut fold.mixer.signals[object];
         signal.clear();
         signal.reserve(frames);
+        let samples = block[*source_channel..].iter().step_by(source_channels);
+        let samples = samples.take(frames).map(|s| f64::from(*s) / FULL_SCALE);
         let mut gain = fold.gains.of(*part_index, fold.at);
-        for sample in 0..frames {
-            let value = f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE;
+        signal.extend(samples.clone().enumerate().map(|(sample, value)| {
             let gain = gain.as_mut().map_or(1.0, |gain| gain(sample));
-            signal.push((value * gain) as f32);
-        }
-        let level = gain.map_or(state.gain, |_| 1.0);
+            (value * gain) as f32
+        }));
+        let faded = gain.is_some();
+        let level = if faded { 1.0 } else { state.gain };
         // The energy is not computed here: it is what the clustering is
         // steered by, and two places computing it is two answers. Averaged
         // over a block rather than over forty samples, which is the difference
@@ -2420,6 +2426,10 @@ fn fold_span(
             },
             signal.iter().map(|sample| f64::from(*sample)),
         );
+        if faded && *part_index < kept {
+            signal.clear();
+            signal.extend(samples.map(|value| value as f32));
+        }
         fold.mixer.gains.push(level);
         object += 1;
     }
@@ -2509,14 +2519,7 @@ fn overlay_span(
             .iter()
             .map(|(_, state)| overlay::Voice::of(state, stated_gain(state.gain))),
     );
-    overlaid.fades.clear();
-    if overlaid.report.is_some() {
-        let from = *at - frames as u64;
-        let sources = states[kept_elements..kept_elements + sources].iter();
-        overlaid
-            .fades
-            .extend(sources.map(|(part, _)| gains.fades(*part, from, frames).unwrap_or_default()));
-    }
+    overlaid.faded(gains, *at - frames as u64, frames);
     mixer
         .overlay(
             overlaid,
@@ -3750,6 +3753,53 @@ mod tests {
             written.push(out);
         }
         (written, block, fold)
+    }
+
+    /// An element that an overlay keeps is weighed as loud as it is at each sample,
+    /// and written without its gain, which its metadata has.
+    #[test]
+    fn a_kept_element_is_weighed_as_it_fades() {
+        let mut parts = overlay_parts(&[[0.0, 1.0, 0.0]]);
+        let update = |sample_pos, gain| Keyframe {
+            sample_pos,
+            position: [0.0, 1.0, 0.0],
+            gain,
+            ..Keyframe::default()
+        };
+        let (kept, elements, channels, frames) = (3, parts.len() - 1, parts.len(), 1280);
+        parts[kept] = Part::Object {
+            source_channel: kept,
+            keyframes: vec![update(0, 1.0), update(960, 0.0)],
+            bed: None,
+        };
+        let block = vec![1 << 20; channels * frames];
+        let mut states = states_of(&parts);
+        states[kept].1 = update(960, 0.0);
+        let mut fold = overlay_fold(&parts, 1, elements);
+        let updates = parts.iter().map(|part| match part {
+            Part::Object { keyframes, .. } => Some(&keyframes[..]),
+            _ => None,
+        });
+        fold.gains = Gains::new(updates, frames as u64);
+        let mut out = vec![0i32; frames * elements];
+        fold_span(
+            &mut fold,
+            std::path::Path::new("a master"),
+            &states,
+            &parts,
+            &block,
+            channels,
+            frames,
+            Some(0),
+            elements,
+            &mut out,
+        )
+        .expect("the span folds");
+        // The low frequency channel is no object of the scene.
+        let objects = fold.mixer.scene.objects();
+        let (faded, whole) = (objects[kept - 1].energy, objects[kept - 2].energy);
+        assert!((faded / whole - 0.75).abs() < 1e-6, "{faded} {whole}");
+        assert!(fold.mixer.signals[kept - 1] == fold.mixer.signals[kept - 2]);
     }
 
     /// **An element's own audio is never ramped.** A copied element has no row

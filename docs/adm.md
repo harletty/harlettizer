@@ -217,7 +217,8 @@ cuts it in shorter ones, writes an update without a ramp where it ends.
 What mixes objects a block at a time, `--cluster` and `--overlay`, has an object
 that moves all through a block, or for more than 2047 samples, where it is as each
 block of the mix ends. How loud an object is changes at the sample that says so,
-or along its fade, whether it moves or not: the change is on its samples. A TrueHD
+or along its fade, whether it moves or not: the change is on its samples, but for
+the objects that a TrueHD stream states itself, whose gain is in their metadata. That
 stream states one ramp of at most 2047 samples for all of its objects, so `encode`
 states such a move in steps of 1280 samples or less. An object that jumps while another is on such a step
 takes as long; one that jumps later does not.

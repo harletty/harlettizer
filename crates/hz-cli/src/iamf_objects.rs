@@ -1072,12 +1072,11 @@ fn run_overlay(
     // which with `--curves`, or for an object that slides, is where the
     // element then is, whoever drew it.
     let mut parts = parts;
-    let fading = parts.iter().enumerate().map(|(index, part)| match part {
-        // The kept elements have theirs in `gains`.
-        Part::Object { keyframes, .. } if index >= kept => Some(&keyframes[..]),
+    let updates = parts.iter().map(|part| match part {
+        Part::Object { keyframes, .. } => Some(&keyframes[..]),
         _ => None,
     });
-    let fading = Gains::new(fading);
+    let fading = Gains::new(updates, source.frames());
     for part in &mut parts {
         if let Part::Object { keyframes, .. } = part {
             *keyframes = match config.curves {
@@ -1560,8 +1559,8 @@ struct Overlay {
     /// for a bed channel, which carries none — over the kept elements and
     /// then the spare slots.
     gains: Vec<Option<(Path, usize)>>,
-    /// The gains of the sources, of those that do not keep one, on their samples
-    /// as they are mixed.
+    /// The gains of the objects that do not keep one, on their samples as they are
+    /// weighed and mixed.
     fading: Gains,
     /// Each element's channel in a pushed frame.
     to_channel: Vec<usize>,
@@ -1635,7 +1634,8 @@ impl Overlay {
         // kept elements first and the sources after them, as `encode` builds
         // it. The scene weighs each as the master states it; the mix takes an
         // element with its gain already in its samples, since that is where
-        // an IAMF object carries it, and a source at its stated gain.
+        // an IAMF object carries it, and a source at its stated gain, or with
+        // one that changes in its samples too.
         let kept = self.overlaid.elements;
         self.mixer.scene.start();
         self.mixer.gains.clear();
@@ -1651,7 +1651,8 @@ impl Overlay {
                 let gain = gain.as_mut().map_or(1.0, |gain| gain(n));
                 (f64::from(self.raw[n * stride + channel]) * scale.input * gain) as f32
             }));
-            let level = gain.map_or(state.gain, |_| 1.0);
+            let faded = gain.is_some();
+            let level = if faded { 1.0 } else { state.gain };
             self.mixer.scene.push(
                 &SceneSource {
                     position: state.position,
@@ -1665,6 +1666,7 @@ impl Overlay {
             );
             self.mixer.gains.push(level);
             if part_index < kept
+                && !faded
                 && let Some((gain_path, hint)) = &mut self.gains[part_index]
             {
                 for (n, sample) in signal.iter_mut().enumerate() {
@@ -1696,6 +1698,7 @@ impl Overlay {
                 if live.state.gain > MUTED { 1.0 } else { 0.0 },
             ));
         }
+        self.overlaid.faded(&self.fading, at, frames);
         let elements = self.to_channel.len();
         self.mixer
             .overlay(

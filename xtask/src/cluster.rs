@@ -1119,7 +1119,7 @@ impl Track {
     /// [`hz_programme::path`] make of it. The programme has `frames` samples.
     pub(crate) fn new(mut keyframes: Vec<Keyframe>, frames: u64) -> Self {
         keyframes.sort_by_key(|keyframe| keyframe.sample_pos);
-        let gains = Gains::new([Some(&keyframes[..])]);
+        let gains = Gains::new([Some(&keyframes[..])], frames);
         let keyframes = cadence::in_blocks(&keyframes, frames);
         Self {
             state: path::start(&keyframes),
@@ -1145,7 +1145,10 @@ impl Track {
     ) -> impl Iterator<Item = f64> + 'a {
         let mut gain = self.gains.of(0, at);
         let samples = audio.samples_of(channel, at, frames).enumerate();
-        samples.map(move |(n, sample)| sample * gain.as_mut().map_or(1.0, |gain| gain(n)))
+        // Rounded as the encoder's are.
+        samples.map(move |(n, sample)| {
+            f64::from((sample * gain.as_mut().map_or(1.0, |gain| gain(n))) as f32)
+        })
     }
 
     pub(crate) fn source(&self) -> Source {
@@ -1405,7 +1408,7 @@ pub(crate) mod tests {
                 assert!((theirs.gain - gain).abs() < 1e-12, "{events} at {at}");
                 let mut samples = state[0].samples_of(&audio, 0, at, STEP);
                 let sample = samples.next().unwrap() * source.gain;
-                assert!((sample - 0.5 * gain).abs() < 1e-12, "{events} at {at}");
+                assert!((sample - 0.5 * gain).abs() < 1e-7, "{events} at {at}");
                 drop(samples);
 
                 let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
@@ -1449,7 +1452,7 @@ pub(crate) mod tests {
                 );
                 for (n, sample) in track.samples_of(&audio, 0, at, 1280).enumerate() {
                     let gain = curve.gain(at + n as u64, &mut 0);
-                    assert!((sample * source.gain - 0.5 * gain).abs() < 1e-12);
+                    assert!((sample * source.gain - 0.5 * gain).abs() < 1e-7);
                 }
             }
             assert!(track.source().position[0] > -0.3);

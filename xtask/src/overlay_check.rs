@@ -46,6 +46,7 @@
 use hz_core::{Error, Result};
 use hz_io::container::caf::CafReader;
 use hz_io::master::{Config, EventStream, MasterSet};
+use hz_programme::cadence;
 use hz_programme::path::Fade;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -637,6 +638,10 @@ fn weight_of(block: &BlockReport, source: usize, element: usize) -> (f64, f64) {
 /// differs, which is true and means nothing. What is worth asking of a bed is
 /// that the stream put it **at its speaker's place and left it there**, which
 /// is what is checked instead.
+///
+/// Nor does an object that moves for longer than a payload can say, or all the way
+/// to its next update: the stream has its move in steps
+/// ([`hz_programme::cadence::in_blocks`]), and it is counted apart.
 fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<String> {
     let theirs = MasterSet::open(master)?;
     let ours = MasterSet::open(decoded)?;
@@ -645,6 +650,13 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
     let ours_by_channel = ids_by_channel(&ours.config);
     let beds = bed_places(&theirs.config);
     let lfe = lfe_channel(&theirs.config);
+    let (_, updates) = crate::curves::objects_of(master)?;
+    let first_object = theirs_by_channel.len() - updates.len();
+    let in_steps = |channel: usize| {
+        let updates = &updates[channel - first_object];
+        cadence::too_long(updates) || cadence::glides(updates)
+    };
+    let mut stepped = 0usize;
 
     let (mut objects, mut beds_seen) = (0usize, 0usize);
     let mut differing = Vec::new();
@@ -685,6 +697,10 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
                 if Some(channel) == lfe {
                     continue;
                 }
+                if in_steps(channel) {
+                    stepped += 1;
+                    continue;
+                }
                 objects += 1;
                 if places_of(&theirs_events, *theirs_id) != places_of(&ours_events, *ours_id) {
                     differing.push(element);
@@ -705,6 +721,12 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
             differing.len()
         )
     });
+    if stepped > 0 {
+        out.push_str(&format!(
+            "\n              and {stepped} move for so long that the stream has them in steps, \
+             which are not compared"
+        ));
+    }
     if beds_seen > 0 {
         out.push('\n');
         out.push_str(&if adrift.is_empty() {
