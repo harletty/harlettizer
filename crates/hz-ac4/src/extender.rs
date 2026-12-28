@@ -228,7 +228,7 @@ impl Extender {
             slot[crossover..].fill((0.0, 0.0));
         }
         if let Some(interval) = interval {
-            let span = interval.framing.span();
+            let span = interval.framing().span();
             let span = QMF_SLOTS * span.start..QMF_SLOTS * span.end;
             for (out, past) in out[..span.start].iter_mut().zip(&self.past) {
                 out[crossover..].copy_from_slice(&past[crossover..]);
@@ -265,7 +265,7 @@ impl Extender {
 
     /// The envelope adjuster and what it adds, pseudocodes 90 to 108.
     fn adjust(&mut self, interval: &Interval, span: Range<usize>, out: &mut [Slot]) {
-        let framing = &interval.framing;
+        let framing = interval.framing();
         for index in 0..framing.envelopes() {
             let slots = framing.envelope(index);
             let slots = QMF_SLOTS * slots.start..QMF_SLOTS * slots.end;
@@ -288,7 +288,7 @@ impl Extender {
         let fine = Groups::count(groups.signal(true));
         let tones = (0..fine).filter(|group| interval.tones >> group & 1 == 1);
         let tones = tones.fold(0u64, |all, group| all | 1 << groups.tone(group));
-        let floor = &interval.floors()[interval.framing.floor_of(index)];
+        let floor = &interval.floors()[interval.framing().floor_of(index)];
         let envelope = &interval.envelopes()[index];
         let mut all = [Adjustment::default(); SUBBANDS];
         for (group, borders) in groups.signal(envelope.high).windows(2).enumerate() {

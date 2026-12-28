@@ -343,6 +343,11 @@ impl Framing {
     ///
     /// An end with the frame can be told only by [`Self::even`] where the start
     /// is one too, and then nothing else can be said of it.
+    ///
+    /// A border that may be past its frame may also be with it. §5.7.6.3.3.1 has
+    /// encoders move it by more than a QMF slot, but the field has a 0 like any
+    /// other, pseudocode 76 adds it as one, and streams have it: a quarter of
+    /// such ends in the test signals of the Online Delivery Kit 1.6 are at 0.
     pub fn uneven(borders: &[usize], left: usize, open: bool, opens: bool) -> Option<Self> {
         let envelopes = borders.len().checked_sub(1)?;
         let right = envelopes.checked_sub(1 + left)?;
@@ -423,6 +428,14 @@ impl Framing {
     /// one may end past its frame, though by nothing.
     pub fn opens(&self) -> bool {
         matches!(self.class, Class::FixVar | Class::VarVar)
+    }
+
+    /// Whether an interval that is told as differences from one with the framing
+    /// `before` can have this one: it starts where that ends, and says so if that
+    /// left it to be told.
+    fn follows(&self, before: &Self) -> bool {
+        let open = matches!(self.class, Class::VarFix | Class::VarVar);
+        open == before.opens() && self.span().start + SLOTS == before.span().end
     }
 
     /// Whether all envelopes are as long, and of the first one's resolution.
@@ -523,7 +536,7 @@ impl Floor {
 /// its part of `aspx_data_2ch()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interval {
-    pub framing: Framing,
+    framing: Framing,
     envelopes: [Envelope; MOST_ENVELOPES],
     floors: [Floor; MOST_FLOORS],
     /// `aspx_tna_mode` of each noise group, 0 to 3.
@@ -576,10 +589,19 @@ impl Books {
 }
 
 impl Interval {
-    /// `envelopes` and `floors` for as many as the framing has.
+    /// `envelopes` and `floors` for as many as the framing has. Panics if there
+    /// are not, or if even envelopes are not all of one resolution: only the
+    /// first one's is told, table 53.
     pub fn new(framing: Framing, envelopes: &[Envelope], floors: &[Floor]) -> Self {
-        debug_assert_eq!(envelopes.len(), framing.envelopes());
-        debug_assert_eq!(floors.len(), framing.floors());
+        assert_eq!(envelopes.len(), framing.envelopes());
+        assert_eq!(floors.len(), framing.floors());
+        assert!(
+            !framing.is_even()
+                || envelopes
+                    .iter()
+                    .all(|other| other.high == envelopes[0].high),
+            "even envelopes of two resolutions"
+        );
         let no_envelope = Envelope::new(false, [0; MOST_GROUPS]);
         let no_floor = Floor::new([0; MOST_NOISE_GROUPS]);
         Self {
@@ -600,6 +622,10 @@ impl Interval {
             &[envelope; MOST_ENVELOPES][..framing.envelopes()],
             &[floor; MOST_FLOORS][..framing.floors()],
         )
+    }
+
+    pub fn framing(&self) -> &Framing {
+        &self.framing
     }
 
     pub fn envelopes(&self) -> &[Envelope] {
@@ -739,11 +765,18 @@ impl Interval {
 pub(crate) type Told<'a> = (&'a Interval, Option<&'a Interval>);
 
 /// `aspx_data_1ch()`, or `aspx_data_2ch()` with the two signals coded apart:
-/// each settled ([`Interval::settle`]) after the one before it.
+/// each settled ([`Interval::settle`]) after the one before it, and starting
+/// where that ends. Panics if one does not: a decoder takes its start from there.
 pub(crate) fn write(config: Config, groups: &Groups, signals: &[Told], out: &mut BitWriter) {
     let independent = signals[0].1.is_none();
     debug_assert!(matches!(signals.len(), 1 | 2));
     debug_assert!(signals.iter().all(|told| told.1.is_none() == independent));
+    for (signal, before) in signals {
+        assert!(
+            before.is_none_or(|before| signal.framing.follows(&before.framing)),
+            "an interval that does not start where the one before ends"
+        );
+    }
     if independent {
         out.put(3, config.offset.into()); // aspx_xover_subband_offset
     }
@@ -1105,6 +1138,69 @@ mod tests {
         // Six envelopes, and one that ends before it starts.
         assert_eq!(uneven(&[0, 2, 4, 6, 12, 14, 16], 3, true, true), None);
         assert_eq!(uneven(&[0, 6, 4, 16], 1, true, true), None);
+    }
+
+    /// The start of a frame, or its end, told as a border that may be elsewhere.
+    #[test]
+    fn a_border_that_may_be_moved_may_stay() {
+        assert!(Framing::uneven(&[0, 12, 16], 0, false, true).is_some());
+        assert!(Framing::uneven(&[0, 4, 16], 1, true, false).is_some());
+        assert!(Framing::uneven(&[0, 4, 12, 16], 1, true, true).is_some());
+    }
+
+    /// Whether something panics.
+    fn refused(what: impl FnOnce() + std::panic::UnwindSafe) -> bool {
+        std::panic::catch_unwind(what).is_err()
+    }
+
+    #[test]
+    fn even_envelopes_are_of_one_resolution() {
+        let of = |framing: Framing, high: [bool; 2]| {
+            let envelopes = high.map(|high| Envelope::new(high, [0; MOST_GROUPS]));
+            let floors = [Floor::new([0; MOST_NOISE_GROUPS]); 2];
+            refused(move || drop(Interval::new(framing, &envelopes, &floors)))
+        };
+        let uneven = Framing::uneven(&[0, 12, 16], 0, false, true).unwrap();
+        for one in [false, true] {
+            assert!(!of(Framing::even(2), [one, one]));
+            assert!(of(Framing::even(2), [one, !one]));
+            // Each of these says its own.
+            assert!(!of(uneven, [one, !one]));
+        }
+    }
+
+    #[test]
+    fn an_interval_starts_where_the_one_before_ends() {
+        let config = Config::from(32).unwrap();
+        let groups = Groups::new(config);
+        let uneven =
+            |borders: &[usize], open, opens| Framing::uneven(borders, 0, open, opens).unwrap();
+        let past = uneven(&[0, 19], false, true);
+        let with = uneven(&[0, 16], false, true);
+        let late = |start: usize| uneven(&[start, 16], true, false);
+        // A signal of one frame and the next, by itself and as the second of two.
+        let sound = (Framing::WHOLE, Framing::WHOLE);
+        let of = |before: Framing, now: Framing| {
+            [vec![(before, now)], vec![sound, (before, now)]].map(|signals| {
+                let of = |framing| {
+                    let mut interval = Interval::silent(framing);
+                    interval.settle(None, &groups);
+                    interval
+                };
+                let all: Vec<_> = signals.iter().map(|two| (of(two.0), of(two.1))).collect();
+                let told: Vec<Told> = all.iter().map(|two| (&two.1, Some(&two.0))).collect();
+                let (told, groups) = (&told, &groups);
+                refused(move || write(config, groups, told, &mut BitWriter::new()))
+            })
+        };
+        assert_eq!(of(past, late(3)), [false; 2]);
+        assert_eq!(of(with, late(0)), [false; 2]);
+        assert_eq!(of(late(3), Framing::even(2)), [false; 2]);
+        // Elsewhere, and where the class says that it is not told, or is.
+        assert_eq!(of(past, late(1)), [true; 2]);
+        assert_eq!(of(past, Framing::WHOLE), [true; 2]);
+        assert_eq!(of(with, Framing::WHOLE), [true; 2]);
+        assert_eq!(of(Framing::WHOLE, late(0)), [true; 2]);
     }
 
     #[test]

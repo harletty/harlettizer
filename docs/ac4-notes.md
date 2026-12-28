@@ -133,6 +133,15 @@ pseudocodes 90 and 102 to 105. Seen.
 envelope; what the model makes of it is 12 dB from what is played, so it is always
 "none", and an attack gets its own envelope by the borders alone.
 
+**An end that may be past its frame may also be with it.** The text says of such
+ends (part 1 §5.7.6.3.3.1) that they are not at the frame's, and moved by more than
+a QMF slot. `aspx_var_bord_right` and `aspx_var_bord_left` have a 0 all the same,
+which no table excludes and pseudocode 76 adds like any other; and streams have it.
+In the 17 elementary streams of the AC-4 Online Delivery Kit 1.6, 1231 of 4780 such
+ends are at 0, and 59 of the 260 starts that independent frames tell. Without it,
+envelopes of different lengths could not end with their frame unless the one before
+had not. *Ours.* Seen.
+
 **No level is below nought**, which leaves out the one form of a signal envelope
 along frequency, 0 and then a negative difference, that streams were seen to be
 read apart on. *Shared.*
