@@ -40,6 +40,35 @@ three decimals a report prints everywhere else, and the ruler of
 [`hz_cluster::motion`](../crates/hz-cluster/src/motion.rs) reports the same
 figures from either side.
 
+One sample was still wrong until December 2026. A block's end is its last
+sample, and the harness read one more, which is the next block's first: an
+update there counted a block early. The blocks it weighs ahead had the objects
+as they stood in the block being placed, and not as each of them leaves them.
+`xtask bench` had the first of the two the other way, a block late. All follow
+the encoder now, and over the synthesised scenes of this notebook, at twelve
+elements of the bitstream and 1280 samples a block, the mean the harness reports
+is the encoder's to the last digit that one prints (`bed712_40` with its bed
+free, which is what the encoder does there):
+
+| scene | encoder | harness before | harness now |
+|---|---|---|---|
+| `crowd40` | 0.0533 | 0.05325 | 0.05333 |
+| `broad40` | 0.0706 | 0.07248 | 0.07059 |
+| `burst40` | 0.0577 | 0.05760 | 0.05773 |
+| `class40` | 0.1399 | 0.14000 | 0.13992 |
+| `bed712_40` | 0.2241 | 0.22412 | 0.22409 |
+
+The tables below are not re-measured for this either: they were taken on earlier
+versions of the fold, which today's does not reproduce with or without it. What
+it is worth on them was measured on today's fold without its dead band, over the
+278 rows of the loudness rules, the windows, the classes, the seeding and the
+dominant candidate. A mean moves by 0.002 at most, and where two rows of a table
+change places by it they are within 0.002 of each other. A worst object moves by
+0.106 in two rows, of `class40z` at sixteen elements, and by less than 0.05 in the
+rest. The flips move more, by up to 1.4 a block: which way of holding the share
+between the classes flips least on `class40` at sixteen elements is not to be
+read from them.
+
 ## What makes an answer right
 
 Rendering is linear in the object signals. On a layout with `C` speakers, an

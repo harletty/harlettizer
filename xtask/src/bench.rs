@@ -43,7 +43,7 @@
 //! ranking. The ranking is the result, and `docs/clustering.md` is where it
 //! goes, once, with the scenes it was made on.
 
-use crate::cluster::{Audio, Track, programme_audio};
+use crate::cluster::{Audio, Track, last_sample, programme_audio};
 use crate::curves::objects_of;
 use hz_cluster::scene::{Loudness, PERCEPTION, Scene, Source};
 use hz_cluster::smooth::{SMOOTHING, Smoother};
@@ -270,8 +270,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The bed and the objects for one block, as the fold's scene has them.
-    fn sources(&self, state: &[Track]) -> Vec<Source> {
+    /// The bed and the objects for the block at `at`, as the fold's scene has
+    /// them: where its last sample leaves them.
+    fn sources(&self, state: &mut [Track], at: u64) -> Vec<Source> {
+        let end = last_sample(at, self.step, self.frames);
+        state.iter_mut().for_each(|track| track.advance(end));
         let mut sources = Vec::with_capacity(self.bed.len() + state.len());
         for (_, position) in self.bed {
             sources.push(Source {
@@ -331,8 +334,7 @@ impl Walk<'_> {
         let mut signal: Vec<f32> = Vec::new();
         let mut at = 0u64;
         while at < self.frames {
-            state.iter_mut().for_each(|track| track.advance(at));
-            let sources = self.sources(&state);
+            let sources = self.sources(&mut state, at);
             let frames = self.step.min(self.frames - at) as usize;
             previous.resize_with(sources.len(), || vec![0.0f32; self.channels]);
             for (index, source) in sources.iter().enumerate() {
@@ -389,6 +391,7 @@ impl Walk<'_> {
     ) -> Result<Vec<Vec<f32>>> {
         let mut out = vec![vec![0.0f32; self.frames as usize]; self.channels];
         let mut state = self.objects.to_vec();
+        let mut state_ahead = self.objects.to_vec();
         let channels = self.channels_of();
         let mut scene = Scene::weighed(sample_rate, loudness)?;
         let mut ahead = Scene::weighed(sample_rate, loudness)?;
@@ -406,8 +409,7 @@ impl Walk<'_> {
         let mut block = 0u64;
         let mut at = 0u64;
         while at < self.frames {
-            state.iter_mut().for_each(|track| track.advance(at));
-            let sources = self.sources(&state);
+            let sources = self.sources(&mut state, at);
             let frames = self.step.min(self.frames - at) as usize;
 
             // The scene, and each object's signal, as the encoder has them.
@@ -433,11 +435,13 @@ impl Walk<'_> {
                 && smoother.recorded() < blocks
             {
                 let later = smoother.recorded() * self.step;
+                let frames = self.step.min(self.frames - later);
                 ahead.start();
+                let sources = self.sources(&mut state_ahead, later);
                 for (index, source) in sources.iter().enumerate() {
                     ahead.push(
                         source,
-                        self.audio.samples_of(channels[index], later, self.step),
+                        self.audio.samples_of(channels[index], later, frames),
                     );
                 }
                 let read: Vec<f64> = ahead.finish().iter().map(|o| o.energy).collect();
@@ -655,7 +659,7 @@ fn score(out: &Path, sheet: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::tests::{CASES, FRAMES, STEP, full_scale, updates};
+    use crate::cluster::tests::{CASES, FRAMES, STEP, full_scale, louder_at, updates};
 
     /// In the reference, to which the rest is compared.
     #[test]
@@ -687,5 +691,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Four objects, one silent until `sample`, in blocks of 1,280 samples of
+    /// the first 6,000: the reference, and the fold into three elements. `baked`,
+    /// it is the audio that is silent until then, and nothing is said of it.
+    fn rendered(sample: u64, baked: bool) -> [Vec<Vec<f32>>; 2] {
+        let layout = Layout::surround_7_1_4();
+        let panner = Panner::new(&layout).unwrap();
+        let place =
+            |pos: &str| format!("\n  - ID: 10\n    samplePos: 0\n    pos: {pos}\n    gain: 0");
+        let late = if baked {
+            place("[1, 1, 0]")
+        } else {
+            louder_at(sample)
+        };
+        let objects = [
+            late,
+            place("[-1, 1, 0]"),
+            place("[0, -1, 1]"),
+            place("[1, -1, 0]"),
+        ]
+        .map(|events| Track::new(updates("bench-ends", &events)));
+        let noise = |n: u64| (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 42) as i32 - (1 << 21);
+        let audio = Audio {
+            samples: (0..4 * 8000u64)
+                .map(|n| match n % 4 {
+                    0 if baked && n / 4 < sample => 0,
+                    channel => noise(n) >> channel,
+                })
+                .collect(),
+            channels: 4,
+            frames: 8000,
+            rate: 48_000,
+        };
+        let walk = Walk {
+            objects: &objects,
+            audio: &audio,
+            bed: &[],
+            lfe: None,
+            first_object: 0,
+            frames: 6000,
+            step: 1280,
+            panner: &panner,
+            channels: layout.channels(),
+            lfe_channel: 3,
+        };
+        let fold = walk.folded(Loudness::Flat, Weighting::Fitted, 3, 48_000.0);
+        [walk.reference(), fold.unwrap()]
+    }
+
+    /// An update at the first sample of a block is that block's, for what is
+    /// folded and for what is weighed ahead of it, and one past the seconds
+    /// asked for is nobody's: the same comes out as when the audio itself is
+    /// silent until then.
+    #[test]
+    fn a_block_is_what_its_last_sample_says() {
+        for sample in [1280, 2560, 3840, 5120, 6000] {
+            assert!(
+                rendered(sample, false) == rendered(sample, true),
+                "{sample}"
+            );
+        }
+        // And within a block, that whole block has it.
+        assert!(rendered(3839, false) == rendered(2560, false));
+        assert!(rendered(5999, false) == rendered(5120, false));
     }
 }

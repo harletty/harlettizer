@@ -539,6 +539,7 @@ pub fn run(options: Options) -> Result<()> {
     // reads goes into the smoother, which is what the placement is steered
     // by — see `hz_cluster::smooth`.
     let mut ahead = Scene::weighed(f64::from(sample_rate), steer)?;
+    let mut state_ahead = state.clone();
     let mut smoother = Smoother::new(smoothing);
     let total_blocks = audio.frames.div_ceil(step.max(1));
     // The block as it arrives: the last block's scene, whose positions are
@@ -578,17 +579,15 @@ pub fn run(options: Options) -> Result<()> {
 
     let mut at = 0u64;
     while at < audio.frames {
-        // Everything the mix said up to the **end** of this block, which is
-        // the state `harlettizer encode` folds by: it reads a span and holds
-        // where every object was when the span ended. Taking the state at the
+        // Everything the mix said up to the **last sample** of this block —
+        // [`build`] takes each object there — which is the state `harlettizer
+        // encode` folds by: it reads a span and holds where every object was
+        // when the span ended. Taking the state at the
         // block's start instead left the two folding different scenes — most
         // visibly at the first block, where a master whose first statements
         // land a few samples in was folded with every object at the default
         // centre, and the warm start then carried a different numbering
         // through the whole programme. See `docs/clustering.md`.
-        for track in &mut state {
-            track.advance(at.saturating_add(step));
-        }
 
         // The bed first, pinned, then the objects — the same order the encoder
         // builds its scene in, so the two agree about which element is which.
@@ -606,7 +605,7 @@ pub fn run(options: Options) -> Result<()> {
             &mut scene,
             &bed,
             beds,
-            &state,
+            &mut state,
             &audio,
             first_object,
             at,
@@ -618,7 +617,7 @@ pub fn run(options: Options) -> Result<()> {
             &mut judge,
             &bed,
             beds,
-            &state,
+            &mut state,
             &audio,
             first_object,
             at,
@@ -631,7 +630,7 @@ pub fn run(options: Options) -> Result<()> {
         // there when it does. Only the energy looks around — the geometry is
         // this block's own, so nothing that merely moves leads the audio. See
         // `hz_cluster::smooth`. The blocks the window reaches ahead are read
-        // here, in order, with the objects as they stand now.
+        // here, in order, with the objects as they stand when each ends.
         while smoother.recorded() <= blocks + smoothing.ahead as u64
             && smoother.recorded() < total_blocks
         {
@@ -639,7 +638,7 @@ pub fn run(options: Options) -> Result<()> {
                 &mut ahead,
                 &bed,
                 beds,
-                &state,
+                &mut state_ahead,
                 &audio,
                 first_object,
                 smoother.recorded() * step,
@@ -1054,13 +1053,14 @@ struct Placing {
     pin: bool,
 }
 
-/// One block's scene: the bed first, pinned or free, then the objects.
+/// One block's scene: the bed first, pinned or free, then the objects, as the
+/// last sample of the block has them.
 #[allow(clippy::too_many_arguments)]
 fn build(
     scene: &mut Scene,
     bed: &[(usize, [f64; 3])],
     beds: Placing,
-    state: &[Track],
+    state: &mut [Track],
     audio: &Audio,
     first_object: usize,
     at: u64,
@@ -1078,12 +1078,21 @@ fn build(
             audio.samples_of(*channel, at, step),
         );
     }
-    for (index, track) in state.iter().enumerate() {
+    let end = last_sample(at, step, audio.frames);
+    for (index, track) in state.iter_mut().enumerate() {
+        track.advance(end);
         scene.push(
             &track.source(),
             audio.samples_of(first_object + index, at, step),
         );
     }
+}
+
+/// The last sample of the block of `step` from `at`, of the `frames` there are:
+/// what the encoders take a block's state from. An update on the next one is
+/// the next block's, and there is none past the end.
+pub(crate) fn last_sample(at: u64, step: u64, frames: u64) -> u64 {
+    at.saturating_add(step).min(frames).saturating_sub(1)
 }
 
 /// One object, walked forward through its updates as the encoders have them.
@@ -1287,6 +1296,14 @@ pub(crate) mod tests {
         objects.remove(0)
     }
 
+    /// The events of an object that is silent until `sample`.
+    pub(crate) fn louder_at(sample: u64) -> String {
+        format!(
+            "\n  - ID: 10\n    samplePos: 0\n    pos: [1, 1, 0]\n    gain: -inf\n  - ID: 10\n    \
+             samplePos: {sample}\n    gain: 0"
+        )
+    }
+
     pub(crate) fn full_scale() -> Audio {
         Audio {
             samples: vec![1 << 22; FRAMES as usize],
@@ -1354,7 +1371,7 @@ pub(crate) mod tests {
             let curve = Curve::new(&updates);
             let mut state = [Track::new(updates)];
             for (at, gain) in [(0, first), (FRAMES - STEP, last)] {
-                state[0].advance(at + STEP);
+                state[0].advance(last_sample(at, STEP, FRAMES));
                 let source = state[0].source();
                 assert!((source.gain - gain).abs() < 1e-12, "{events} at {at}");
                 let theirs = curve.segment(at, &mut 0).at(at);
@@ -1365,10 +1382,34 @@ pub(crate) mod tests {
 
                 let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
                 let beds = Placing { pin: true };
-                build(&mut scene, &[], beds, &state, &audio, 0, at, STEP);
+                build(&mut scene, &[], beds, &mut state, &audio, 0, at, STEP);
                 let heard = scene.finish()[0].energy > 0.0;
                 assert_eq!(heard, gain > 0.0, "{events} at {at}");
             }
         }
+    }
+
+    /// An update counts from the block it falls in, not from the one that ends
+    /// just before it, and one past the end counts nowhere: 2,048 samples in
+    /// blocks of 1,280, the last of them short.
+    #[test]
+    fn a_block_is_what_its_last_sample_says() {
+        let audio = full_scale();
+        for (sample, heard) in [
+            (1279, [true, true]),
+            (1280, [false, true]),
+            (2047, [false, true]),
+            (2048, [false, false]),
+        ] {
+            let mut state = [Track::new(updates("cluster-ends", &louder_at(sample)))];
+            let mut scene = Scene::weighed(48_000.0, Loudness::Flat).unwrap();
+            let beds = Placing { pin: true };
+            let read = [0, 1280].map(|at| {
+                build(&mut scene, &[], beds, &mut state, &audio, 0, at, 1280);
+                scene.finish()[0].energy > 0.0
+            });
+            assert_eq!(read, heard, "{sample}");
+        }
+        assert_eq!(last_sample(5, u64::MAX, u64::MAX), u64::MAX - 1);
     }
 }
