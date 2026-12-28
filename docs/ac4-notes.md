@@ -26,6 +26,8 @@ The first rule is to not write what can be read in two ways.
 | Presentation identifiers above 31 | refused: they need the last byte of the `dac4` presentation |
 | Noise fill, `b_snf_data_exists` 1 | nothing: a band without lines is silent |
 | `aspx_limiter` 0, `aspx_tsg_ptr` other than none, `aspx_balance` 1, `aspx_preflat` 1, interleaved coding and companding | 1, none, 0, 0, none ([below](#above-a-crossover)) |
+| A group of several blocks behind a shorter block | that first block has scale factors of its own ([above](#transform)) |
+| `b_enable_mdct_stereo_proc` 1, `var_coding_config` 1 | signals coded alone, each with its own `sf_info()` |
 
 ## Frames and metadata
 
@@ -175,3 +177,21 @@ its own group and by 4 dB at most. So the levels of a group with a tone, and of
 those the limiter has beside it, are written for what comes out behind it to be
 what was there. *Ours*, from pseudocodes 94 to 101. A tone of full scale is the
 loudest that can be said.
+
+## The coded signals
+
+**Their order** (part 2 pseudocode 14a). With more than three full-band signals,
+the last two of the channel element, or three if the count is odd, come first at
+the input of A-JOC. *Shared* at first; settled: with 4, 7 and 9 signals, all
+different, MacinDecode puts each object out as its own signal. baka-ac4 puts out
+the order of the element.
+
+**The order of the activity mask** (part 2 §6.3.4.2). A flag for each full-band
+signal in the order of the channel element, not that of the inputs; the syntax
+counts no flag for the LFE. *Ours.* A signal is silent in a frame when none of
+its lines is coded, for want of sound or of bits. Seen: streams whose signals fall
+silent in turn are accepted, and baka-ac4 gives the end of each sound whole;
+neither says what it read.
+
+**The odd signal**: the last three signals are coded as a pair and one alone
+(`var_coding_config` 0). baka-ac4 does not decode the other way.
