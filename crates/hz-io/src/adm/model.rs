@@ -184,16 +184,31 @@ pub struct AudioChannelFormat {
 
 impl AudioChannelFormat {
     /// The blocks in the order of their times, which is the one that says which
-    /// comes before which, whatever order the document has them in.
+    /// comes before which, whatever order the document has them in; of two at the
+    /// same time, that of the document.
+    ///
+    /// By their times as they are, and not by the samples these come to: once the
+    /// start of the object is added, two at one sample can be at two, and two at
+    /// two at one. So the samples that [`Self::placed`] has them at are in this
+    /// order as well, wherever the object starts.
     pub fn in_order(&self, sample_rate: u32) -> Vec<&AudioBlockFormat> {
         let mut blocks: Vec<_> = self.blocks.iter().collect();
-        blocks.sort_by_key(|block| block.start(sample_rate));
+        blocks.sort_by_key(|block| {
+            block
+                .rtime
+                .map_or((0, 0), |time| time.in_parts(sample_rate))
+        });
         blocks
     }
 
     /// The blocks that place an object, in the order of their times, and where:
-    /// what the encoders and a conversion to a master set both take of them. Their
-    /// times count from `start`, that of the `audioObject`.
+    /// what the encoders, a conversion to a master set and `--curves` all take of
+    /// them. Their times count from `start`, that of the `audioObject`: here they
+    /// are added to it, and rounded, and nowhere else.
+    ///
+    /// They come in the order of the blocks, and their samples with them. An object
+    /// arrives before the next block does anything, at the same sample too; of
+    /// updates at one sample the last is the one in force.
     ///
     /// # Before the first position
     ///
@@ -361,11 +376,6 @@ pub struct AudioBlockFormat {
 }
 
 impl AudioBlockFormat {
-    /// The sample it starts at, counted from the start of its `audioObject`.
-    pub fn start(&self, sample_rate: u32) -> u64 {
-        self.rtime.map_or(0, |start| start.to_samples(sample_rate))
-    }
-
     /// Whether it says itself how long the object takes, or that it takes no time.
     fn jumps(&self) -> bool {
         self.jump_position.is_some_and(|jump| jump.flag)

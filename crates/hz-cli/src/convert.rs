@@ -382,7 +382,7 @@ mod tests {
             "spelled.wav",
             |adm| {
                 for block in &mut adm.channel_formats[2].blocks {
-                    block.rtime = at(3001 + block.start(48_000));
+                    block.rtime = at(3001 + Time::sum_to_samples(block.rtime, 48_000));
                 }
             },
             |n, channel, sample| match channel == 2 && !(3001..7007).contains(&n) {

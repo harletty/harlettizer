@@ -103,29 +103,39 @@ impl Time {
         }
     }
 
+    /// This time in whole samples, and what is over in parts of 2⁶⁴: up to the next
+    /// part, so that a half is no less than one.
+    ///
+    /// Of two times the later one has more of them. They are what
+    /// [`Self::sum_to_samples`] adds up, so that times in this order are at samples
+    /// in this order, whatever is added to them all.
+    pub fn in_parts(self, sample_rate: u32) -> (u128, u128) {
+        let rate = u128::from(sample_rate);
+        let (seconds, numerator, denominator) = match self {
+            Self::Fractional {
+                whole_seconds,
+                numerator,
+                denominator,
+            } => (whole_seconds, numerator, denominator),
+            Self::Decimal { nanos, .. } => (0, nanos, NANOS_PER_SECOND),
+        };
+        let whole = u128::from(seconds) * rate;
+        if denominator == 0 {
+            return (whole, 0);
+        }
+        let (samples, denominator) = (u128::from(numerator) * rate, u128::from(denominator));
+        let parts = ((samples % denominator) << 64).div_ceil(denominator);
+        (whole + samples / denominator, parts)
+    }
+
     /// The sample that times one after the other come to, rounded once: each
     /// rounded on its own, two of them can be a sample out.
     pub fn sum_to_samples(times: impl IntoIterator<Item = Self>, sample_rate: u32) -> u64 {
-        let rate = u128::from(sample_rate);
-        // Whole samples, and what is over in parts of 2⁶⁴: up to the next part,
-        // so that a half is no less than one.
-        let (mut whole, mut parts) = (0u128, 0u128);
+        let (mut whole, mut parts) = (0, 0);
         for time in times {
-            let (seconds, numerator, denominator) = match time {
-                Self::Fractional {
-                    whole_seconds,
-                    numerator,
-                    denominator,
-                } => (whole_seconds, numerator, denominator),
-                Self::Decimal { nanos, .. } => (0, nanos, NANOS_PER_SECOND),
-            };
-            whole += u128::from(seconds) * rate;
-            if denominator > 0 {
-                let (samples, denominator) =
-                    (u128::from(numerator) * rate, u128::from(denominator));
-                whole += samples / denominator;
-                parts += ((samples % denominator) << 64).div_ceil(denominator);
-            }
+            let of = time.in_parts(sample_rate);
+            whole += of.0;
+            parts += of.1;
         }
         narrow(whole + ((parts + (1 << 63)) >> 64))
     }

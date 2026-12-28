@@ -482,9 +482,8 @@ pub fn curve_blocks(
     redrawn: &mut Redrawn,
 ) {
     // As every reader of them takes them: see [`crate::path::Path::new`].
-    channel_format
-        .blocks
-        .sort_by_key(|block| block.start(sample_rate));
+    let blocks = channel_format.in_order(sample_rate);
+    channel_format.blocks = blocks.into_iter().cloned().collect();
     let mut keyframes = keyframes_of(channel_format, start, sample_rate);
     let source = keyframes.clone();
     let blocks = &channel_format.blocks;
@@ -533,8 +532,8 @@ pub fn curve_blocks(
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
             }
-            // Of all of them, the source's own too: two at one sample stay in order
-            // only if both times are whole numbers of samples.
+            // Of all of them, the source's own too: in whole samples from the start
+            // they are in the order, and as far apart, as the updates are.
             block.rtime = Some(since(keyframe.sample_pos));
             // One that states no jump takes as long as it lasts, which is until
             // the next update: a drawn one can come sooner than its own did.
