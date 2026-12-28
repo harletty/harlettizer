@@ -135,7 +135,7 @@ pub fn parts_of(path: &Path, source: &Source) -> Result<Vec<Part>> {
             }
             TypeDefinition::Objects => rest.push(Part::Object {
                 channel: track.source_channel,
-                keyframes: keyframes_of(track.format, described.sample_rate),
+                keyframes: keyframes_of(track.format, track.start, described.sample_rate),
             }),
             other => eprintln!("note: track {} is `{other}` audio; left out", track.number),
         }

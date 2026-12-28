@@ -3,7 +3,9 @@
 //! The audio is carried sample for sample. A master's component is 24-bit
 //! big-endian and a BW64's is little-endian, which is a byte order and not a
 //! conversion: every sample that goes in comes out, and nothing is scaled,
-//! dithered or rounded on the way.
+//! dithered or rounded on the way. Only what a track of an ADM file holds while
+//! its `audioObject` does not sound is left out, as every reader of the file
+//! leaves it out: a master set has no other way to say when an object starts.
 
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
@@ -14,7 +16,7 @@ use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavReader, WavWriter};
 use hz_io::master::MasterSet;
 use hz_io::project;
 use hz_programme::part::Redrawn;
-use hz_programme::source::{Reader, curve_blocks};
+use hz_programme::source::{Described, Reader, Sounds, curve_blocks};
 use std::path::{Path, PathBuf};
 
 /// Frames per block. Large enough that the per-call cost disappears, small
@@ -149,7 +151,7 @@ fn curve(adm: &mut AudioFormatExtended, sample_rate: u32, frames: u64, reader: R
 
 fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     let mut reader = WavReader::open(input)?;
-    let mut description = bw64::read(input, &reader)?
+    let description = bw64::read(input, &reader)?
         .ok_or_else(|| Error::malformed(input, "no ADM: this is a plain WAV"))?;
     // Before any of the three files is written.
     reader.check_whole()?;
@@ -170,9 +172,15 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
 
     let source = *reader.format();
     let sample_rate = source.pcm.sample_rate_hz();
+    let mut described = Described {
+        chna: description.chna,
+        adm: description.parsed.adm,
+        sample_rate,
+    };
+    let sounds = Sounds::of(input, &described, source.pcm.channels, reader.frames())?;
     if curves {
         curve(
-            &mut description.parsed.adm,
+            &mut described.adm,
             sample_rate,
             reader.frames(),
             Reader::Encoder,
@@ -180,8 +188,8 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     }
     let recovered = project::to_master(
         input,
-        &description.chna,
-        description.adm(),
+        &described.chna,
+        &described.adm,
         sample_rate,
         source.pcm.channels,
     )?;
@@ -218,11 +226,14 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
     )?;
     let channels = source.pcm.channels as usize;
     let mut block = vec![0i32; BLOCK_FRAMES * channels];
+    let mut at = 0;
     loop {
         let frames = reader.read_frames(&mut block)?;
         if frames == 0 {
             break;
         }
+        sounds.silence(&mut block[..frames * channels], channels, at);
+        at += frames as u64;
         writer.write_frames(&block[..frames * channels])?;
     }
     writer.finish()?;
@@ -250,5 +261,242 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
 fn report(notes: &[String]) {
     for note in notes {
         eprintln!("note: {note}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures;
+    use hz_io::adm::model::Position;
+    use hz_io::adm::time::Time;
+    use hz_programme::source::Source;
+    use hz_programme::{Part, parts_of};
+    use hz_render::Keyframe;
+
+    /// The master `input` as a BW64 file `name` beside it, its description as
+    /// `edit` leaves it, and the sample `n` of a channel as
+    /// `sound(n, channel, sample)` has it.
+    fn bw64_with(
+        input: &Path,
+        name: &str,
+        edit: impl Fn(&mut AudioFormatExtended),
+        sound: impl Fn(u64, usize, i32) -> i32,
+    ) -> PathBuf {
+        let converted = input.with_file_name("converted.wav");
+        run(input, &converted, 0, false).unwrap();
+        let mut reader = WavReader::open(&converted).unwrap();
+        let mut description = bw64::read(&converted, &reader).unwrap().unwrap();
+        edit(&mut description.parsed.adm);
+        let chunks = bw64::chunks(&description.chna, description.adm());
+        let layout = [
+            Slot::Ds64,
+            Slot::Fmt,
+            Slot::Other(chunks[0].clone()),
+            Slot::Data,
+            Slot::Other(chunks[1].clone()),
+        ];
+        let path = input.with_file_name(name);
+        let format = *reader.format();
+        let mut writer =
+            WavWriter::create_with_layout(&path, RiffKind::Bw64, format, &layout).unwrap();
+        let channels = format.pcm.channels as usize;
+        let mut samples = vec![0; reader.frames() as usize * channels];
+        assert_eq!(
+            reader.read_frames(&mut samples).unwrap() as u64,
+            reader.frames()
+        );
+        for (index, sample) in samples.iter_mut().enumerate() {
+            *sample = sound((index / channels) as u64, index % channels, *sample);
+        }
+        writer.write_frames(&samples).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    /// What an encoder is given of this input: the samples, and the updates of
+    /// each of its objects.
+    fn heard(path: &Path) -> (Vec<i32>, Vec<Vec<Keyframe>>) {
+        let mut source = Source::open(path, None).unwrap();
+        let parts = parts_of(path, &source).unwrap().into_iter();
+        let updates = parts.filter_map(|part| match part {
+            Part::Object { keyframes, .. } => Some(keyframes),
+            _ => None,
+        });
+        let updates = updates.collect();
+        let frames = source.frames() as usize;
+        let mut samples = vec![0; frames * source.channels()];
+        // In reads that end before and after the ones that silence starts in.
+        let (mut got, stride) = (0, source.channels());
+        while got < frames {
+            let end = (got + 700).min(frames);
+            got += source
+                .fill(&mut samples[got * stride..end * stride], end - got)
+                .unwrap();
+        }
+        (samples, updates)
+    }
+
+    const FRAMES: u64 = 9000;
+
+    fn at(sample: u64) -> Option<Time> {
+        Some(Time::at_sample(sample, 48_000))
+    }
+
+    /// An `audioObject` that starts late and ends early is the same programme as
+    /// one that lasts all through, with silence for the rest and later blocks:
+    /// for a reader of the file, and of the master set it is converted to.
+    #[test]
+    fn an_object_sounds_from_its_start_for_its_duration() {
+        let dir = fixtures::scratch("convert", "object-times");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
+        // The LFE's object is the first, and then those of the objects.
+        let stated = bw64_with(
+            &input,
+            "stated.wav",
+            |adm| (adm.objects[2].start, adm.objects[2].duration) = (at(3001), at(4006)),
+            |_, _, sample| sample,
+        );
+        let spelled = bw64_with(
+            &input,
+            "spelled.wav",
+            |adm| {
+                for block in &mut adm.channel_formats[2].blocks {
+                    block.rtime = at(3001 + block.start(48_000));
+                }
+            },
+            |n, channel, sample| match channel == 2 && !(3001..7007).contains(&n) {
+                true => 0,
+                false => sample,
+            },
+        );
+        let expected = heard(&spelled);
+        assert_ne!(expected, heard(&input));
+        assert_eq!(expected.1[1][0].sample_pos, 3001);
+        assert!(heard(&stated) == expected);
+        let set = dir.join("again.atmos");
+        run(&stated, &set, 0, false).unwrap();
+        assert!(heard(&set) == expected);
+    }
+
+    /// Two that share a track are fine at the same time, and refused at others,
+    /// before anything is written.
+    #[test]
+    fn objects_that_share_a_track_at_different_times_are_refused() {
+        let dir = fixtures::scratch("convert", "shared-track");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
+        for (start, fine) in [(0, true), (4000, false)] {
+            let shared = bw64_with(
+                &input,
+                "shared.wav",
+                |adm| {
+                    let mut other = adm.objects[1].clone();
+                    other.id = "AO_1FFF".into();
+                    other.start = at(start);
+                    adm.objects.push(other);
+                },
+                |_, _, sample| sample,
+            );
+            assert_eq!(Source::open(&shared, None).is_ok(), fine);
+            let set = dir.join("shared.atmos");
+            assert_eq!(run(&shared, &set, 0, false).is_ok(), fine);
+            assert_eq!(set.exists(), fine);
+            let _ = std::fs::remove_file(set);
+        }
+    }
+
+    /// A block without `jumpPosition` is moved to all through its duration, in
+    /// the file and in the master set it is converted to.
+    #[test]
+    fn a_block_that_states_no_jump_is_a_movement() {
+        let dir = fixtures::scratch("convert", "no-jump");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
+        let moved = bw64_with(
+            &input,
+            "moved.wav",
+            |adm| {
+                let blocks = &mut adm.channel_formats[1].blocks;
+                blocks.truncate(3);
+                for (index, block) in blocks.iter_mut().enumerate() {
+                    let x = [-1.0, 1.0, 1.0][index];
+                    block.position = Some(Position::Cartesian { x, y: 0.0, z: 0.0 });
+                    block.rtime = at(index as u64 * 3000);
+                    block.duration = at(3000);
+                    block.jump_position = None;
+                }
+            },
+            |_, _, sample| sample,
+        );
+        let ramps = |path: &Path| -> Vec<u32> {
+            let updates = heard(path).1;
+            updates[0].iter().map(|k| k.ramp_samples).collect()
+        };
+        assert_eq!(ramps(&moved), [0, 3000, 0]);
+        let set = dir.join("moved.atmos");
+        run(&moved, &set, 0, false).unwrap();
+        assert_eq!(ramps(&set), [0, 3000, 0]);
+    }
+
+    /// How loud an object is before it is told where is kept, at its first
+    /// place, and a later block without one is passed over: in the file and in
+    /// the master set it is converted to.
+    #[test]
+    fn a_level_before_the_first_place_is_kept_and_a_later_one_is_not() {
+        let dir = fixtures::scratch("convert", "early-level");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
+        let early = bw64_with(
+            &input,
+            "early.wav",
+            |adm| {
+                let blocks = &mut adm.channel_formats[1].blocks;
+                blocks.truncate(4);
+                let said = [
+                    (None, Some(0.0)),
+                    (Some(-1.0), None),
+                    (None, Some(0.0)),
+                    (Some(1.0), None),
+                ];
+                for (index, block) in blocks.iter_mut().enumerate() {
+                    let (x, gain) = said[index];
+                    block.position = x.map(|x| Position::Cartesian { x, y: 0.0, z: 0.0 });
+                    block.gain = gain;
+                    block.rtime = at(index as u64 * 2000);
+                    block.duration = at(2000);
+                    block.jump_position = None;
+                }
+            },
+            |_, _, sample| sample,
+        );
+        let said = |path: &Path| -> Vec<_> {
+            let updates = heard(path).1;
+            let updates = updates[0].iter();
+            updates
+                .map(|k| (k.sample_pos, k.position[0], k.gain, k.ramp_samples))
+                .collect()
+        };
+        let expected = [
+            (0, -1.0, 0.0, 0),
+            (2000, -1.0, 1.0, 2000),
+            (6000, 1.0, 1.0, 2000),
+        ];
+        assert_eq!(said(&early), expected);
+        let set = dir.join("early.atmos");
+        run(&early, &set, 0, false).unwrap();
+        assert_eq!(said(&set), expected);
+    }
+
+    /// The events of a master are at samples of its audio, whatever rate its
+    /// metadata declares.
+    #[test]
+    fn a_masters_events_are_at_samples_of_its_audio() {
+        let dir = fixtures::scratch("convert", "rates");
+        let input = fixtures::master_of_objects(&dir, FRAMES as usize, 1);
+        let expected = heard(&input);
+        let metadata = dir.join("m.atmos.metadata");
+        let text = std::fs::read_to_string(&metadata).unwrap();
+        let other = text.replace("sampleRate: 48000", "sampleRate: 96000");
+        assert_ne!(other, text);
+        std::fs::write(&metadata, other).unwrap();
+        assert!(heard(&input) == expected);
     }
 }

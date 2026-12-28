@@ -149,6 +149,7 @@ events carry on from one another, so `convert` states all of them on each.
 
 A block of an object that gives no position is passed over, by the encoders and by
 `convert`, which says how many it left out. The block before it stays in force.
+Before the first position, one that states a gain counts: see below.
 
 ## Polar positions convert now
 
@@ -178,6 +179,34 @@ cargo run -p hz-cli -- convert out.atmos out_adm.wav
 ear-utils regenerate out_adm.wav regen.wav     # reads and rebuilds ours
 ear-render -s 0+5+0 out_adm.wav rendered.wav   # renders ours
 ```
+
+## When an object sounds, and how it moves
+
+The blocks of an `audioObject` count from its `start` (BS.2076-2 § 5.4.1,
+BS.2127-0 § 6.5). What its tracks hold before that, or from the end of its
+`duration` on, is silence, to the sample: for every encoder and for `convert`,
+and for a bed as for an object. One that states neither sounds all through. A
+track of objects that sound at different times is refused: a stream has one
+element for it.
+
+A duration past the end of the file is to its end. So is one that is short of it
+by no more than five digits of a second can be, in a file that writes its times
+in decimals: over 48 kHz that is a sample or two, which would be lost.
+
+A block without `jumpPosition`, or with it 0, is moved to all through its
+`duration`; with it 1 the object is there at once, or after `interpolationLength`
+(BS.2076-2 § 10.3). The first block of a channel has nothing to move from, and
+neither has one that starts after a gap: the object is there at once (BS.2127-0 §
+7.2). An `interpolationLength` after a gap is kept, where BS.2127 has a jump. A
+block that says again where the object already is moves nothing. A TrueHD stream
+states one ramp of at most 2047 samples for all of its objects, so without
+`--curves` `encode` reaches the end of a longer move early.
+
+BS.2076 has every block of an object give a position. One that does not can still
+have a gain before the first that does, in a master set or in an ADM file: it is
+that loud at its first position until then, and silent if that is what it says.
+Where nothing is said of it before, it is as its first block says from the first
+sample on.
 
 ## Two ways to say when, and only one of them is exact
 

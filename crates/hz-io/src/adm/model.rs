@@ -148,6 +148,13 @@ pub struct AudioObject {
     pub track_uid_refs: Vec<String>,
 }
 
+impl AudioObject {
+    /// The sample it starts at, from which its blocks count.
+    pub fn first_sample(&self, sample_rate: u32) -> u64 {
+        self.start.map_or(0, |start| start.to_samples(sample_rate))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioPackFormat {
     pub id: String,
@@ -182,6 +189,78 @@ pub struct AudioChannelFormat {
     pub blocks: Vec<AudioBlockFormat>,
 }
 
+impl AudioChannelFormat {
+    /// The blocks in the order of their times, which is the one that says which
+    /// comes before which, whatever order the document has them in.
+    pub fn in_order(&self, sample_rate: u32) -> Vec<&AudioBlockFormat> {
+        let mut blocks: Vec<_> = self.blocks.iter().collect();
+        blocks.sort_by_key(|block| block.start(sample_rate));
+        blocks
+    }
+
+    /// The blocks that place an object, in the order of their times, and where:
+    /// what the encoders and a conversion to a master set both take of them.
+    ///
+    /// # Before the first position
+    ///
+    /// An object can be told how loud it is before it is told where: a master
+    /// switches it off at the start, and says where it is once it sounds. Those
+    /// blocks are kept, at the first place it is given, where it is not as loud
+    /// in them as it is there. Those before one states a gain say nothing, and
+    /// are left out; after it, a block that states none has a gain of 1, as
+    /// anywhere else.
+    ///
+    /// A block without a position after that is left out: the one before it
+    /// stays in force.
+    pub fn placed(&self, sample_rate: u32) -> Vec<Placed<'_>> {
+        let blocks = self.in_order(sample_rate);
+        let first = blocks
+            .iter()
+            .enumerate()
+            .find_map(|(index, block)| Some((index, block.position?)));
+        let Some((first, place)) = first else {
+            return Vec::new();
+        };
+        let gain = |block: &AudioBlockFormat| block.gain.unwrap_or(1.0);
+        let stated = blocks[..first].iter().position(|b| b.gain.is_some());
+        let early = stated.filter(|&stated| {
+            let mut before = blocks[stated..first].iter();
+            before.any(|block| gain(block) != gain(blocks[first]))
+        });
+        let mut out: Vec<Placed> = Vec::with_capacity(blocks.len());
+        for (index, &block) in blocks.iter().enumerate() {
+            let early = early.is_some_and(|early| (early..first).contains(&index));
+            let Some(position) = block.position.or(early.then_some(place)) else {
+                continue;
+            };
+            // What the object moves from, if anything: BS.2127-0 § 7.2 has it
+            // there at once after a gap. A block that does not say where the
+            // object is still says that there is none.
+            let touches = index
+                .checked_sub(1)
+                .is_some_and(|before| !block.starts_after_a_gap(blocks[before], sample_rate));
+            let ramp = block.ramp(position, out.last().filter(|_| touches), sample_rate);
+            out.push(Placed {
+                block,
+                position,
+                ramp,
+            });
+        }
+        out
+    }
+}
+
+/// A block that places an object: see [`AudioChannelFormat::placed`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placed<'a> {
+    pub block: &'a AudioBlockFormat,
+    /// The block's own, or for one that has none the first the object is given.
+    pub position: Position,
+    /// How many samples it takes to get there, from the block's start; 0 where
+    /// it is there at once.
+    pub ramp: u32,
+}
+
 /// One object update: where it is, how loud, and for how long.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioBlockFormat {
@@ -205,6 +284,69 @@ pub struct AudioBlockFormat {
     /// What a master set says about how the object is to be rendered, beyond
     /// where it is — carried for the fold, not written to the description.
     pub hints: Option<RenderHints>,
+}
+
+impl AudioBlockFormat {
+    /// The sample it starts at, counted from the start of its `audioObject`.
+    pub fn start(&self, sample_rate: u32) -> u64 {
+        self.rtime.map_or(0, |start| start.to_samples(sample_rate))
+    }
+
+    /// Whether the block before this one ends before it starts. One of no
+    /// duration does not end. Two times cut to five digits of a second and
+    /// rounded to samples can leave that much between blocks that touch.
+    fn starts_after_a_gap(&self, before: &Self, sample_rate: u32) -> bool {
+        let rounding = 1 + u64::from(sample_rate.div_ceil(50_000));
+        before.duration.is_some_and(|duration| {
+            let end = before.start(sample_rate);
+            let end = end.saturating_add(duration.to_samples(sample_rate));
+            end.saturating_add(rounding) < self.start(sample_rate)
+        })
+    }
+
+    /// How many samples an object takes to get where this block says, from the
+    /// block's start; 0 where it is there at once. BS.2076-2 § 10.3: with
+    /// `jumpPosition` set it jumps, or gets there over `interpolationLength`;
+    /// without, it moves there all through the block. `previous` is the block it
+    /// was placed by before: without one there is nowhere to move from, and
+    /// moving to where it has already got is no move. Left a ramp, a still object
+    /// cut in blocks would lend its length to the others of a stream that states
+    /// one for all.
+    fn ramp(&self, position: Position, previous: Option<&Placed>, sample_rate: u32) -> u32 {
+        let samples = |time: Option<Time>| {
+            time.map_or(0, |length| {
+                // One longer than this holds is as long as it holds.
+                u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
+            })
+        };
+        if let Some(jump) = self.jump_position.filter(|jump| jump.flag) {
+            return samples(jump.interpolation_length);
+        }
+        let Some(&Placed {
+            block: previous,
+            position: from,
+            ..
+        }) = previous
+        else {
+            return 0;
+        };
+        let taken = match previous.jump_position.filter(|jump| jump.flag) {
+            Some(jump) => jump.interpolation_length,
+            None => previous.duration,
+        };
+        // A sample over is the two times rounded each on its own: 1602 after
+        // 1602 is a block that starts at 3203, at 1001/30000 s each.
+        let arrived = previous
+            .start(sample_rate)
+            .saturating_add(u64::from(samples(taken)))
+            <= self.start(sample_rate).saturating_add(1);
+        let state = |b: &Self| (b.gain.unwrap_or(1.0), b.width.unwrap_or(0.0));
+        if arrived && from == position && state(previous) == state(self) {
+            0
+        } else {
+            samples(self.duration)
+        }
+    }
 }
 
 /// A master set's own rendering statements for an object, carried through
@@ -316,6 +458,12 @@ impl AudioFormatExtended {
             }
         }
         Ok(())
+    }
+
+    /// The `audioObject`s that a track UID belongs to.
+    pub fn objects_of_track<'a>(&'a self, uid: &'a str) -> impl Iterator<Item = &'a AudioObject> {
+        let objects = self.objects.iter();
+        objects.filter(move |object| object.track_uid_refs.iter().any(|of| of == uid))
     }
 
     /// Resolve a track UID to the channel format that describes it, following

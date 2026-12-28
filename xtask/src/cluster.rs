@@ -1244,21 +1244,28 @@ pub(crate) mod tests {
 
     /// The events of an object, and how loud it is in the first block and in the
     /// last.
-    pub(crate) const CASES: [(&str, f64, f64); 6] = [
+    pub(crate) const CASES: [(&str, f64, f64); 7] = [
         ("[]", 0.0, 0.0),
         // Of an object with no place.
         ("\n  - ID: 10\n    samplePos: 0\n    gain: 0", 0.0, 0.0),
-        // Late, and with a level that came before the place.
+        // Late.
         (
             "\n  - ID: 10\n    samplePos: 1000\n    pos: [1, 1, 0]\n    gain: -20",
             0.1,
             0.1,
         ),
+        // With a level that came before the place.
         (
             "\n  - ID: 10\n    samplePos: 0\n    gain: 0\n  - ID: 10\n    samplePos: 1000\n    \
              pos: [1, 1, 0]\n    gain: -inf",
+            1.0,
             0.0,
+        ),
+        (
+            "\n  - ID: 10\n    samplePos: 0\n    gain: -inf\n  - ID: 10\n    samplePos: 1000\n    \
+             pos: [1, 1, 0]\n    gain: 0",
             0.0,
+            1.0,
         ),
         // Silent, and then not.
         (

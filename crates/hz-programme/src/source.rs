@@ -11,7 +11,9 @@ use crate::part::Redrawn;
 use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
-use hz_io::adm::model::{AudioChannelFormat, AudioFormatExtended, JumpPosition, Position};
+use hz_io::adm::model::{
+    AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position, TypeDefinition,
+};
 use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
 use hz_io::container::caf::CafReader;
@@ -27,6 +29,8 @@ use std::path::{Path, PathBuf};
 pub struct Described {
     pub chna: Chna,
     pub adm: AudioFormatExtended,
+    /// The audio's, which the description's times are written at whatever a
+    /// master set's metadata declares.
     pub sample_rate: u32,
 }
 
@@ -41,6 +45,9 @@ pub struct Source {
     format: PcmFormat,
     /// Every file the input is read from.
     files: Vec<PathBuf>,
+    sounds: Sounds,
+    /// Frames read.
+    at: u64,
 }
 
 impl Source {
@@ -108,6 +115,9 @@ impl Source {
                 },
                 format,
                 files,
+                // A master set's elements last as long as it does.
+                sounds: Sounds::default(),
+                at: 0,
             })
         } else {
             if mono_prefix.is_some() {
@@ -122,15 +132,19 @@ impl Source {
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
             description.adm().check_speaker_gains(path)?;
             let format = reader.format().pcm;
+            let described = Described {
+                chna: description.chna,
+                adm: description.parsed.adm,
+                sample_rate: format.sample_rate_hz(),
+            };
+            let sounds = Sounds::of(path, &described, format.channels, reader.frame_count())?;
             Ok(Self {
                 reader: Box::new(reader),
-                described: Described {
-                    chna: description.chna,
-                    adm: description.parsed.adm,
-                    sample_rate: format.sample_rate_hz(),
-                },
+                described,
                 format,
                 files: vec![path.to_path_buf()],
+                sounds,
+                at: 0,
             })
         }
     }
@@ -168,8 +182,16 @@ impl Source {
         self.reader.frame_count()
     }
 
+    /// The next frames, as many as were read. What a channel holds while its
+    /// `audioObject` does not sound is no part of the programme, and is read as
+    /// silence.
     pub fn read(&mut self, into: &mut [i32]) -> Result<usize> {
-        self.reader.read_frames(into)
+        let got = self.reader.read_frames(into)?;
+        let stride = self.channels();
+        self.sounds
+            .silence(&mut into[..got * stride], stride, self.at);
+        self.at += got as u64;
+        Ok(got)
     }
 
     /// Read up to `want` frames into `into`, as many reads as it takes: how
@@ -188,10 +210,131 @@ impl Source {
     }
 }
 
+/// The samples from `start` to before `end` that an `audioObject` sounds for,
+/// none past the end of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+/// When the channels of a file sound.
+#[derive(Debug, Clone, Default)]
+pub struct Sounds {
+    /// The channels whose object does not sound all through, and when it does.
+    spans: Vec<(usize, Span)>,
+}
+
+impl Sounds {
+    /// Of a file of `channels` channels and `frames` frames, by its description.
+    ///
+    /// A track that objects share at different times is refused: a writer has
+    /// one element for it, and would leave out the sound of all of them but one.
+    pub fn of(path: &Path, described: &Described, channels: u32, frames: u64) -> Result<Self> {
+        let mut spans = Vec::new();
+        for number in 1..=channels as u16 {
+            let span = span_of(path, described, number, frames)?;
+            if span.start > 0 || span.end < frames {
+                spans.push((usize::from(number - 1), span));
+            }
+        }
+        Ok(Self { spans })
+    }
+
+    /// Silence what `block`, `stride` channels a frame and its first frame the
+    /// sample `at` of the file, holds of a channel while its object does not
+    /// sound.
+    pub fn silence(&self, block: &mut [i32], stride: usize, at: u64) {
+        let count = block.len() / stride;
+        for (channel, span) in &self.spans {
+            // The frames of these before it starts, and from its end on.
+            let within = |sample: u64| sample.saturating_sub(at).min(count as u64) as usize;
+            for frames in [0..within(span.start), within(span.end)..count] {
+                for frame in frames {
+                    block[frame * stride + channel] = 0;
+                }
+            }
+        }
+    }
+}
+
+/// The `audioObject`s that track `number` belongs to.
+fn objects_of(described: &Described, number: u16) -> impl Iterator<Item = &AudioObject> {
+    let uids = described.chna.ids.iter();
+    let uids = uids.filter(move |id| id.track_index == number && !id.is_silent());
+    uids.flat_map(|id| described.adm.objects_of_track(&id.uid))
+}
+
+/// How many nanoseconds a time is short of what it stands for, at most and not
+/// quite: documents habitually have five digits, cut from more. One of more digits
+/// is what it says, and so is 0.
+fn cut(time: Option<Time>) -> u64 {
+    const LAST_OF_FIVE: u64 = 10_000;
+    match time {
+        Some(Time::Decimal { nanos }) if nanos > 0 && nanos % LAST_OF_FIVE == 0 => LAST_OF_FIVE,
+        _ => 0,
+    }
+}
+
+/// Whether an `audioObject` that lasts so long can be one to the end of a file of
+/// `frames`, its times cut short as they were written. Over 48 kHz a sample is less
+/// than what they lose.
+fn may_be_to_the_end(object: &AudioObject, duration: Time, frames: u64, rate: u32) -> bool {
+    let nanos = |time: Time| u128::from(time.to_nanos());
+    let said = object.start.map_or(0, nanos) + nanos(duration);
+    let lost = u128::from(cut(object.start) + cut(Some(duration)));
+    u128::from(frames) * 1_000_000_000 < (said + lost) * u128::from(rate)
+}
+
+/// When track `number` of a file of `frames` sounds: as long as the
+/// `audioObject` it belongs to, or always where there is none, or where nothing
+/// is made of its type.
+fn span_of(path: &Path, described: &Described, number: u16, frames: u64) -> Result<Span> {
+    let rate = described.sample_rate;
+    let always = Span {
+        start: 0,
+        end: frames,
+    };
+    let mut uids = described.chna.ids.iter();
+    let format = uids
+        .find(|id| id.track_index == number && !id.is_silent())
+        .and_then(|id| described.adm.channel_format_for_track(&id.uid));
+    let made = [TypeDefinition::Objects, TypeDefinition::DirectSpeakers];
+    if !format.is_some_and(|format| made.contains(&format.type_definition)) {
+        return Ok(always);
+    }
+    let mut found: Option<Span> = None;
+    for object in objects_of(described, number) {
+        let start = object.first_sample(rate);
+        let end = object.duration.map_or(frames, |duration| {
+            let end = start.saturating_add(duration.to_samples(rate));
+            if end >= frames || may_be_to_the_end(object, duration, frames, rate) {
+                frames
+            } else {
+                end
+            }
+        });
+        let span = Span {
+            start: start.min(frames),
+            end,
+        };
+        if found.is_some_and(|found| found != span) {
+            return Err(Error::unsupported(
+                path,
+                format!("track {number} is shared by objects that sound at different times"),
+            ));
+        }
+        found = Some(span);
+    }
+    Ok(found.unwrap_or(always))
+}
+
 /// One track of a description, resolved to the channel format that describes
 /// it.
 pub struct Track<'a> {
     pub number: u16,
+    /// The sample its `audioObject` starts at, from which its blocks count.
+    pub start: u64,
     /// Where its audio is in an interleaved frame.
     pub source_channel: usize,
     pub format: &'a AudioChannelFormat,
@@ -243,6 +386,10 @@ pub fn tracks<'a>(
         };
         out.push(Track {
             number,
+            // One start for all of them: others are refused as a file is opened.
+            start: objects_of(described, number)
+                .next()
+                .map_or(0, |object| object.first_sample(described.sample_rate)),
             source_channel: usize::from(number - 1),
             format,
         });
@@ -250,7 +397,8 @@ pub fn tracks<'a>(
     Ok(out)
 }
 
-/// The blocks of one channel format, as the panner's keyframes.
+/// The blocks of one channel format, as the panner's keyframes, their times
+/// counted from sample `start`: those [`AudioChannelFormat::placed`] keeps.
 ///
 /// # `width` is two different quantities
 ///
@@ -269,31 +417,28 @@ pub fn tracks<'a>(
 /// spread there is instead of handing the panner a 30 it has no meaning for —
 /// and the case is named here rather than silently rendered.
 pub fn keyframes_of(
-    channel_format: &hz_io::adm::model::AudioChannelFormat,
+    channel_format: &AudioChannelFormat,
+    start: u64,
     sample_rate: u32,
 ) -> Vec<Keyframe> {
-    let mut out = Vec::with_capacity(channel_format.blocks.len());
-    for block in &channel_format.blocks {
-        let [x, y, z] = match block.position {
-            Some(Position::Cartesian { x, y, z }) => [x, y, z],
+    let placed = channel_format.placed(sample_rate);
+    let mut out = Vec::with_capacity(placed.len());
+    for placed in placed {
+        let block = placed.block;
+        let position = match placed.position {
+            Position::Cartesian { x, y, z } => [x, y, z],
             // Sphere onto cube, BS.2127-0 §10.
-            Some(Position::Polar {
+            Position::Polar {
                 azimuth,
                 elevation,
                 distance,
-            }) => hz_core::coords::polar_to_cartesian(azimuth, elevation, distance),
-            None => continue,
+            } => hz_core::coords::polar_to_cartesian(azimuth, elevation, distance),
         };
         out.push(Keyframe {
-            sample_pos: block.rtime.map(|t| t.to_samples(sample_rate)).unwrap_or(0),
-            position: [x, y, z],
+            sample_pos: start.saturating_add(block.start(sample_rate)),
+            position,
             gain: block.gain.unwrap_or(1.0),
-            ramp_samples: block
-                .jump_position
-                .and_then(|jump| jump.interpolation_length)
-                .map_or(0, |length| {
-                    u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
-                }),
+            ramp_samples: placed.ramp,
             spread: block.width.unwrap_or(0.0).clamp(0.0, 1.0),
             // The description carries importance as 0 to 10; the fold weighs
             // objects by it as a fraction. Absent is one, not zero: an object
@@ -347,11 +492,11 @@ pub fn curve_blocks(
     // As every reader of them takes them: see [`crate::path::Path::new`].
     channel_format
         .blocks
-        .sort_by_key(|block| block.rtime.map_or(0, |t| t.to_samples(sample_rate)));
+        .sort_by_key(|block| block.start(sample_rate));
     let blocks = &channel_format.blocks;
-    let mut keyframes = keyframes_of(channel_format, sample_rate);
+    let mut keyframes = keyframes_of(channel_format, 0, sample_rate);
     let source = keyframes.clone();
-    if source.len() != blocks.len() {
+    if blocks.iter().any(|block| block.position.is_none()) {
         redrawn.of += 1;
         return;
     }
@@ -366,8 +511,8 @@ pub fn curve_blocks(
         return;
     }
     let end = blocks.last().and_then(|last| {
-        let start = last.rtime.map_or(0, |t| t.to_samples(sample_rate));
-        Some(start.saturating_add(last.duration?.to_samples(sample_rate)))
+        let duration = last.duration?.to_samples(sample_rate);
+        Some(last.start(sample_rate).saturating_add(duration))
     });
     let prefix = blocks[0]
         .id
@@ -390,6 +535,10 @@ pub fn curve_blocks(
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
                 block.rtime = Some(Time::at_sample(keyframe.sample_pos, sample_rate));
+            }
+            // One that states no jump takes as long as it lasts, which is until
+            // the next update: a drawn one can come sooner than its own did.
+            if own.is_none() || block.jump_position.is_none_or(|jump| !jump.flag) {
                 block.jump_position = Some(JumpPosition {
                     flag: true,
                     interpolation_length: (keyframe.ramp_samples > 0)
@@ -411,10 +560,8 @@ pub fn curve_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hz_io::adm::model::{
-        AudioBlockFormat, AudioChannelFormat, Frequency, JumpPosition, Position, TypeDefinition,
-    };
-    use hz_io::adm::time::Time;
+    use hz_io::adm::chna::AudioId;
+    use hz_io::adm::model::{AudioBlockFormat, AudioTrackUid, Frequency};
 
     fn channel_format(blocks: Vec<AudioBlockFormat>) -> AudioChannelFormat {
         AudioChannelFormat {
@@ -473,10 +620,11 @@ mod tests {
                 let source = Source::open(&config, None).unwrap();
                 let described = source.adm();
                 let tracks = tracks(&config, described, 1).unwrap();
-                let moves: Vec<_> = keyframes_of(tracks[0].format, described.sample_rate)
-                    .iter()
-                    .map(|keyframe| (keyframe.sample_pos, keyframe.ramp_samples))
-                    .collect();
+                let moves: Vec<_> =
+                    keyframes_of(tracks[0].format, tracks[0].start, described.sample_rate)
+                        .iter()
+                        .map(|keyframe| (keyframe.sample_pos, keyframe.ramp_samples))
+                        .collect();
                 assert_eq!(moves, [(0, 0), (1920, 640)], "{rate}, {head}");
             }
         }
@@ -491,7 +639,7 @@ mod tests {
     /// that does.
     #[test]
     fn a_ranked_object_carries_its_rank() {
-        let keyframes = keyframes_of(&channel_format(vec![block(Some(3))]), 48_000);
+        let keyframes = keyframes_of(&channel_format(vec![block(Some(3))]), 0, 48_000);
         assert_eq!(keyframes.len(), 1);
         assert!((keyframes[0].importance - 0.3).abs() < 1e-12);
     }
@@ -501,7 +649,7 @@ mod tests {
     /// which state it — would fold as though it were silent.
     #[test]
     fn an_unranked_object_matters() {
-        let keyframes = keyframes_of(&channel_format(vec![block(None)]), 48_000);
+        let keyframes = keyframes_of(&channel_format(vec![block(None)]), 0, 48_000);
         assert_eq!(keyframes[0].importance, 1.0);
     }
 
@@ -522,10 +670,10 @@ mod tests {
         };
         let blocks = vec![at(30_000, 0.123, 9_000), at(0, -0.777, 0)];
         let mut format = channel_format(blocks);
-        let before = crate::path::Path::new(&keyframes_of(&format, 48_000));
+        let before = crate::path::Path::new(&keyframes_of(&format, 0, 48_000));
         let mut redrawn = Redrawn::default();
         curve_blocks(&mut format, 48_000, 48_000, Reader::Encoder, &mut redrawn);
-        let after = keyframes_of(&format, 48_000);
+        let after = keyframes_of(&format, 0, 48_000);
         assert_eq!((redrawn.movements, redrawn.of), (0, 1));
         assert_eq!(after.len(), 1 + 5);
         assert!(after.is_sorted_by_key(|k| k.sample_pos));
@@ -550,7 +698,249 @@ mod tests {
             }),
             ..block(None)
         };
-        let keyframes = keyframes_of(&channel_format(vec![long]), 48_000);
+        let keyframes = keyframes_of(&channel_format(vec![long]), 0, 48_000);
         assert_eq!(keyframes[0].ramp_samples, u32::MAX);
+    }
+
+    #[test]
+    fn a_block_without_a_jump_is_moved_to_all_through() {
+        let block = |start: u64, x: f64, jump: Option<(bool, u64)>| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(1000, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            jump_position: jump.map(|(flag, length)| JumpPosition {
+                flag,
+                interpolation_length: (length > 0).then(|| Time::at_sample(length, 48_000)),
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let ramps = |blocks: Vec<AudioBlockFormat>| -> Vec<u32> {
+            keyframes_of(&channel_format(blocks), 0, 48_000)
+                .iter()
+                .map(|k| k.ramp_samples)
+                .collect()
+        };
+        let moving = vec![
+            block(0, -1.0, None),
+            block(1000, 0.0, None),
+            block(2000, 1.0, Some((false, 7))),
+            block(3000, -1.0, Some((true, 0))),
+            block(4000, 1.0, Some((true, 7))),
+        ];
+        assert_eq!(ramps(moving), [0, 1000, 1000, 0, 7]);
+        // A still one, cut in blocks, does not move through them.
+        let still = vec![block(0, 0.5, None), block(1000, 0.5, None)];
+        assert_eq!(ramps(still), [0, 0]);
+        // After a gap it is there at once, unless its times are only cut short.
+        let after = |start| ramps(vec![block(0, 0.5, None), block(start, 1.0, None)]);
+        assert_eq!((after(1002), after(1003)), (vec![0, 1000], vec![0, 0]));
+        // A length it states is kept, and one that does not end leaves no gap.
+        let stated = vec![block(0, 0.5, None), block(5000, 1.0, Some((true, 7)))];
+        assert_eq!(ramps(stated), [0, 7]);
+        let mut endless = block(0, 0.5, None);
+        endless.duration = None;
+        assert_eq!(ramps(vec![endless, block(5000, 1.0, None)]), [0, 1000]);
+    }
+
+    /// The blocks of an object count from its start.
+    #[test]
+    fn blocks_count_from_the_start_of_their_object() {
+        let late = AudioBlockFormat {
+            rtime: Some(Time::at_sample(700, 48_000)),
+            ..block(None)
+        };
+        let format = channel_format(vec![block(None), late]);
+        let times = |start| -> Vec<u64> {
+            let keyframes = keyframes_of(&format, start, 48_000);
+            keyframes.iter().map(|k| k.sample_pos).collect()
+        };
+        assert_eq!(times(0), [0, 700]);
+        assert_eq!(times(3000), [3000, 3700]);
+        assert_eq!(times(u64::MAX), [u64::MAX; 2]);
+    }
+
+    /// Five digits of a second are less than a sample short at 48 kHz, and up to
+    /// two at 192.
+    #[test]
+    fn a_duration_cut_short_as_it_is_written_is_to_the_end_of_the_file() {
+        let span_from = |start: Option<Time>, sample_rate: u32, frames: u64, duration: Time| {
+            let object = AudioObject {
+                start,
+                duration: Some(duration),
+                track_uid_refs: vec!["ATU_00000001".into()],
+                ..AudioObject::default()
+            };
+            let described = Described {
+                chna: Chna {
+                    track_count: 1,
+                    ids: vec![AudioId {
+                        track_index: 1,
+                        uid: "ATU_00000001".into(),
+                        track_ref: String::new(),
+                        pack_ref: String::new(),
+                    }],
+                },
+                adm: AudioFormatExtended {
+                    objects: vec![object],
+                    channel_formats: vec![channel_format(vec![])],
+                    track_uids: vec![AudioTrackUid {
+                        uid: "ATU_00000001".into(),
+                        channel_format_ref: Some("AC_00031001".into()),
+                        ..AudioTrackUid::default()
+                    }],
+                    ..AudioFormatExtended::default()
+                },
+                sample_rate,
+            };
+            let span = span_of(Path::new("a.wav"), &described, 1, frames).unwrap();
+            assert_eq!(span.start, 0);
+            span.end
+        };
+        let end_of = |rate, frames, duration| span_from(None, rate, frames, duration);
+        let nanos = |nanos| Time::Decimal { nanos };
+        assert_eq!(end_of(96_000, 96_013, nanos(1_000_130_000)), 96_013);
+        assert_eq!(end_of(192_000, 192_023, nanos(1_000_110_000)), 192_023);
+        // Shorter than that, or to the sample, is what it says.
+        assert_eq!(end_of(192_000, 192_024, nanos(1_000_110_000)), 192_021);
+        assert_eq!(end_of(48_000, 48_001, nanos(1_000_000_000)), 48_000);
+        let exact = Time::at_sample(96_012, 96_000);
+        assert_eq!(end_of(96_000, 96_013, exact), 96_012);
+        assert_eq!(end_of(96_000, 96_000, exact), 96_000);
+        // Nine digits are enough, and a start at 0 is no shorter than it says.
+        assert_eq!(end_of(96_000, 16_000, nanos(166_656_250)), 15_999);
+        // Of a sample more, five digits would be 1.00001.
+        assert_eq!(end_of(96_000, 96_001, nanos(1_000_000_000)), 96_000);
+        assert_eq!(end_of(96_000, 96_001, nanos(1_000_010_000)), 96_001);
+        let from_0 = span_from(Some(nanos(0)), 96_000, 96_013, exact);
+        assert_eq!(from_0, 96_012);
+    }
+
+    /// A block without a position says how loud an object is before its first one.
+    /// It is at its place by then: what ramps is the gain.
+    #[test]
+    fn a_gain_before_the_first_position_is_kept_there() {
+        let early = |start: u64, gain: Option<f64>| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(1000, 48_000)),
+            gain,
+            ..AudioBlockFormat::default()
+        };
+        let placed = |start, gain| AudioBlockFormat {
+            position: block(None).position,
+            ..early(start, gain)
+        };
+        let said = |blocks: Vec<AudioBlockFormat>| -> Vec<(u64, f64, u32)> {
+            let keyframes = keyframes_of(&channel_format(blocks), 0, 48_000);
+            assert!(keyframes.iter().all(|k| k.position == [0.0, 1.0, 0.0]));
+            let said = keyframes.iter();
+            said.map(|k| (k.sample_pos, k.gain, k.ramp_samples))
+                .collect()
+        };
+        let silent = vec![early(0, Some(0.0)), placed(1000, Some(1.0))];
+        assert_eq!(said(silent), [(0, 0.0, 0), (1000, 1.0, 1000)]);
+        // Loud again before it has a place, so that nothing is left to ramp.
+        let back = vec![
+            early(0, Some(0.0)),
+            early(500, Some(1.0)),
+            placed(1500, None),
+        ];
+        assert_eq!(said(back), [(0, 0.0, 0), (500, 1.0, 1000), (1500, 1.0, 0)]);
+        // On again, at no gain stated: at a gain of 1. Before a gain, nothing.
+        let on = |off| vec![early(0, off), early(500, None), placed(1500, Some(1.0))];
+        assert_eq!(
+            said(on(Some(0.0))),
+            [(0, 0.0, 0), (500, 1.0, 1000), (1500, 1.0, 0)]
+        );
+        assert_eq!(said(on(None)), [(1500, 1.0, 0)]);
+        // Nothing is said there, or nothing else than later.
+        for gain in [None, Some(0.5)] {
+            let blocks = vec![early(0, gain), placed(1000, Some(0.5))];
+            assert_eq!(said(blocks), [(1000, 0.5, 0)]);
+        }
+        assert_eq!(said(vec![early(0, Some(0.0))]), []);
+    }
+
+    /// Which block comes before which is by their times, not by where they are
+    /// in the document.
+    #[test]
+    fn a_ramp_out_of_order_is_the_one_in_order() {
+        let block = |start: u64, x: f64| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(1000, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            ..AudioBlockFormat::default()
+        };
+        let sorted = channel_format(vec![block(0, -1.0), block(1000, 0.0), block(2000, 0.0)]);
+        let mixed = channel_format(vec![block(2000, 0.0), block(0, -1.0), block(1000, 0.0)]);
+        let keyframes = keyframes_of(&sorted, 0, 48_000);
+        let ramps: Vec<u32> = keyframes.iter().map(|k| k.ramp_samples).collect();
+        assert_eq!(ramps, [0, 1000, 0]);
+        assert_eq!(keyframes_of(&mixed, 0, 48_000), keyframes);
+    }
+
+    /// A block that states no jump takes as long as it lasts. Drawn again, it
+    /// lasts until the next update, and still takes as long as it did.
+    #[test]
+    fn a_block_without_a_jump_keeps_its_ramp_when_others_are_drawn() {
+        let block = |start: u64, duration: u64, x: f64| AudioBlockFormat {
+            id: "AB_00031001_00000001".into(),
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(duration, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            ..AudioBlockFormat::default()
+        };
+        // One that lasts less than there is to the next, which is there at once,
+        // one that lasts into the next, one that stands still, and one that is cut.
+        let mut format = channel_format(vec![
+            block(0, 1000, -0.7),
+            block(1000, 500, 0.1),
+            block(3000, 2000, 0.3),
+            block(4000, 1000, 0.8),
+            block(5000, 1000, 0.8),
+            block(6000, 9000, -0.6),
+        ]);
+        let source = keyframes_of(&format, 0, 48_000);
+        let ramps: Vec<u32> = source.iter().map(|k| k.ramp_samples).collect();
+        assert_eq!(ramps, [0, 500, 0, 1000, 0, 9000]);
+        for reader in [Reader::Encoder, Reader::Renderer] {
+            let mut drawn = format.clone();
+            curve_blocks(&mut drawn, 48_000, 48_000, reader, &mut Redrawn::default());
+            let after = keyframes_of(&drawn, 0, 48_000);
+            assert!(after.len() > source.len());
+            let [a, b] = [&source, &after].map(|k| crate::path::Path::new(k));
+            for t in 0..16_000 {
+                let [a, b] = [&a, &b].map(|p| p.segment(t, &mut 0).at(t).position[0]);
+                assert!((a - b).abs() < 1e-9, "{reader:?}, {t}: {a} against {b}");
+            }
+        }
+        // One that does not say where it is leaves the object alone, though it
+        // is heard at its first place.
+        format.blocks[0].position = None;
+        format.blocks[0].gain = Some(0.0);
+        let before = format.clone();
+        let reader = Reader::Encoder;
+        curve_blocks(&mut format, 48_000, 48_000, reader, &mut Redrawn::default());
+        assert_eq!(format, before);
+    }
+
+    /// Whatever the blocks it is read in, to the sample.
+    #[test]
+    fn a_channel_is_silent_while_its_object_does_not_sound() {
+        let sounds = Sounds {
+            spans: vec![
+                (1, Span { start: 5, end: 12 }),
+                (2, Span { start: 0, end: 0 }),
+            ],
+        };
+        let expected: Vec<i32> = (0..20)
+            .flat_map(|n| [1, i32::from((5..12).contains(&n)), 0])
+            .collect();
+        for size in [1, 3, 5, 7, 12, 20] {
+            let mut samples = vec![1; 60];
+            for (index, block) in samples.chunks_mut(size * 3).enumerate() {
+                sounds.silence(block, 3, (index * size) as u64);
+            }
+            assert_eq!(samples, expected, "in blocks of {size}");
+        }
     }
 }
