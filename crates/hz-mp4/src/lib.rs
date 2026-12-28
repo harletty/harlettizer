@@ -108,6 +108,11 @@ const UNDETERMINED: u16 = 0x55C4;
 const MOST_FRAMES: usize = 1 << 27;
 
 impl<W: Write + Seek> Writer<W> {
+    /// Start a file where `out` stands.
+    ///
+    /// A write has to go where the last seek went, as the size of the media data is
+    /// only known at the end. An output that puts every write at its end, such as a
+    /// file opened to append, is refused here.
     pub fn new(mut out: W, track: Track) -> io::Result<Self> {
         if !(1..1 << 16).contains(&track.sample_rate) || track.frame_length == 0 {
             return Err(refused("a sampling rate or frame length it cannot say"));
@@ -122,6 +127,16 @@ impl<W: Write + Seek> Writer<W> {
         head.extend(b"mdat");
         head.extend([0; 8]);
         out.write_all(&head)?;
+        // The size once more, where it will have to go: what only appends has it
+        // at its end instead, and would say so after the last frame.
+        out.seek(SeekFrom::Start(start + 8))?;
+        out.write_all(&[0; 8])?;
+        out.flush()?;
+        if out.stream_position()? != start + 16 {
+            return Err(refused(
+                "an output that cannot be written to but at its end",
+            ));
+        }
         Ok(Self {
             out,
             track,
@@ -202,7 +217,8 @@ impl<W: Write + Seek> Writer<W> {
         let played = programme.map_or(duration, |programme| programme.samples);
         // Version 1 of these boxes has 64-bit times. That of an edit has a sign.
         let late = programme.map_or(0, |programme| programme.late);
-        let narrow = u32::try_from(duration).is_ok() && i32::try_from(late).is_ok();
+        // All ones in 32 bits is a time that is not known.
+        let narrow = duration < u64::from(u32::MAX) && i32::try_from(late).is_ok();
         let version = u8::from(!narrow);
         let time = |out: &mut Vec<u8>, value: u64| match version {
             0 => words(out, &[value as u32]),
@@ -490,6 +506,38 @@ mod tests {
         assert_eq!(edits, expected.concat());
     }
 
+    /// All ones in 32 bits says that a duration is not known, §8.4.2.
+    #[test]
+    fn the_duration_that_would_read_as_unknown_is_wide() {
+        const UNKNOWN: u64 = u32::MAX as u64;
+        for (frame_length, frames, version) in [
+            (u32::MAX - 1, 1, 0),
+            (u32::MAX, 1, 1),
+            (65_535, 65_537, 1),
+            (1 << 31, 2, 1),
+        ] {
+            let mut writer = Writer::new(Cursor::new(Vec::new()), track()).unwrap();
+            writer.track.frame_length = frame_length;
+            for _ in 0..frames {
+                writer.frame(b"", true).unwrap();
+            }
+            let duration = u64::from(frame_length) * frames;
+            assert_eq!(duration >= UNKNOWN, version == 1);
+            let file = writer.finish().unwrap().into_inner();
+            let of = |path: &[&[u8; 4]], narrow: usize, wide: usize| {
+                let content = find(&file, path).unwrap();
+                let said = match content[0] {
+                    0 => u32::from_be_bytes(content[narrow..][..4].try_into().unwrap()).into(),
+                    _ => u64::from_be_bytes(content[wide..][..8].try_into().unwrap()),
+                };
+                assert_eq!((content[0], said), (version, duration));
+            };
+            of(&[b"moov", b"mvhd"], 16, 24);
+            of(&[b"moov", b"trak", b"tkhd"], 20, 28);
+            of(&[b"moov", b"trak", b"mdia", b"mdhd"], 16, 24);
+        }
+    }
+
     #[test]
     fn a_time_that_a_sign_would_make_negative_is_wide() {
         let mut writer = Writer::new(Cursor::new(Vec::new()), track()).unwrap();
@@ -621,6 +669,33 @@ mod tests {
             assert!(writer.frame(b"cc", true).is_err());
             assert!(writer.finish().is_err());
         }
+    }
+
+    /// Puts every write at its end, as a file opened to append does.
+    struct Appends(Cursor<Vec<u8>>);
+
+    impl Write for Appends {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.seek(SeekFrom::End(0))?;
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Appends {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn an_output_that_only_appends_is_refused_at_the_start() {
+        let out = Appends(Cursor::new(Vec::new()));
+        let error = Writer::new(out, track()).map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
