@@ -32,15 +32,22 @@ use std::path::Path;
 pub struct Ignored {
     /// Element name to how many times it was skipped.
     pub elements: BTreeMap<String, usize>,
+    /// The same of values that cannot be read and that nothing is made of. One
+    /// that something would be made of is refused.
+    pub unreadable: BTreeMap<String, usize>,
 }
 
 impl Ignored {
     pub fn is_empty(&self) -> bool {
-        self.elements.is_empty()
+        self.elements.is_empty() && self.unreadable.is_empty()
     }
 
     fn note(&mut self, name: &str) {
         *self.elements.entry(name.to_string()).or_default() += 1;
+    }
+
+    fn note_unreadable(&mut self, name: &str) {
+        *self.unreadable.entry(name.to_string()).or_default() += 1;
     }
 }
 
@@ -147,20 +154,30 @@ fn read_format_extended(
     }
 }
 
+/// What [`read_children`]'s `child` made of an element.
+enum Child {
+    Read,
+    NotModelled,
+    /// Of an element that nothing is made of.
+    Unreadable,
+}
+
 /// Read the children of the element in progress, handing each to `child`.
 ///
-/// `child` returns whether it consumed the element; anything it declines is
-/// noted as ignored and skipped, so no branch can drop an element by omission.
-/// One it consumed for its text is refused if it holds elements, which may be
-/// where its value is, or nothing: it would pass for one that is not there.
+/// What it does not model is noted as ignored and skipped, so no branch can
+/// drop an element by omission. One it read is refused if it holds elements,
+/// which may be where its value is, or nothing: it would pass for one that is
+/// not there. Those named in `spare` are kept in the model and nothing is made
+/// of them, so they are noted instead.
 fn read_children<F>(
     path: &Path,
     reader: &mut Reader<&[u8]>,
     parsed: &mut Parsed,
+    spare: &[&str],
     mut child: F,
 ) -> Result<()>
 where
-    F: FnMut(&str, &Attrs, &str) -> Result<bool>,
+    F: FnMut(&str, &Attrs, &str) -> Child,
 {
     loop {
         let event = reader
@@ -171,18 +188,26 @@ where
                 let name = local(e.local_name().as_ref()).to_string();
                 let attrs = attributes(path, &e)?;
                 let (text, nested) = read_text(path, reader, &name)?;
-                if !child(&name, &attrs, &text)? {
-                    parsed.ignored.note(&name);
-                } else if nested {
-                    return Err(Error::malformed(
-                        path,
-                        format!("axml: `{name}` holds elements where its value should be"),
-                    ));
-                } else if text.is_empty() {
-                    return Err(Error::malformed(
-                        path,
-                        format!("axml: `{name}` is there and holds no value"),
-                    ));
+                if spare.contains(&name.as_str()) && (nested || text.is_empty()) {
+                    parsed.ignored.note_unreadable(&name);
+                    continue;
+                }
+                match child(&name, &attrs, &text) {
+                    Child::NotModelled => parsed.ignored.note(&name),
+                    Child::Unreadable => parsed.ignored.note_unreadable(&name),
+                    Child::Read if nested => {
+                        return Err(Error::malformed(
+                            path,
+                            format!("axml: `{name}` holds elements where its value should be"),
+                        ));
+                    }
+                    Child::Read if text.is_empty() => {
+                        return Err(Error::malformed(
+                            path,
+                            format!("axml: `{name}` is there and holds no value"),
+                        ));
+                    }
+                    Child::Read => {}
                 }
             }
             Event::End(_) => return Ok(()),
@@ -201,18 +226,24 @@ fn read_programme(
     let mut value = AudioProgramme {
         id: attrs.get("audioProgrammeID"),
         name: attrs.get("audioProgrammeName"),
-        start: attrs.time(path, "start")?,
-        end: attrs.time(path, "end")?,
+        start: attrs.spare("start", parsed, |text| Time::parse(path, text).ok()),
+        end: attrs.spare("end", parsed, |text| Time::parse(path, text).ok()),
         content_refs: Vec::new(),
     };
     let mut refs = Vec::new();
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioContentIDRef" => {
-            refs.push(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioContentIDRef"],
+        |name, _, text| match name {
+            "audioContentIDRef" => {
+                refs.push(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
     value.content_refs = refs;
     Ok(value)
 }
@@ -224,13 +255,19 @@ fn read_content(
     parsed: &mut Parsed,
 ) -> Result<AudioContent> {
     let mut refs = Vec::new();
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioObjectIDRef" => {
-            refs.push(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioObjectIDRef"],
+        |name, _, text| match name {
+            "audioObjectIDRef" => {
+                refs.push(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
     Ok(AudioContent {
         id: attrs.get("audioContentID"),
         name: attrs.get("audioContentName"),
@@ -246,17 +283,23 @@ fn read_object(
 ) -> Result<AudioObject> {
     let mut packs = Vec::new();
     let mut uids = Vec::new();
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioPackFormatIDRef" => {
-            packs.push(text.to_string());
-            Ok(true)
-        }
-        "audioTrackUIDRef" => {
-            uids.push(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioPackFormatIDRef", "audioTrackUIDRef"],
+        |name, _, text| match name {
+            "audioPackFormatIDRef" => {
+                packs.push(text.to_string());
+                Child::Read
+            }
+            "audioTrackUIDRef" => {
+                uids.push(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
     Ok(AudioObject {
         id: attrs.get("audioObjectID"),
         name: attrs.get("audioObjectName"),
@@ -274,17 +317,28 @@ fn read_pack_format(
     parsed: &mut Parsed,
 ) -> Result<AudioPackFormat> {
     let mut refs = Vec::new();
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioChannelFormatIDRef" => {
-            refs.push(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioChannelFormatIDRef"],
+        |name, _, text| match name {
+            "audioChannelFormatIDRef" => {
+                refs.push(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
+    // Its channels state their own, which is the one that is gone by.
+    let type_definition = attrs.type_definition(path).unwrap_or_else(|_| {
+        parsed.ignored.note_unreadable("typeDefinition");
+        TypeDefinition::Objects
+    });
     Ok(AudioPackFormat {
         id: attrs.get("audioPackFormatID"),
         name: attrs.get("audioPackFormatName"),
-        type_definition: attrs.type_definition(path)?,
+        type_definition,
         channel_format_refs: refs,
     })
 }
@@ -324,10 +378,8 @@ fn read_channel_format(
                     };
                     let value = text.parse().ok().filter(|hz: &f64| hz.is_finite());
                     if nested || value.is_none() {
-                        return Err(Error::malformed(
-                            path,
-                            format!("the frequency `{text}` of `{id}` is no number of Hz"),
-                        ));
+                        parsed.ignored.note_unreadable(&child);
+                        continue;
                     }
                     *limit = value;
                 } else {
@@ -374,58 +426,73 @@ fn read_block_format(
     let mut jump_length_error = None;
     let mut unreadable = None;
 
-    read_children(path, reader, parsed, |name, attrs, text| {
-        match name {
-            "cartesian" => block.cartesian = flag(name, text, &mut unreadable),
-            "position" => {
-                // How far a speaker may stand from its place is not its place.
-                match attrs.0.get("bound").map(String::as_str) {
-                    None => {}
-                    Some("min" | "max") => return Ok(false),
-                    Some(bound) => {
-                        unreadable = Some(("position bound".to_string(), bound.to_string()));
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["height", "depth", "diffuse"],
+        |name, attrs, text| {
+            match name {
+                "cartesian" => block.cartesian = flag(name, text, &mut unreadable),
+                "position" => {
+                    // How far a speaker may stand from its place is not its place.
+                    match attrs.0.get("bound").map(String::as_str) {
+                        None => {}
+                        Some("min" | "max") => return Child::NotModelled,
+                        Some(bound) => {
+                            unreadable = Some(("position bound".to_string(), bound.to_string()));
+                        }
+                    }
+                    positioned = true;
+                    let value = finite(name, text, &mut unreadable);
+                    match attrs.get("coordinate").as_str() {
+                        "X" => cartesian[0] = value,
+                        "Y" => cartesian[1] = value,
+                        "Z" => cartesian[2] = value,
+                        "azimuth" => polar[0] = value,
+                        "elevation" => polar[1] = value,
+                        "distance" => polar[2] = value,
+                        axis => {
+                            unreadable =
+                                Some(("position coordinate".to_string(), axis.to_string()));
+                        }
                     }
                 }
-                positioned = true;
-                let value = finite(name, text, &mut unreadable);
-                match attrs.get("coordinate").as_str() {
-                    "X" => cartesian[0] = value,
-                    "Y" => cartesian[1] = value,
-                    "Z" => cartesian[2] = value,
-                    "azimuth" => polar[0] = value,
-                    "elevation" => polar[1] = value,
-                    "distance" => polar[2] = value,
-                    axis => {
-                        unreadable = Some(("position coordinate".to_string(), axis.to_string()));
+                "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
+                    None | Some("linear") => block.gain = finite(name, text, &mut unreadable),
+                    Some("dB") => block.gain = decibels(name, text, &mut unreadable),
+                    Some(unit) => unit_error = Some(unit.to_string()),
+                },
+                "width" => block.width = finite(name, text, &mut unreadable),
+                "height" | "depth" | "diffuse" => {
+                    let value = text.parse().ok().filter(|value: &f64| value.is_finite());
+                    if value.is_none() {
+                        return Child::Unreadable;
+                    }
+                    match name {
+                        "height" => block.height = value,
+                        "depth" => block.depth = value,
+                        _ => block.diffuse = value,
                     }
                 }
+                "importance" => block.importance = stated(name, text, &mut unreadable),
+                "speakerLabel" => block.speaker_label = Some(text.to_string()),
+                "jumpPosition" => {
+                    jump_flag = flag(name, text, &mut unreadable);
+                    if let Some(length) = attrs.0.get("interpolationLength") {
+                        // An interpolation length is a duration, and the elapsed
+                        // seconds form is what the attribute carries.
+                        match parse_interpolation_length(length) {
+                            Some(time) => jump_length = Some(time),
+                            None => jump_length_error = Some(length.clone()),
+                        }
+                    }
+                }
+                _ => return Child::NotModelled,
             }
-            "gain" => match attrs.0.get("gainUnit").map(String::as_str) {
-                None | Some("linear") => block.gain = finite(name, text, &mut unreadable),
-                Some("dB") => block.gain = decibels(name, text, &mut unreadable),
-                Some(unit) => unit_error = Some(unit.to_string()),
-            },
-            "width" => block.width = finite(name, text, &mut unreadable),
-            "height" => block.height = finite(name, text, &mut unreadable),
-            "depth" => block.depth = finite(name, text, &mut unreadable),
-            "diffuse" => block.diffuse = finite(name, text, &mut unreadable),
-            "importance" => block.importance = stated(name, text, &mut unreadable),
-            "speakerLabel" => block.speaker_label = Some(text.to_string()),
-            "jumpPosition" => {
-                jump_flag = flag(name, text, &mut unreadable);
-                if let Some(length) = attrs.0.get("interpolationLength") {
-                    // An interpolation length is a duration, and the elapsed
-                    // seconds form is what the attribute carries.
-                    match parse_interpolation_length(length) {
-                        Some(time) => jump_length = Some(time),
-                        None => jump_length_error = Some(length.clone()),
-                    }
-                }
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    })?;
+            Child::Read
+        },
+    )?;
 
     if let Some((name, bad)) = unreadable {
         return Err(Error::malformed(
@@ -534,21 +601,27 @@ fn read_stream_format(
     let mut channel = None;
     let mut pack = None;
     let mut tracks = Vec::new();
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioChannelFormatIDRef" => {
-            channel = Some(text.to_string());
-            Ok(true)
-        }
-        "audioPackFormatIDRef" => {
-            pack = Some(text.to_string());
-            Ok(true)
-        }
-        "audioTrackFormatIDRef" => {
-            tracks.push(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioPackFormatIDRef", "audioTrackFormatIDRef"],
+        |name, _, text| match name {
+            "audioChannelFormatIDRef" => {
+                channel = Some(text.to_string());
+                Child::Read
+            }
+            "audioPackFormatIDRef" => {
+                pack = Some(text.to_string());
+                Child::Read
+            }
+            "audioTrackFormatIDRef" => {
+                tracks.push(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
     Ok(AudioStreamFormat {
         id: attrs.get("audioStreamFormatID"),
         name: attrs.get("audioStreamFormatName"),
@@ -566,12 +639,12 @@ fn read_track_format(
     parsed: &mut Parsed,
 ) -> Result<AudioTrackFormat> {
     let mut stream = None;
-    read_children(path, reader, parsed, |name, _, text| match name {
+    read_children(path, reader, parsed, &[], |name, _, text| match name {
         "audioStreamFormatIDRef" => {
             stream = Some(text.to_string());
-            Ok(true)
+            Child::Read
         }
-        _ => Ok(false),
+        _ => Child::NotModelled,
     })?;
     Ok(AudioTrackFormat {
         id: attrs.get("audioTrackFormatID"),
@@ -590,25 +663,31 @@ fn read_track_uid(
     let mut track = None;
     let mut pack = None;
     let mut channel = None;
-    read_children(path, reader, parsed, |name, _, text| match name {
-        "audioTrackFormatIDRef" => {
-            track = Some(text.to_string());
-            Ok(true)
-        }
-        "audioPackFormatIDRef" => {
-            pack = Some(text.to_string());
-            Ok(true)
-        }
-        "audioChannelFormatIDRef" => {
-            channel = Some(text.to_string());
-            Ok(true)
-        }
-        _ => Ok(false),
-    })?;
+    read_children(
+        path,
+        reader,
+        parsed,
+        &["audioPackFormatIDRef"],
+        |name, _, text| match name {
+            "audioTrackFormatIDRef" => {
+                track = Some(text.to_string());
+                Child::Read
+            }
+            "audioPackFormatIDRef" => {
+                pack = Some(text.to_string());
+                Child::Read
+            }
+            "audioChannelFormatIDRef" => {
+                channel = Some(text.to_string());
+                Child::Read
+            }
+            _ => Child::NotModelled,
+        },
+    )?;
     Ok(AudioTrackUid {
         uid: attrs.get("UID"),
-        sample_rate: attrs.count(path, "sampleRate")?,
-        bit_depth: attrs.count(path, "bitDepth")?,
+        sample_rate: attrs.spare("sampleRate", parsed, |text| text.trim().parse().ok()),
+        bit_depth: attrs.spare("bitDepth", parsed, |text| text.trim().parse().ok()),
         track_format_ref: track,
         pack_format_ref: pack,
         channel_format_ref: channel,
@@ -633,14 +712,19 @@ impl Attrs {
         text.map(|text| Time::parse(path, text)).transpose()
     }
 
-    fn count(&self, path: &Path, name: &str) -> Result<Option<u32>> {
-        let Some(text) = self.0.get(name) else {
-            return Ok(None);
-        };
-        let count = text.trim().parse();
-        count.map(Some).map_err(|_| {
-            Error::malformed(path, format!("axml: {name} `{text}` is no whole number"))
-        })
+    /// One that is kept in the model and that nothing is made of: what cannot be
+    /// read of it is noted, and is no reason to refuse the file.
+    fn spare<T>(
+        &self,
+        name: &str,
+        parsed: &mut Parsed,
+        read: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        let value = read(self.0.get(name)?);
+        if value.is_none() {
+            parsed.ignored.note_unreadable(name);
+        }
+        value
     }
 
     /// The element's type, from either of the two attributes that state it.
@@ -1444,9 +1528,7 @@ mod tests {
             format!("{floor}<gain gainUnit=\"dB\">inf</gain>"),
             format!("{floor}<gain gainUnit=\"dB\">99999</gain>"),
         ];
-        for name in ["width", "height", "depth", "diffuse"] {
-            bodies.push(format!("{floor}<{name}>inf</{name}><{name}>0</{name}>"));
-        }
+        bodies.push(format!("{floor}<width>inf</width><width>0</width>"));
         for body in bodies {
             let said = block_of(&body).expect_err(&body);
             assert!(said.to_string().contains("is no value"), "{said}");
@@ -1463,9 +1545,9 @@ mod tests {
         parse(Path::new("t.wav"), &xml)
     }
 
-    /// Every element that is read for its value: what is in it is read, or the
-    /// document is refused. Taken for one that is not there, an empty gain would
-    /// have a silent object at full level.
+    /// Every element that is read for its value. One that changes what is heard,
+    /// or where, is read or the document is refused: taken for one that is not
+    /// there, an empty gain would have a silent object at full level.
     #[test]
     fn every_element_is_read_or_refused() {
         const NUMBER: &[&str] = &["loud", "NaN", "inf", "1,5", "1 2", "0x1"];
@@ -1477,37 +1559,12 @@ mod tests {
         // What holds it, what is beside it, its tag, and what it can and cannot
         // hold.
         type Row<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], &'a [&'a str]);
-        let rows: &[Row<'_>] = &[
-            ("audioProgramme", "", "audioContentIDRef", &["ACO_1"], &[]),
-            ("audioContent", "", "audioObjectIDRef", &["AO_1"], &[]),
-            ("audioObject", "", "audioPackFormatIDRef", &["AP_1"], &[]),
-            ("audioObject", "", "audioTrackUIDRef", &["ATU_1"], &[]),
-            (
-                "audioPackFormat",
-                "",
-                "audioChannelFormatIDRef",
-                &["AC_1"],
-                &[],
-            ),
+        let used: &[Row<'_>] = &[
             (
                 "audioStreamFormat",
                 "",
                 "audioChannelFormatIDRef",
                 &["AC_1"],
-                &[],
-            ),
-            (
-                "audioStreamFormat",
-                "",
-                "audioPackFormatIDRef",
-                &["AP_1"],
-                &[],
-            ),
-            (
-                "audioStreamFormat",
-                "",
-                "audioTrackFormatIDRef",
-                &["AT_1"],
                 &[],
             ),
             (
@@ -1518,27 +1575,12 @@ mod tests {
                 &[],
             ),
             ("audioTrackUID", "", "audioTrackFormatIDRef", &["AT_1"], &[]),
-            ("audioTrackUID", "", "audioPackFormatIDRef", &["AP_1"], &[]),
             (
                 "audioTrackUID",
                 "",
                 "audioChannelFormatIDRef",
                 &["AC_1"],
                 &[],
-            ),
-            (
-                "audioChannelFormat",
-                "",
-                "frequency typeDefinition=\"lowPass\"",
-                &["120", "1.2e2"],
-                NUMBER,
-            ),
-            (
-                "audioChannelFormat",
-                "",
-                "frequency typeDefinition=\"highPass\"",
-                &["120"],
-                NUMBER,
             ),
             (
                 "audioBlockFormat",
@@ -1605,9 +1647,6 @@ mod tests {
                 NUMBER,
             ),
             ("audioBlockFormat", FLOOR, "width", &["0", "0.5"], NUMBER),
-            ("audioBlockFormat", FLOOR, "height", &["0", "0.5"], NUMBER),
-            ("audioBlockFormat", FLOOR, "depth", &["0", "0.5"], NUMBER),
-            ("audioBlockFormat", FLOOR, "diffuse", &["0", "0.5"], NUMBER),
             (
                 "audioBlockFormat",
                 FLOOR,
@@ -1637,11 +1676,69 @@ mod tests {
                 FLAG,
             ),
         ];
-        for &(parent, beside, tag, can, cannot) in rows {
+        // Those that nothing is made of: what cannot be read of them is noted, and
+        // the file is as good as without it.
+        let spare: &[Row<'_>] = &[
+            ("audioProgramme", "", "audioContentIDRef", &["ACO_1"], &[]),
+            ("audioContent", "", "audioObjectIDRef", &["AO_1"], &[]),
+            ("audioObject", "", "audioPackFormatIDRef", &["AP_1"], &[]),
+            ("audioObject", "", "audioTrackUIDRef", &["ATU_1"], &[]),
+            (
+                "audioPackFormat",
+                "",
+                "audioChannelFormatIDRef",
+                &["AC_1"],
+                &[],
+            ),
+            (
+                "audioStreamFormat",
+                "",
+                "audioPackFormatIDRef",
+                &["AP_1"],
+                &[],
+            ),
+            (
+                "audioStreamFormat",
+                "",
+                "audioTrackFormatIDRef",
+                &["AT_1"],
+                &[],
+            ),
+            ("audioTrackUID", "", "audioPackFormatIDRef", &["AP_1"], &[]),
+            (
+                "audioChannelFormat",
+                "",
+                "frequency typeDefinition=\"lowPass\"",
+                &["120", "1.2e2"],
+                NUMBER,
+            ),
+            (
+                "audioChannelFormat",
+                "",
+                "frequency typeDefinition=\"highPass\"",
+                &["120"],
+                NUMBER,
+            ),
+            ("audioBlockFormat", FLOOR, "height", &["0", "0.5"], NUMBER),
+            ("audioBlockFormat", FLOOR, "depth", &["0", "0.5"], NUMBER),
+            ("audioBlockFormat", FLOOR, "diffuse", &["0", "0.5"], NUMBER),
+        ];
+        let rows = used.iter().map(|row| (row, false));
+        for (&(parent, beside, tag, can, cannot), spare) in
+            rows.chain(spare.iter().map(|row| (row, true)))
+        {
             let name = tag.split(' ').next().unwrap();
             let without = within(parent, "", beside).unwrap();
             let read = |element: &str| within(parent, "", &format!("{beside}{element}"));
             let of = |content: &str| read(&format!("<{tag}>{content}</{name}>"));
+            let is_out = |read: Result<Parsed>, what: &str| match (read, spare) {
+                (Err(_), false) => {}
+                (Ok(read), true) => {
+                    assert_eq!(read.adm, without.adm, "{parent}, {tag}: {what}");
+                    assert_eq!(read.ignored.unreadable.get(name), Some(&1), "{tag}");
+                }
+                (read, _) => panic!("{parent}, {tag}: {what}: {read:?}"),
+            };
             for content in can {
                 let with = of(content).unwrap_or_else(|e| panic!("{parent}, {tag}: {e}"));
                 assert!(with.ignored.is_empty(), "{parent}, {tag}");
@@ -1651,14 +1748,14 @@ mod tests {
                     format!("{content}<v>{content}</v>"),
                     format!("<v/>{content}"),
                 ] {
-                    assert!(of(&nested).is_err(), "{parent}, {tag}: {nested}");
+                    is_out(of(&nested), &nested);
                 }
             }
             let empty = ["", " ", "\n", "<!-- 1 -->", "<![CDATA[]]>", "<![CDATA[ ]]>"];
             for content in empty.iter().chain(cannot) {
-                assert!(of(content).is_err(), "{parent}, {tag}: {content}");
+                is_out(of(content), content);
             }
-            assert!(read(&format!("<{tag}/>")).is_err(), "{parent}, {tag}");
+            is_out(read(&format!("<{tag}/>")), "closed in its tag");
             // One that is not modelled can hold anything, and is told.
             let other = read("<other><v>1</v></other><other/>").unwrap();
             assert_eq!(other.ignored.elements.get("other"), Some(&2));
@@ -1666,7 +1763,7 @@ mod tests {
         }
     }
 
-    /// Every attribute that is read for a value, no less.
+    /// Every attribute that is read for a value, by the same rule.
     #[test]
     fn every_attribute_is_read_or_refused() {
         const TIME: &[&str] = &[
@@ -1679,32 +1776,59 @@ mod tests {
         ];
         const TYPE: &[&str] = &["zz", "Object", "objects"];
         // The element, the attribute, and what it can and cannot be.
-        type Row<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str]);
+        // Whether anything is made of it is last.
+        type Row<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str], bool);
         let rows: &[Row<'_>] = &[
-            ("audioProgramme", "start", &["00:00:01", "00:00:00.5"], TIME),
-            ("audioProgramme", "end", &["00:00:01.00000"], TIME),
-            ("audioObject", "start", &["00:00:00.24000S48000"], TIME),
-            ("audioObject", "duration", &["00:00:01"], TIME),
-            ("audioBlockFormat", "rtime", &["00:00:01"], TIME),
-            ("audioBlockFormat", "duration", &["00:00:01"], TIME),
-            ("audioPackFormat", "typeLabel", &["0001", "1"], TYPE),
+            (
+                "audioProgramme",
+                "start",
+                &["00:00:01", "00:00:00.5"],
+                TIME,
+                false,
+            ),
+            ("audioProgramme", "end", &["00:00:01.00000"], TIME, false),
+            (
+                "audioObject",
+                "start",
+                &["00:00:00.24000S48000"],
+                TIME,
+                true,
+            ),
+            ("audioObject", "duration", &["00:00:01"], TIME, true),
+            ("audioBlockFormat", "rtime", &["00:00:01"], TIME, true),
+            ("audioBlockFormat", "duration", &["00:00:01"], TIME, true),
+            ("audioPackFormat", "typeLabel", &["0001", "1"], TYPE, false),
             (
                 "audioPackFormat",
                 "typeDefinition",
                 &["DirectSpeakers", "HOA"],
                 TYPE,
+                false,
             ),
-            ("audioChannelFormat", "typeLabel", &["0001"], TYPE),
-            ("audioChannelFormat", "typeDefinition", &["Binaural"], TYPE),
+            ("audioChannelFormat", "typeLabel", &["0001"], TYPE, true),
+            (
+                "audioChannelFormat",
+                "typeDefinition",
+                &["Binaural"],
+                TYPE,
+                true,
+            ),
             (
                 "audioTrackUID",
                 "sampleRate",
                 &["48000"],
                 &["48 kHz", "-1", "NaN"],
+                false,
             ),
-            ("audioTrackUID", "bitDepth", &["24"], &["24.5", "float"]),
+            (
+                "audioTrackUID",
+                "bitDepth",
+                &["24"],
+                &["24.5", "float"],
+                false,
+            ),
         ];
-        for &(element, name, can, cannot) in rows {
+        for &(element, name, can, cannot, used) in rows {
             let without = within(element, "", "").unwrap();
             let of = |value: &str| within(element, &format!("{name}=\"{value}\""), "");
             for value in can {
@@ -1712,13 +1836,18 @@ mod tests {
                 assert_ne!(with, without, "{element}, {name}: {value}");
             }
             for value in ["", " "].iter().chain(cannot) {
-                assert!(of(value).is_err(), "{element}, {name}: `{value}`");
+                let read = of(value);
+                assert_eq!(read.is_err(), used, "{element}, {name}: `{value}`");
+                if let Ok(read) = read {
+                    assert_eq!(read.adm, without.adm, "{element}, {name}: `{value}`");
+                    assert_eq!(read.ignored.unreadable.len(), 1, "{element}, {name}");
+                }
             }
         }
         // Of a type, either tells what the other does not.
         let kind = |attributes: &str| {
-            let read = within("audioPackFormat", attributes, "").map(|p| p.adm.pack_formats);
-            read.map(|packs| packs[0].type_definition).ok()
+            let read = within("audioChannelFormat", attributes, "");
+            read.map(|p| p.adm.channel_formats[0].type_definition).ok()
         };
         for (attributes, is) in [
             (
@@ -1839,7 +1968,7 @@ mod tests {
             ("audioBlockFormat", "duration=\"soon\"", false),
             ("audioObject", "audioObjectID=\"AO_1001\"", true),
             ("audioObject", "start=\"soon\"", false),
-            ("audioProgramme", "end=\"soon\"", false),
+            ("audioProgramme", "end=\"soon\"", true),
             ("somethingElse", "start=\"soon\"", true),
         ] {
             let short = of(tag, attributes, true);

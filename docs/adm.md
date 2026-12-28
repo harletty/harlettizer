@@ -101,16 +101,29 @@ A `gain` is a linear factor, or decibels with `gainUnit="dB"`, where `-inf` is
 silence. A Cartesian position may leave out Z, which is then 0, and a polar one
 its distance, which is then 1.
 
-Refused as the file is read, by every command: any other `gainUnit`; a value
-that is not a finite number, or an `importance` that is not a whole one, wherever
-it is stated and even where a later one replaces it; an element that is there for
-a value and is empty, or holds other elements; a flag, `jumpPosition` or
-`cartesian`, that is not 0, 1, `true` or `false`, the two words in capitals or
-not; a time that is not all of the form it is in, such as one over a denominator
-of 0; a position with neither X and Y nor azimuth and elevation, which would
-otherwise leave its object silent, or of a coordinate that is none of the six; and
-an attribute that is there for a value and holds none, or a type of audio that is
-none. So is a description that ends before its elements do.
+What cannot be read of a description is refused where it would change what is
+heard, or where, without a word. That is done as the file is read, by every
+command, for:
+
+- a gain, a coordinate or a `width` that is not a finite number, and an
+  `importance` that is not a whole one, even where a later one replaces it; and a
+  `gainUnit` other than those two;
+- a flag, `jumpPosition` or `cartesian`, that is not 0, 1, `true` or `false`, the
+  two words in capitals or not;
+- a time of an object or a block, or an `interpolationLength`, that is not all of
+  the form it is in, such as one over a denominator of 0;
+- a position with neither X and Y nor azimuth and elevation, which would otherwise
+  leave its object silent, or of a coordinate that is none of the six;
+- a type of audio of a channel that is none;
+- any of these, a `speakerLabel`, or a reference on the way from a track to its
+  channel, that is there and is empty, or holds other elements;
+- a description that ends before its elements do.
+
+What nothing is made of is no reason to refuse a file. It is left out if it cannot
+be read, and `convert` and `cargo xtask adm` say so: the `height`, `depth` and
+`diffuse` of a block, the band limits of a channel, the `sampleRate` and
+`bitDepth` of a track, for which the audio is gone by, the times of a programme,
+the type of a pack, and the references that only group.
 
 The bounds of a speaker's position, `bound="min"` and `bound="max"`, are not
 modelled, and are told from the position itself.

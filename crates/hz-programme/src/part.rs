@@ -323,8 +323,9 @@ mod tests {
         assert!(matches!(common.last(), Some(Part::Object { .. })));
     }
 
-    /// Whichever value of a block it is, those included that its keyframe
-    /// clamps or leaves out; no decibels there, so no infinite gain either.
+    /// Whichever value of a block it is that is heard, one included that its
+    /// keyframe clamps; no decibels there, so no infinite gain either. Those that
+    /// nothing is made of are no reason to refuse the file.
     #[test]
     fn a_block_with_a_value_that_is_no_number_is_refused() {
         type Edit = fn(&mut AudioBlockFormat);
@@ -358,7 +359,8 @@ mod tests {
                 }
             });
             let opened = Source::open(&path, None);
-            assert_eq!(opened.is_ok(), name == "none", "{name}");
+            let unheard = ["none", "height", "depth", "diffuse"].contains(&name);
+            assert_eq!(opened.is_ok(), unheard, "{name}");
         }
     }
 

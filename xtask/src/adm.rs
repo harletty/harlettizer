@@ -48,9 +48,15 @@ pub fn run(options: Options) -> Result<()> {
         let ignored = &description.parsed.ignored;
         if ignored.is_empty() {
             println!("  understood   everything");
-        } else {
-            println!("  NOT MODELLED");
-            for (name, count) in &ignored.elements {
+        }
+        for (what, tally) in [
+            ("NOT MODELLED", &ignored.elements),
+            ("UNREADABLE", &ignored.unreadable),
+        ] {
+            if !tally.is_empty() {
+                println!("  {what}");
+            }
+            for (name, count) in tally {
                 println!("    {name:<28} {count:>5}");
             }
         }
