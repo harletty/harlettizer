@@ -653,6 +653,7 @@ pub fn to_master(
     sample_rate: u32,
     channels: u32,
 ) -> Result<Recovered> {
+    adm.check_speaker_gains(path)?;
     let mut notes = Vec::new();
     let mut bed = Vec::new();
     let mut objects = Vec::new();
@@ -832,16 +833,20 @@ fn object_events(
             sample_pos: Some(block.rtime.map(|t| t.to_samples(sample_rate)).unwrap_or(0)),
             active: Some(true),
             pos: position,
-            size: block.width.map(Real),
-            importance: block.importance.map(|i| Real(i as f64 / 10.0)),
-            gain: block.gain.map(|g| Num(linear_to_decibels(g))),
-            // Stated on every event, a jump as 0: an event that leaves the
-            // ramp out keeps the one before it in force.
-            ramp_length: block.jump_position.map(|jump| {
-                jump.interpolation_length.map_or(0, |length| {
-                    u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
-                })
-            }),
+            // All of these on every event, what a block leaves out as what it
+            // is without it: a block starts afresh, and an event that leaves
+            // one out keeps the one before it in force.
+            size: Some(Real(block.width.unwrap_or(0.0))),
+            importance: Some(Real(f64::from(block.importance.unwrap_or(10)) / 10.0)),
+            gain: Some(Num(linear_to_decibels(block.gain.unwrap_or(1.0)))),
+            ramp_length: Some(
+                block
+                    .jump_position
+                    .and_then(|jump| jump.interpolation_length)
+                    .map_or(0, |length| {
+                        u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
+                    }),
+            ),
             ..Event::default()
         });
     }
@@ -1175,6 +1180,83 @@ mod tests {
         };
         let events = object_events(10, &channel_format, 48_000, &mut Vec::new());
         assert_eq!(events[0].ramp_length, Some(u32::MAX));
+    }
+
+    /// A block starts afresh and an event does not: what a block leaves out is
+    /// what it is without it, not what the block before it had.
+    #[test]
+    fn what_a_block_leaves_out_is_not_kept_from_the_one_before() {
+        let block = |start: u64| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(4800, 48_000)),
+            position: Some(Position::Cartesian {
+                x: 0.5,
+                y: 0.0,
+                z: 0.0,
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        for gain in [0.5, 0.0] {
+            let stated = AudioBlockFormat {
+                gain: Some(gain),
+                width: Some(0.25),
+                importance: Some(3),
+                jump_position: Some(JumpPosition {
+                    flag: true,
+                    interpolation_length: Some(Time::at_sample(700, 48_000)),
+                }),
+                ..block(0)
+            };
+            projected.adm.channel_formats[2].blocks = vec![stated, block(4800)];
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3).unwrap();
+            let again = to_adm(
+                path(),
+                &recovered.config,
+                0,
+                &recovered.events,
+                3,
+                48_000,
+                48_000,
+            )
+            .unwrap();
+            let blocks = &again.adm.channel_formats[2].blocks;
+            let first = blocks[0].gain.unwrap();
+            assert!((first - gain).abs() < 1e-12, "{first}");
+            assert_eq!(
+                (blocks[0].width, blocks[0].importance),
+                (Some(0.25), Some(3))
+            );
+            assert_eq!(blocks[1].gain, Some(1.0));
+            assert_eq!(
+                (blocks[1].width, blocks[1].importance),
+                (Some(0.0), Some(10))
+            );
+            let lengths = [0, 1].map(|i| blocks[i].jump_position.unwrap().interpolation_length);
+            assert_eq!(
+                lengths.map(|l| l.map_or(0, |l| l.to_samples(48_000))),
+                [700, 0]
+            );
+        }
+    }
+
+    /// Nothing puts a gain on a speaker feed, so one the description turns down
+    /// is refused, not given back at full level.
+    #[test]
+    fn a_speaker_feed_with_a_gain_is_refused() {
+        let (config, events) = master();
+        let mut projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        for (gain, fine) in [
+            (None, true),
+            (Some(1.0), true),
+            (Some(0.5), false),
+            (Some(0.0), false),
+        ] {
+            projected.adm.channel_formats[0].blocks[0].gain = gain;
+            let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3);
+            assert_eq!(recovered.is_ok(), fine, "{gain:?}");
+        }
     }
 
     /// The ramp is state like the rest. A master states `rampLength` once

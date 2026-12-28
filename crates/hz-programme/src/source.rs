@@ -118,6 +118,7 @@ impl Source {
             reader.check_whole()?;
             let description = bw64::read(path, &reader)?
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
+            description.adm().check_speaker_gains(path)?;
             let format = reader.format().pcm;
             Ok(Self {
                 reader: Box::new(reader),

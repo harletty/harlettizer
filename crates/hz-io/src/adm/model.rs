@@ -15,7 +15,9 @@
 //! [`crate::adm::xml`].
 
 use super::time::Time;
+use hz_core::{Error, Result};
 use std::fmt;
+use std::path::Path;
 
 /// What kind of audio an element describes. The label is the wire form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +295,27 @@ impl AudioFormatExtended {
 
     pub fn track_uid(&self, uid: &str) -> Option<&AudioTrackUid> {
         self.track_uids.iter().find(|t| t.uid == uid)
+    }
+
+    /// Refuse a speaker feed that is not as loud as its samples are: nothing
+    /// that reads a description has a gain to put on one, and what the
+    /// description has turned down or off would come out whole.
+    pub fn check_speaker_gains(&self, path: &Path) -> Result<()> {
+        for format in &self.channel_formats {
+            let gains = format.blocks.iter().filter_map(|block| block.gain);
+            if format.type_definition == TypeDefinition::DirectSpeakers
+                && let Some(gain) = gains.into_iter().find(|&gain| gain != 1.0)
+            {
+                return Err(Error::unsupported(
+                    path,
+                    format!(
+                        "the speaker feed `{}` has a gain of {gain}, which cannot be carried",
+                        format.id
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a track UID to the channel format that describes it, following
