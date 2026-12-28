@@ -229,6 +229,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hz-ac4"
+version = "0.2.0"
+dependencies = [
+ "hz-core",
+]
+
+[[package]]
 name = "hz-analysis"
 version = "0.2.0"
 dependencies = [

@@ -71,7 +71,7 @@ crates/
   hz-joc        joint object coding analysis + payload (TS 103 420)
   hz-mlp        MLP / TrueHD lossless encoder + immersive extension
   hz-dca        DTS core, EXSS and XLL writers + the DTS:X extension
-  hz-ac4        AC-4, built on oxideav-ac4
+  hz-ac4        AC-4 with joint object coding (TS 103 190-1/-2)
   hz-mp4        the MP4 file around one audio track, for AC-4
   hz-iamf       IAMF sequences: OBUs, layouts, FLAC / LPCM / Opus, Matroska
   hz-programme  what every writer does before its own format: the master's
@@ -1470,12 +1470,32 @@ What C5 did:
 - **Size**: open-ended. **Risk**: high — the object grammar still has
   fields that are only pinned, and acceptance is a hardware question.
 
-### Phase 6 — AC-4
+### Phase 6 — AC-4 — **in progress**
 
-- Build on `oxideav-ac4` (MIT, already in the workspace as a reference
-  source): it has framing, the table of contents, and a channel-based
-  encoder. New work is the immersive presentations and object substreams.
-- **Size**: unscoped until Track B lands. **Risk**: high.
+An AC-4 stream whose objects travel by advanced joint object coding (A-JOC,
+TS 103 190-2 §5.7), with their positions, from a master set or an ADM file.
+Written from ETSI TS 103 190-1 and -2 and from no implementation: LEGAL.md §2
+has the rules, [docs/ac4-notes.md](docs/ac4-notes.md) how the text was read.
+
+**One shape of stream**, and nothing else:
+
+| Choice | Value | Why |
+|---|---|---|
+| Frame | `frame_rate_index` 13: 2048 samples at 48 kHz | no resampler |
+| Objects | up to 15 and an LFE, all dynamic | what table 55 allows at every level that carries A-JOC |
+| Coded downmix | 1 to 9 dynamic signals and an LFE, `b_static_dmx` 0 | the downmix signals carry positions of their own |
+| Table of contents | bitstream version 2, one version-1 presentation, one substream group, one A-JOC substream | the least that carries the above |
+
+Out of scope: channel-only AC-4, advanced coupling, joint channel coding, the
+speech front end, other video frame rates and bed objects.
+
+`hz-ac4` comes in pieces, each tested alone: frames and metadata; the tables of
+the standard; the transform and its masking model; the coder of its lines; the
+extension of the bandwidth (A-SPX); the coded downmix; the matrices and the
+decorrelators; the encoder; the command.
+
+- **Risk**: high — every choice the format leaves open is ours, and the coding
+  noise of one downmix signal is spread over every object drawn from it.
 
 ### Phase 7 — Job layer
 
