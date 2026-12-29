@@ -195,15 +195,23 @@ pub fn in_units(
     };
     let mut decoder = Decoder::new(&tracks, &moments, unit, end, again, &read);
     while let Some(index) = decoder.due() {
-        if let Some(until) = decoder.put(index) {
-            let in_step = Decoder {
-                until,
-                ..decoder.clone()
-            };
+        if let Some(mut ends) = decoder.put(index).map(Vec::from) {
             // Those that are in step stay so if that is no worse: no ramp is left over.
             let less = if decoder.until > index { 0 } else { unit };
-            if in_step.missing(index) <= decoder.missing(index) - less as f64 {
-                decoder = in_step;
+            // As far for each: past the last of the units they can go on from.
+            let follow = ends[1].saturating_mul(unit).saturating_add(FOLLOWED);
+            let mut nearest = decoder.missing(index, follow) - less as f64;
+            ends.dedup();
+            let before = decoder.clone();
+            for until in ends {
+                let in_step = Decoder {
+                    until,
+                    ..before.clone()
+                };
+                let missing = in_step.missing(index, follow);
+                if missing <= nearest {
+                    (nearest, decoder) = (missing, in_step);
+                }
             }
         }
         decoder.state(index, |object, update| out[object].push(update));
@@ -280,8 +288,8 @@ struct Element {
     to: State,
 }
 
-/// How long what is stated is followed to tell how near it is: no ramp of now is left
-/// then, nor one that was asked for as it ended.
+/// How long what is stated is followed to tell how near it is, from where the objects go
+/// by their own updates: no ramp of then is left, nor one that was asked for as it ended.
 const FOLLOWED: u64 = 2 * LONGEST as u64;
 
 impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
@@ -346,11 +354,11 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
     }
 
     /// Whether an object is put somewhere in a unit and sent on, there or less than a
-    /// unit later; and if so, the first unit in which the objects can go by their own
-    /// updates again: from its moment on the last of those is where it is sent, or is
-    /// sent elsewhere, and nothing jumps in it, which would take as long as the others go
-    /// on for.
-    fn put(&self, index: u64) -> Option<u64> {
+    /// unit later; and if so, the units from which the objects can go by their own updates
+    /// again. In the first the last of those is where it is sent, or is sent elsewhere.
+    /// From the moment of the second it is, and nothing jumps in it, which would take as
+    /// long as the others go on for; but one that is sent elsewhere by then may miss it.
+    fn put(&self, index: u64) -> Option<[u64; 2]> {
         let put = |object: usize| {
             let own = self.within(object, index).len();
             let rest = &self.tracks[object].updates[self.objects[object].next..];
@@ -370,10 +378,12 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
             let busy = |(moment, index): &(&Moment, u64)| {
                 moment.at / self.unit == *index && (moment.at_once || moment.at < stops)
             };
-            Some(index + units.take(LONGEST as usize).take_while(busy).count() as u64)
+            let busy = units.take(LONGEST as usize).take_while(busy).count() as u64;
+            Some([index, index + busy])
         };
-        let last = (0..self.objects.len()).filter_map(put).max()?;
-        Some(last.max(index + 1).max(self.until))
+        let last = (0..self.objects.len()).filter_map(put);
+        let last = last.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])?;
+        Some(last.map(|last| last.max(index + 1).max(self.until)))
     }
 
     /// What sends an object on at sample `at` of a unit, the first after being in step, if
@@ -423,7 +433,7 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
                 continue;
             }
             if in_step {
-                let mut told = told(track, self.moments, which, self.unit, LONGEST.into());
+                let mut told = told(track, self.moments, which, self.unit, LONGEST.into(), true);
                 match (first, own.first()) {
                     // It is where its first update has it from the programme's start, with
                     // the ramp of that, which has nothing to move.
@@ -503,25 +513,25 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
     /// How far from their paths the objects are, all of them together, in steps by
     /// samples, from a unit on: the least of what it is if none is in step from there on
     /// that is not yet, and if all are that can be.
-    fn missing(&self, index: u64) -> f64 {
-        let (none, puts) = self.clone().misses(index, false);
+    fn missing(&self, index: u64, until: u64) -> f64 {
+        let (none, puts) = self.clone().misses(index, until, false);
         match puts {
-            true => none.min(self.clone().misses(index, true).0),
+            true => none.min(self.clone().misses(index, until, true).0),
             false => none,
         }
     }
 
     /// The same, for one of the two, and whether there is anything to put in step from
     /// there on. What comes after the programme is not heard.
-    fn misses(mut self, index: u64, later: bool) -> (f64, bool) {
+    fn misses(mut self, index: u64, until: u64, later: bool) -> (f64, bool) {
         let mut at = index * self.unit;
-        let until = at.saturating_add(FOLLOWED).min(self.end).max(at);
+        let until = until.min(self.end).max(at);
         let (mut misses, mut puts) = (0.0, false);
         let mut stated = Some(index);
         while let Some(now) = stated {
             if now > index
                 && (later || !puts)
-                && let Some(until) = self.put(now)
+                && let Some([_, until]) = self.put(now)
             {
                 puts = true;
                 if later {
@@ -792,7 +802,10 @@ pub fn in_step(objects: &[&[Keyframe]], unit: u64, span: u64, end: u64) -> Vec<V
     let restate = |track: &Track, say: &mut dyn FnMut(usize, Keyframe)| {
         if !track.updates.is_empty() {
             for index in 0..moments.len() {
-                say(index, told(track, &moments, index, unit, span + unit));
+                say(
+                    index,
+                    told(track, &moments, index, unit, span + unit, false),
+                );
             }
         }
     };
@@ -839,8 +852,19 @@ fn same(a: &Keyframe, b: &Keyframe) -> bool {
 }
 
 /// What one object is told at one of the moments. While anything moves the next is within
-/// `longest` samples.
-fn told(track: &Track, moments: &[Moment], index: usize, unit: u64, longest: u64) -> Keyframe {
+/// `longest` samples, as those of [`in_step`] are.
+///
+/// Over more than that nothing does, or it is there up to a unit before: it is told so
+/// with no ramp. `on` is for moments that can be further apart: what moves then goes on
+/// for as long as it can be told.
+fn told(
+    track: &Track,
+    moments: &[Moment],
+    index: usize,
+    unit: u64,
+    longest: u64,
+    on: bool,
+) -> Keyframe {
     let moment = &moments[index];
     let last = unit_end(moment.at, unit);
     let (to, ramp) = match (moment.at_once, moments.get(index + 1)) {
@@ -850,9 +874,9 @@ fn told(track: &Track, moments: &[Moment], index: usize, unit: u64, longest: u64
         (false, None) => (last, last - moment.at),
     };
     let force = track.updates.partition_point(|k| k.sample_pos < last);
-    let state = arriving(track.path.segments(), to);
-    // It can be there up to a unit before the next moment, and stand still for longer.
-    let moves = ramp <= longest || arriving(track.path.segments(), moment.at) != state;
+    let segments = track.path.segments();
+    let state = arriving(segments, to);
+    let moves = ramp <= longest || on && arriving(segments, moment.at) != state;
     Keyframe {
         sample_pos: moment.at,
         ramp_samples: if moves { ramp.min(longest) as u32 } else { 0 },
@@ -1410,6 +1434,38 @@ mod tests {
         assert!(told > 4_000, "{told}");
     }
 
+    /// A size that changes at once while nothing is on its way does so at once.
+    #[test]
+    fn a_size_alone_changes_at_once() {
+        let sized = |sample_pos: u64, spread: f64| Keyframe {
+            spread,
+            ..to(sample_pos, 0.5, 0)
+        };
+        let grows = [sized(0, 0.0), sized(20_000, 0.5), sized(40_000, 0.2)];
+        let still = [to(0, -1.0, 0)];
+        let others = [to(0, -1.0, 0), to(12_000, 0.0, 0), to(12_000, 1.0, 512)];
+        let sizes = |stated: &[Keyframe]| -> Vec<(u64, f64, u32)> {
+            let changes = stated.chunk_by(|a, b| a.spread == b.spread);
+            let first =
+                changes.map(|same| (same[0].sample_pos, same[0].spread, same[0].ramp_samples));
+            first.collect()
+        };
+        let wanted = [(0, 0.0, 0), (20_000, 0.5, 0), (40_000, 0.2, 0)];
+        let stated = in_step(&[&grows, &still], UNIT, SPAN, 60_000);
+        // The last moment there is has its unit to be there.
+        let last = [wanted[0], wanted[1], (40_000, 0.2, UNIT as u32)];
+        assert_eq!(sizes(&stated[0]), last);
+        // Beside one that is put somewhere and sent on, long before and as they change.
+        assert_eq!(sizes(&in_units(&[&grows, &others], UNIT)[0]), wanted);
+        let put = [to(0, -1.0, 0), to(19_000, 0.0, 0), to(19_000, 1.0, 1000)];
+        let stated = &in_units(&[&grows, &put], UNIT)[0];
+        assert!(
+            stated
+                .iter()
+                .all(|k| k.sample_pos < 20_000 || k.ramp_samples == 0)
+        );
+    }
+
     /// What is foreseen is what a decoder does: a payload that says what the one before
     /// did has its ramp start over, and what moves is late, if it is written.
     #[test]
@@ -1425,7 +1481,7 @@ mod tests {
                 .each_ref()
                 .map(|k| Track::new(&Object { updates: k, left }));
             Decoder::new(&tracks, &[], UNIT, u64::MAX, again, &rounded)
-                .misses(0, false)
+                .misses(0, FOLLOWED, false)
                 .0
         };
         // Half of the way is left at 1640, for as long again.
@@ -1520,13 +1576,7 @@ mod tests {
         let late = [to(420, 0.0, 0), to(430, 1.0, 20)];
         assert_eq!(
             said(&in_units(&[&put, &late], UNIT)[1]),
-            [
-                (420, 0.0, 0),
-                (420, 0.5, 0),
-                (440, 1.0, 40),
-                (480, 1.0, 40),
-                (520, 1.0, 0)
-            ]
+            [(420, 0.0, 0), (420, 0.5, 0), (440, 1.0, 40), (480, 1.0, 0)]
         );
     }
 
@@ -1694,6 +1744,43 @@ mod tests {
                     vec![step(0, 28.0, 0), step(2985, -10.0, 0), step(3025, 28.0, 0)],
                 ],
                 20_000,
+            ),
+            // Another is sent on twice as it arrives, and has to be told of both.
+            (
+                vec![
+                    vec![
+                        step(0, -13.0, 0),
+                        step(4000, -31.0, 0),
+                        step(4010, 30.0, 500),
+                    ],
+                    vec![
+                        step(0, 0.0, 0),
+                        step(4500, 29.0, 36),
+                        step(4545, 31.0, 2047),
+                    ],
+                ],
+                20_000,
+            ),
+            // Sent on for longer than two of the longest ramps are told, among others.
+            (
+                vec![
+                    vec![step(4078, 10.0, 0), step(4505, 30.0, 0)],
+                    vec![
+                        step(0, -27.0, 512),
+                        step(19, -17.0, 2000),
+                        step(58, 16.0, 2000),
+                        step(58, -5.0, 1280),
+                    ],
+                    vec![
+                        step(5024, -24.0, 1280),
+                        step(5102, 12.0, 512),
+                        step(5108, 5.0, 40),
+                        step(5510, -25.0, 10),
+                        step(5544, -4.0, 1280),
+                        step(8581, -6.0, 512),
+                    ],
+                ],
+                16_000,
             ),
             // It jumps right after the longest of ramps.
             (
@@ -1954,6 +2041,27 @@ mod tests {
             assert_eq!((at(20_009), at(20_010)), (-1.0, 1.0), "ramp {ramp}");
             let off = apart(&moving, &stated[0], 45_000);
             assert!(off <= 2.0 / 40_000.0 * UNIT as f64 + 1e-9, "{off}");
+        }
+    }
+
+    /// What gets there right after a moment, with the next one far off, is there at once
+    /// and not over all of the time to the next.
+    #[test]
+    fn an_arrival_is_not_drawn_out() {
+        let step = |at, x: f64, ramp| to(at, x / 31.0, ramp);
+        for (arrives, then) in [
+            (step(2559, 31.0, 40), 8000),
+            (step(2495, 31.0, 100), 8000),
+            (step(2087, 31.0, 512), 8000),
+        ] {
+            let moving = [step(0, -31.0, 0), arrives];
+            let other = [step(0, 0.0, 0), step(then, 10.0, 0)];
+            let stated = in_step(&[&moving, &other], UNIT, SPAN, 20_000);
+            assert_eq!(
+                said(&stated[0]).last(),
+                Some(&(2560, 1.0, 0)),
+                "{arrives:?}"
+            );
         }
     }
 
