@@ -203,10 +203,8 @@ impl Trellis {
         before: Option<&Matrices>,
         most: usize,
     ) -> usize {
-        Object::set_all(&mut self.objects, problem, &mut self.works);
-        let kept = self.works.iter_mut().flat_map(|work| &mut work.dearest);
-        let kept = kept.flatten();
-        kept.for_each(|kept| kept.found = false);
+        self.set(problem);
+        let held = heard.map(|(_, held)| held).or(before);
         for matrices in [
             &mut self.chosen,
             &mut self.fitting,
@@ -214,9 +212,8 @@ impl Trellis {
             &mut self.alone,
             &mut self.best,
         ] {
-            matrices.point = problem.point;
-            if let Some((_, held)) = heard {
-                matrices.enabled.copy_from_slice(&held.enabled);
+            for (d, on) in matrices.enabled.iter_mut().enumerate() {
+                *on = held.is_some_and(|held| held.enabled[d]);
             }
         }
         let filling = heard.and_then(|heard| Some((self.filling.take()?, heard)));
@@ -232,13 +229,33 @@ impl Trellis {
                 wanted
             }
         };
-        let held = heard.map(|(_, held)| held).or(before);
         for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
             let held = held.is_some_and(|held| held.enabled[d]);
             *on = held || self.chosen.objects.iter().any(|o| o.wet[d].is_some());
         }
         let bits = self.chosen.code(before).least();
         if wanted <= most { bits } else { wanted }
+    }
+
+    /// Take the objects of a problem, of which nothing is wanted of the decorrelators.
+    fn set(&mut self, problem: &Problem) {
+        for object in &mut self.objects {
+            object.wet.best.fill(0.0);
+            object.wet.worth.fill(0.0);
+        }
+        Object::set_all(&mut self.objects, problem, &mut self.works);
+        let kept = self.works.iter_mut().flat_map(|work| &mut work.dearest);
+        let kept = kept.flatten();
+        kept.for_each(|kept| kept.found = false);
+        for matrices in [
+            &mut self.chosen,
+            &mut self.fitting,
+            &mut self.over,
+            &mut self.alone,
+            &mut self.best,
+        ] {
+            matrices.point = problem.point;
+        }
     }
 
     /// Choose with what the decorrelators are to fill in: [`Self::choose`].
@@ -1329,26 +1346,33 @@ mod tests {
                 let other = 8 + below(MOST - 8, &mut source);
                 let most = if same { steady } else { other };
                 let before = (below(4, &mut source) > 0).then_some(&held);
-                // What is wanted of decorrelators, whatever anybody has missed.
-                for object in &mut trellis.objects {
-                    let Wet { worth, best, .. } = &mut object.wet;
-                    for gain in best {
-                        *gain = 0.5 * source.next();
+                if decorrelators == 0 {
+                    trellis.choose(&problem, None, before, header + most);
+                } else {
+                    // What is wanted of them, whatever anybody has missed.
+                    trellis.set(&problem);
+                    for object in &mut trellis.objects {
+                        let Wet { worth, best, .. } = &mut object.wet;
+                        for gain in best {
+                            *gain = 0.5 * source.next();
+                        }
+                        let sounds = below(3, &mut source) > 0;
+                        for worth in worth {
+                            *worth = f64::from(u8::from(sounds)) * (1.0 + source.next());
+                        }
+                        object.take_wet_rows();
                     }
-                    let sounds = below(3, &mut source) > 0;
-                    for worth in worth {
-                        *worth = f64::from(u8::from(sounds)) * (1.0 + source.next());
+                    for matrices in [
+                        &mut trellis.chosen,
+                        &mut trellis.fitting,
+                        &mut trellis.over,
+                        &mut trellis.alone,
+                    ] {
+                        matrices.enabled.fill(true);
                     }
+                    let wanted = trellis.at(before, LEAST_PRICE);
+                    trellis.settle(before, header + most, wanted);
                 }
-                for matrices in [
-                    &mut trellis.chosen,
-                    &mut trellis.fitting,
-                    &mut trellis.over,
-                    &mut trellis.alone,
-                ] {
-                    matrices.enabled.fill(true);
-                }
-                trellis.choose(&problem, None, before, header + most);
                 let chosen = trellis.chosen.clone();
                 assert!(chosen.bits(before) <= header + most);
                 for (rows, object) in chosen.objects.iter().zip(&trellis.objects) {
@@ -1560,10 +1584,24 @@ mod tests {
                     (0, Some(before)) => before.bits(Some(before)).max(header + 20),
                     _ => header + [40, 150, 400, 4000][(frame + seed as usize) % 4],
                 };
+                let wet = |object: &ObjectRows| object.wet.iter().any(Option::is_some);
+                let mut without = Vec::new();
                 let wanted = trellis.choose(problem, Some((heard, &held)), before, most);
                 let chosen = trellis.chosen.clone();
                 assert!(chosen.bits(before) <= most);
                 assert_eq!(chosen.point, problem.point);
+                // Without what is heard nothing is left of what was, and what a decoder has
+                // on is paid for.
+                let mut fresh = Trellis::new(signals, count, decorrelators);
+                for trellis in [&mut trellis.clone(), &mut fresh] {
+                    let wanted = trellis.choose(problem, None, before, most);
+                    let bits = trellis.chosen.bits(before);
+                    assert!(bits <= most && bits <= wanted, "{seed} {frame}: {bits}");
+                    assert!(trellis.chosen.objects.iter().all(|rows| !wet(rows)));
+                    without.push(trellis.chosen.clone());
+                }
+                let fresh = without.pop();
+                assert_eq!(without.pop(), fresh, "{seed} {frame}");
                 if wanted <= most {
                     assert_eq!(chosen.bits(before), wanted);
                 }
@@ -1574,13 +1612,8 @@ mod tests {
                 for (rows, object) in chosen.objects.iter().zip(&trellis.objects) {
                     assert!(object.sounds || rows.is_silent(), "rows of silence");
                 }
-                let wet = |object: &ObjectRows| object.wet.iter().any(Option::is_some);
                 if wanted > most {
-                    // Those are on that were, which takes bits.
                     dry.choose(problem, None, before, most);
-                    dry.fill_in(None, &held);
-                    let alone = dry.at(before, LEAST_PRICE);
-                    dry.settle(before, most, alone);
                     let weights: Vec<_> = trellis.objects.iter().map(|x| x.weight).collect();
                     let mut error = |trellis: &mut Trellis, matrices: &Matrices| {
                         trellis.chosen.clone_from(matrices);
