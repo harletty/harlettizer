@@ -47,9 +47,10 @@ const NOTHING: f64 = 1e-18;
 /// The largest gain that can be written, either way.
 const LARGEST: f64 = 50.0 * 205.0 / 2048.0;
 
-/// Rounds of [`bound`]: the error is close long before, if not every gain of signals
-/// that are nearly the same.
-const BOUND_ROUNDS: usize = 40;
+/// Rounds of [`bound`], which takes about as many as there are gains at worst, and how
+/// little a gain moves when it is done.
+const BOUND_ROUNDS: usize = 400;
+const SETTLED: f64 = 1e-6;
 
 /// The share of the error of a ramp under which a step is taken instead, and
 /// how much less it has to be: the error of an object that is not made at all
@@ -457,7 +458,7 @@ impl Input {
     fn take(&mut self, pcm: &[f32], crossover: usize) {
         self.slots.clear();
         for pcm in pcm.as_chunks::<SUBBANDS>().0 {
-            let slot = self.analysis.slot(&pcm.map(taken_as));
+            let slot = self.analysis.slot(pcm);
             let parts = self.synthesis.iter_mut().zip(&mut self.bands);
             for ((synthesis, out), range) in parts.zip(BAND_STARTS.windows(2)) {
                 let range = range[0].min(crossover)..range[1].min(crossover);
@@ -487,7 +488,8 @@ impl Output {
     fn take(&mut self, pcm: &[f32], crossover: usize) {
         self.slots.clear();
         if let Some(bank) = &mut self.bank {
-            let slots = pcm.as_chunks().0.iter().map(|pcm| bank.slot(pcm));
+            let slots = pcm.as_chunks::<SUBBANDS>().0.iter();
+            let slots = slots.map(|pcm| bank.slot(&pcm.map(taken_as)));
             self.slots.extend(slots);
         }
         match &mut self.synthesis {
@@ -941,7 +943,8 @@ impl Trial {
     /// told by.
     fn bound(&mut self) {
         self.fit.problem.own.mirror();
-        self.fit.bound(&mut self.ridged, &mut self.row);
+        let room = (&mut self.across, &mut self.row[..]);
+        self.fit.bound(&mut self.ridged, room);
     }
 
     /// The best gains with a data point, and its products in `mixed`: of `own` what is
@@ -1119,8 +1122,8 @@ impl Fit {
     /// Keep the gains to those that can be written, and give the error these
     /// have: a point can be the best for gains no stream has. The ridge is in it, as
     /// in the error of gains that are not kept to anything: these are then of the least
-    /// there is. `ridged` and `row` are room.
-    fn bound(&mut self, ridged: &mut Square, row: &mut [f64]) {
+    /// there is. `ridged` and the rest are room.
+    fn bound(&mut self, ridged: &mut Square, (room, row): (&mut Square, &mut [f64])) {
         let Problem {
             signals, own, best, ..
         } = &mut self.problem;
@@ -1134,7 +1137,7 @@ impl Fit {
         self.error = 0.0;
         for (gains, object) in best.iter_mut().zip(&self.objects) {
             if !fits(gains) {
-                bound(ridged, &object.wanted, gains);
+                bound(ridged, &object.wanted, gains, room, row);
             }
             let own: f64 = ridged.times(gains).zip(&*gains).map(|(a, b)| a * b).sum();
             let less = 2.0 * product(&object.wanted, gains) - own;
@@ -1144,24 +1147,66 @@ impl Fit {
 }
 
 /// The best gains that can be written: the least of the error with each gain
-/// kept within [`LARGEST`], and all of them numbers. It goes down with one gain at a time.
-fn bound(own: &Square, wanted: &[f64], gains: &mut [f64]) {
+/// kept within [`LARGEST`], and all of them numbers. `own` has something on its diagonal
+/// ([`Square::ridge`]), and `room` and `way` are room.
+///
+/// It goes down with all that are at no limit together, until none gets to one, and then
+/// with one gain at a time, which takes those off a limit that are better so. One at a
+/// time alone hardly gets on between signals that are nearly the same.
+fn bound(own: &Square, wanted: &[f64], gains: &mut [f64], room: &mut Square, way: &mut [f64]) {
     // Rounding can leave next to silence what has no solution.
-    let start = |gain: f64| match gain.is_nan() {
+    let within = |gain: f64| match gain.is_nan() {
         true => 0.0,
         false => gain.clamp(-LARGEST, LARGEST),
     };
-    gains.iter_mut().for_each(|gain| *gain = start(*gain));
+    let slope = |at: usize, gains: &[f64]| product(own.row(at), gains) - wanted[at];
+    let kept = |gain: f64| gain.abs() > LARGEST - SETTLED;
+    gains.iter_mut().for_each(|gain| *gain = within(*gain));
     for _ in 0..BOUND_ROUNDS {
+        room.copy(own);
+        for (at, way) in way.iter_mut().enumerate() {
+            *way = -slope(at, gains);
+            if kept(gains[at]) {
+                *way = 0.0;
+                for other in (0..gains.len()).filter(|&other| other != at) {
+                    room.values[at * own.order + other] = 0.0;
+                    room.values[other * own.order + at] = 0.0;
+                }
+            }
+        }
+        let factor = room.factor();
+        factor.half(way);
+        factor.other_half(way);
+        // Each up to its limit, if the error is less for it. If not, all as far as the
+        // first gets to one, where it is for sure.
+        let step = &mut room.values[..gains.len()];
+        let mut first = 1f64;
+        for (step, (gain, way)) in step.iter_mut().zip(gains.iter().zip(&*way)) {
+            *step = within(gain + way) - gain;
+            if (gain + way).abs() > LARGEST {
+                first = first.min(*step / way);
+            }
+        }
+        let change = step.iter().enumerate();
+        let change =
+            change.map(|(at, x)| x * (product(own.row(at), step) + 2.0 * slope(at, gains)));
+        if first == 1.0 || change.sum::<f64>() >= 0.0 {
+            step.iter_mut()
+                .zip(&*way)
+                .for_each(|(step, way)| *step = first * way);
+        }
+        let steps = gains.iter_mut().zip(&*step);
+        steps.for_each(|(gain, step)| *gain = within(*gain + step));
+        if first < 1.0 {
+            continue;
+        }
         let mut moved = 0f64;
         for at in 0..gains.len() {
-            let row = own.row(at);
-            let slope = product(row, gains) - wanted[at];
-            let gain = start(gains[at] - slope / row[at]);
+            let gain = within(gains[at] - slope(at, gains) / own.row(at)[at]);
             moved = moved.max((gain - gains[at]).abs());
             gains[at] = gain;
         }
-        if moved < 0.01 * Quantiser::Fine.step() {
+        if moved < SETTLED {
             break;
         }
     }
@@ -1170,6 +1215,7 @@ fn bound(own: &Square, wanted: &[f64], gains: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::INPUT_LIMIT;
     use crate::aspx::{Envelope, Floor, Framing};
     use crate::extender::{self, Extender};
     use crate::extension::Extension;
@@ -1220,6 +1266,64 @@ mod tests {
         for band in [4, 5] {
             assert!((gains[band] - 0.7).abs() < 0.02, "{gains:?}");
         }
+    }
+
+    /// Bounded gains are the best there are: of each the error goes down only past a
+    /// limit, where it is, and there is one such place. Also between signals that are
+    /// nearly the same, where one gain at a time hardly gets on.
+    #[test]
+    fn no_gains_within_bounds_are_better() {
+        let mut noise = Noise::new(31);
+        let (mut free, mut kept) = (0, 0);
+        for n in 0..200 {
+            let order = [3, 9, 24, 60][n % 4];
+            // What each has in common with the others, and of its own.
+            let shared: Vec<f64> = (0..order + 4).map(|_| noise.next()).collect();
+            let apart = [1.0, 0.1, 0.01][n % 3];
+            let sounds: Vec<Vec<f64>> = (0..order)
+                .map(|_| shared.iter().map(|x| x + apart * noise.next()).collect())
+                .collect();
+            let object: Vec<f64> = shared.iter().map(|_| 3.0 * noise.next()).collect();
+            let mut own = Square::new(order);
+            own.fill(|a, b| product(&sounds[a], &sounds[b]));
+            own.add_to_each(1e-4 * own.row(0)[0]);
+            let wanted: Vec<f64> = sounds.iter().map(|x| product(x, &object)).collect();
+            let mut gains = vec![0.0; order];
+            let (mut room, mut way) = (Square::new(order), vec![0.0; order]);
+            bound(&own, &wanted, &mut gains, &mut room, &mut way);
+            for (at, &gain) in gains.iter().enumerate() {
+                let slope = product(own.row(at), &gains) - wanted[at];
+                let near = 1e-5 * own.row(at)[at];
+                if gain.abs() < LARGEST - SETTLED {
+                    assert!(slope.abs() < near, "{n} {at}: {slope} at {gain}");
+                    free += 1;
+                } else {
+                    assert!(slope * gain.signum() < near, "{n} {at}: {slope} at {gain}");
+                    kept += 1;
+                }
+            }
+        }
+        assert!(free > 1000 && kept > 1000, "{free}, {kept}");
+    }
+
+    /// A quiet sound in three signals, of which two share a louder one.
+    #[test]
+    fn a_quiet_sound_is_made_of_all_the_signals_it_is_in() {
+        // Of two sounds that have nothing in common and are as loud.
+        let signals = [[1.0, 0.0], [1.0, 0.08], [0.0, 0.12]];
+        let mut own = Square::new(3);
+        own.fill(|a, b| product(&signals[a], &signals[b]));
+        own.add_to_each(1e-4);
+        let (mut gains, wanted) = (vec![0.0; 3], signals.map(|[_, x]| x));
+        bound(
+            &own,
+            &wanted,
+            &mut gains,
+            &mut Square::new(3),
+            &mut [0.0; 3],
+        );
+        let made = [0, 1].map(|sound| product(&gains, &signals.map(|signal| signal[sound])));
+        assert!(made[0].abs() < 0.01 && made[1] > 0.98, "{gains:?}");
     }
 
     const FRAME: usize = SLOTS * SUBBANDS;
@@ -1398,7 +1502,7 @@ mod tests {
     fn products_are_those_of_what_a_decoder_has() {
         let frames = 6;
         let said = |frame: usize, signal: usize| {
-            let level = |by: i8| Envelope::new(true, [6 + by + ((frame + signal) % 3) as i8; _]);
+            let level = |by: i8| Envelope::new(true, [18 + by + ((frame + signal) % 3) as i8; _]);
             Interval::new(
                 Framing::even(2),
                 &[level(0), level(4)],
@@ -1422,8 +1526,17 @@ mod tests {
                 let mut bank = Analysis::default();
                 samples_of(&slots_of(pcm, |pcm| bank.slot(pcm)), subbands)
             };
+            // Past the limit of what is coded, as what a decoder makes can be.
+            let [a, b] = [a, b].map(|pcm| pcm.iter().map(|x| 60.0 * x).collect());
             let signals = [&a, &b].map(|pcm| part(pcm, 0..crossover));
             let above = [&a, &b].map(|pcm| part(pcm, crossover..SUBBANDS));
+            let peak = |pcm: &Vec<f32>| pcm.iter().any(|x| x.abs() > INPUT_LIMIT);
+            assert!(
+                signals
+                    .iter()
+                    .chain(above.iter().filter(|_| over))
+                    .all(peak)
+            );
             let above = if over { &above[..] } else { &[] };
             let (wanted, taken) = products_of(
                 [&signals, above, &objects],
@@ -1644,7 +1757,7 @@ mod tests {
                 return (*silent - product(side, gains)).max(0.0) / *scale;
             }
             if past(gains) {
-                bound(&ridged, side, gains);
+                bound(&ridged, side, gains, &mut factored, row);
             }
             let made: Vec<f64> = ridged.times(gains).collect();
             let error = *silent - 2.0 * product(side, gains) + product(&made, gains);

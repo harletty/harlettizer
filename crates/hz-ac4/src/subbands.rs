@@ -149,11 +149,12 @@ impl Bank {
         }
     }
 
-    /// Of samples as they are [`taken_as`].
+    /// Those of an object are first [`taken_as`] numbers. What a decoder makes is as it
+    /// is: it can go past the limit of what was coded.
     pub fn slot(&mut self, pcm: &[f32; SUBBANDS]) -> Slot {
         let past = self.past.go_on::<640>(SUBBANDS);
         for (past, &sample) in past.iter_mut().zip(pcm.iter().rev()) {
-            *past = taken_as(sample);
+            *past = sample;
         }
         wide!({
             let (re, im) = WAVES.analyse(past, &WINDOW);
@@ -487,7 +488,7 @@ mod tests {
                     if let Some((of, bad)) = bad.filter(|bad| slot == 40 && bad.0 == index) {
                         pcm[of + 7] = bad;
                     }
-                    slots.push(bank.slot(&pcm));
+                    slots.push(bank.slot(&pcm.map(taken_as)));
                 }
             }
             let mut subbands = Subbands::new(1, 1, None);
