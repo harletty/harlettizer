@@ -247,6 +247,8 @@ impl RowProblem<'_> {
     /// The values of least error in at most so many bits, if there are any: those
     /// between nothing, what the bands want and what they had, with the bands
     /// taken together as in [`Ways::best`].
+    ///
+    /// Of more bits than [`SQUEEZED`], no more than those are looked at.
     pub fn within(
         &self,
         now: &Values,
@@ -746,7 +748,7 @@ mod tests {
     #[test]
     fn a_row_is_the_one_that_is_found_without_a_shortcut() {
         let mut source = Noise::new(12);
-        let (mut coded, mut silent, mut squeezed) = (0, 0, 0);
+        let (mut coded, mut silent, mut squeezed, mut limited) = (0, 0, 0, 0);
         let mut paths = Paths::new();
         for round in 0..12_000 {
             let quantiser = [Quantiser::Fine, Quantiser::Coarse][round % 2];
@@ -790,8 +792,14 @@ mod tests {
                 let found = problem.within(&now, steps, before, most, &mut paths);
                 assert_eq!(found, plain.within(&now, steps, before, most), "{round}");
                 squeezed += usize::from(found.is_some());
+                // More than are looked at are as good as those, and no better.
+                let found = problem.within(&now, steps, before, SQUEEZED + 9, &mut paths);
+                let most = plain.within(&now, steps, before, SQUEEZED);
+                assert_eq!(found, most, "{round}");
+                limited += usize::from(most != plain.within(&now, steps, before, SQUEEZED + 9));
             }
         }
         assert!(coded > 1000 && silent > 1000 && squeezed > 500);
+        assert!(limited > 10, "{limited}");
     }
 }
