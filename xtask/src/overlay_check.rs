@@ -696,7 +696,8 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
             // An object: move for move.
             Some(Part::Object { .. }) => {
                 objects += 1;
-                if places_of(&theirs_events, *theirs_id) != places_of(&ours_events, *ours_id) {
+                let theirs = places_of(&theirs_events, *theirs_id, end);
+                if theirs != places_of(&ours_events, *ours_id, end) {
                     differing.push(element);
                 }
             }
@@ -779,11 +780,13 @@ fn ids_by_channel(config: &Config) -> BTreeMap<usize, u32> {
 /// put them, and keyframes sharing a block being dropped. Both are here, on
 /// the wire's own grid, which is the resolution at which two positions are
 /// the same position to any decoder.
-fn places_of(events: &EventStream, id: u32) -> Vec<(u64, hz_meta::oamd::Position)> {
+///
+/// What a master says from `end` on, where its sound is over, is not in the stream.
+fn places_of(events: &EventStream, id: u32, end: u64) -> Vec<(u64, hz_meta::oamd::Position)> {
     events
         .events
         .iter()
-        .filter(|event| event.id == Some(id))
+        .filter(|event| event.id == Some(id) && event.sample_pos.unwrap_or(0) < end)
         .filter_map(|event| {
             let pos = event.pos.as_ref()?;
             let [x, y, z] = pos.as_slice() else {
@@ -1019,7 +1022,9 @@ mod tests {
         }
     }
 
-    /// Write a master set of a bed and one object, and a frame of silence.
+    const FRAMES: usize = 1000;
+
+    /// Write a master set of a bed and one object, and [`FRAMES`] of silence.
     fn master(name: &str, bed: &[&str], events: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-fixtures/xtask");
         let dir = dir.join(name);
@@ -1054,10 +1059,48 @@ mod tests {
             caf.extend(field.to_be_bytes());
         }
         caf.extend(b"data");
-        caf.extend(u64::from(4 + 3 * channels).to_be_bytes());
-        caf.extend(vec![0; 4 + 3 * channels as usize]);
+        let bytes = 4 + 3 * channels as usize * FRAMES;
+        caf.extend((bytes as u64).to_be_bytes());
+        caf.extend(vec![0; bytes]);
         std::fs::write(dir.join("t.atmos.audio"), caf).unwrap();
         config
+    }
+
+    /// An object is compared for as long as there is sound, whether it moves after that
+    /// or not, and whichever of the two says so.
+    #[test]
+    fn what_is_said_after_the_end_is_not_compared() {
+        let place = |id: usize, at: usize, x: f64, ramp: usize| {
+            format!(
+                "\n  - ID: {id}\n    samplePos: {at}\n    pos: [{x}, 0.0, 0.0]\n    \
+                 gain: 0\n    rampLength: {ramp}"
+            )
+        };
+        let account = Account {
+            channels: vec![Some(1), Some(0), Some(2), Some(3)],
+            blocks: Vec::new(),
+        };
+        let heard = |id| [place(id, 0, 0.0, 0), place(id, 640, 1.0, 180)].concat();
+        let after = |id, at| [place(id, at, 0.0, 300), place(id, at + 300, 0.0, 0)].concat();
+        let bed = ["L", "LFE", "R"];
+        for (at, same) in [(FRAMES, true), (FRAMES + 49, true), (FRAMES - 1, false)] {
+            let long = master("after", &bed, &[heard(10), after(10, at)].concat());
+            let short = master("after-out", &[], &heard(13));
+            let found = compare_metadata(&long, &short, &account).unwrap();
+            assert_eq!(
+                found.contains("1 moving elements are where"),
+                same,
+                "{at}: {found}"
+            );
+            let short = master("before", &bed, &heard(10));
+            let long = master("before-out", &[], &[heard(13), after(13, at)].concat());
+            let found = compare_metadata(&short, &long, &account).unwrap();
+            assert_eq!(
+                found.contains("1 moving elements are where"),
+                same,
+                "{at}: {found}"
+            );
+        }
     }
 
     /// A bed channel is one whichever way its speaker is spelled, as the encoder
