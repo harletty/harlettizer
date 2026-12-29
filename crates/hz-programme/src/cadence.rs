@@ -36,7 +36,7 @@ pub const SPAN: u64 = 1280;
 ///
 /// An update whose ramp crosses none is the caller's own, untouched. A ramp
 /// that the next update cuts short stops there, and so does one still going
-/// at `end`, where the programme does.
+/// at `end`, where the programme does, wherever in a `span` that is.
 pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
     let mut sorted = keyframes.to_vec();
     sorted.sort_by_key(|k| k.sample_pos);
@@ -49,7 +49,7 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
         let stops = stops(&sorted, index).min(end);
         // One that never gets going says where the object was before it: it
         // stays.
-        if boundary(start, span) >= arrives || stops <= start {
+        if boundary(start, span).min(end) >= arrives || stops <= start {
             out.push(*keyframe);
             continue;
         }
@@ -855,6 +855,34 @@ mod tests {
             said(&restated[1])[1..],
             [(410, 0.3, 0), (440, 0.7, 0), (480, 1.0, 30)]
         );
+    }
+
+    /// Wherever a move starts and stops, and wherever the programme ends, what is in
+    /// force as a block ends says where the object is there.
+    #[test]
+    fn a_block_ends_where_the_move_has_got() {
+        for span in [1000, 1280, 1920] {
+            for (start, ramp) in [(0, 700), (640, 1280), (640, 3840), (1900, 2100), (1279, 1)] {
+                let slide = [
+                    to(0, -1.0, 0),
+                    to(start, 1.0, ramp),
+                    to(start + u64::from(ramp), 1.0, 0),
+                ];
+                let path = Path::new(&slide);
+                for end in (1..6000).step_by(53) {
+                    let stated = in_blocks(&slide, span, end);
+                    let (mut next, mut state) = (0, stated[0]);
+                    let mut at = 0;
+                    while at < end {
+                        at = boundary(at, span).min(end);
+                        crate::path::advance(&stated, &mut next, &mut state, at - 1);
+                        let there = arriving(path.segments(), at).position[0];
+                        let off = (state.position[0] - there).abs();
+                        assert!(off < 1e-9, "{span}, {start}, {ramp}, {end}: {off} at {at}");
+                    }
+                }
+            }
+        }
     }
 
     /// The furthest two paths are apart, over `samples`.

@@ -1468,7 +1468,16 @@ pub(crate) mod tests {
         let events = "\n  - ID: 10\n    samplePos: 0\n    pos: [-1, 1, 0]\n    gain: 0\n  \
              - ID: 10\n    samplePos: 640\n    pos: [1, 1, 0]\n    rampLength: 3840\n  \
              - ID: 10\n    samplePos: 4480\n    rampLength: 0";
-        for (step, frames) in [(1920, 8000), (1920, 3000), (1000, 8000), (4000, 4100)] {
+        // The last ones end while a block that would hold the rest of the slide goes on.
+        for (step, frames) in [
+            (1920, 8000),
+            (1920, 3000),
+            (1000, 8000),
+            (4000, 4100),
+            (4800, 960),
+            (4800, 4400),
+            (1920, 4000),
+        ] {
             let updates = updates("cluster-steps", events);
             let mut track = Track::new(updates, step, frames);
             for at in (0..frames).step_by(step as usize) {
