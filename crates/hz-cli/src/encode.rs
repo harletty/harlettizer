@@ -51,7 +51,7 @@ use hz_programme::fold::Placer;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
 use hz_programme::part::Redrawn;
-use hz_programme::path::{self, Gains, State};
+use hz_programme::path::{self, Gains};
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
@@ -565,38 +565,19 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         _ => None,
     });
     let gains = Gains::new(updates, source.frames());
-    // How many elements an overlay keeps, and which sources take a spare one.
-    let overlaying = |parts: &[Part]| -> Result<Option<(usize, Vec<usize>)>> {
-        let Some(sources) = config.overlay else {
-            return Ok(None);
-        };
-        let kept = overlay::kept(&config.input, parts.len(), sources)?;
-        let slots = spare_slots(parts, kept, sources, config.overlaying.spare);
-        Ok(Some((kept, slots)))
-    };
-    let (precision, overlaid) = if config.curves {
+    let precision = if config.curves {
         in_step(&mut parts, &source, config.cluster.is_some());
-        (Precision::Extended, overlaying(&parts)?)
+        Precision::Extended
     } else {
         in_blocks(&mut parts, source.frames());
-        let overlaid = overlaying(&parts)?;
-        // What a payload states: of a clustering no object, and of an overlay no
-        // source that is only mixed.
-        let kept = overlaid.as_ref().map_or(parts.len(), |(kept, _)| *kept);
-        let stated: Vec<usize> = match &overlaid {
-            _ if config.cluster.is_some() => Vec::new(),
-            Some((kept, slots)) => stated(*kept, slots),
-            None => (0..parts.len()).collect(),
-        };
-        if config.overlaying.spare {
-            for part in &mut parts[kept..] {
-                drop_still_ramps(part, Precision::Standard);
-            }
-        }
-        let kept = overlaid.is_some().then_some(kept);
-        in_units(&mut parts, &stated, kept, &source);
-        (Precision::Standard, overlaid)
+        Precision::Standard
     };
+    if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
+        let kept = parts.len().saturating_sub(sources);
+        for part in &mut parts[kept..] {
+            drop_still_ramps(part, precision);
+        }
+    }
     let parts = parts;
     let source_channels = source.channels();
     let lfe_channel = parts.iter().find_map(|part| match part {
@@ -712,12 +693,13 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 ..blank_fold(&config, f64::from(source.sample_rate()), clustered)?
             })
         }
-        None => match config.overlay.zip(overlaid) {
+        None => match config.overlay {
             // Keeping the master's elements and panning its last few objects
             // onto them. The stream is as wide as the master's elements —
             // plus, when `--overlay-spare` asks for it, whatever spare slots
             // the sources could take.
-            Some((sources, (element_parts, slots))) => {
+            Some(sources) => {
+                let element_parts = overlay::kept(&config.input, parts.len(), sources)?;
                 if !(hz_cluster::MIN_ELEMENTS..=hz_mlp::format::MAX_CHANNELS)
                     .contains(&element_parts)
                 {
@@ -743,6 +725,7 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                 }
                 let options = &config.overlaying;
                 options.check(&config.input, &read, &config.out)?;
+                let slots = spare_slots(&parts, element_parts, sources, options.spare);
                 let width = element_parts + slots.len();
                 let channels = (0..element_parts)
                     .chain(slots.iter().map(|index| element_parts + index))
@@ -1984,46 +1967,6 @@ fn in_blocks(parts: &mut [Part], frames: u64) {
     }
 }
 
-/// The samples of an access unit, which has room for one update of each object.
-fn unit_samples(sample_rate: u32) -> u64 {
-    (overlay::block_samples(sample_rate) / BLOCK_UNITS) as u64
-}
-
-/// The parts `stated` as the access units can state them together: see
-/// [`cadence::in_units`]. Of an overlay, those from the `kept` first on are sources in
-/// spare elements, which ask for what is left of their ramps: see [`overlay_payload`].
-/// It writes no payload that says what the one before did, where an encode of the
-/// objects alone, which has none `kept`, writes one for every update.
-fn in_units(parts: &mut [Part], stated: &[usize], kept: Option<usize>, source: &Source) {
-    let object = |&part: &usize| cadence::Object {
-        updates: match &parts[part] {
-            Part::Object { keyframes, .. } => keyframes,
-            _ => &[],
-        },
-        left: kept.is_some_and(|kept| part >= kept),
-    };
-    let objects: Vec<cadence::Object> = stated.iter().map(object).collect();
-    let (unit, end) = (unit_samples(source.sample_rate()), source.frames());
-    let restated = cadence::in_units(&objects, unit, end, kept.is_none(), read_back);
-    for (&part, restated) in stated.iter().zip(restated) {
-        if let Part::Object { keyframes, .. } = &mut parts[part] {
-            *keyframes = restated;
-        }
-    }
-}
-
-/// What a decoder reads of an update.
-fn read_back(update: &Keyframe) -> State {
-    State {
-        position: Render::at(update.position, Precision::Standard).to_master(),
-        gain: stated_gain(update.gain),
-        spread: match size_of(update.spread) {
-            Size::Uniform(steps) => f64::from(steps) / 31.0,
-            _ => 0.0,
-        },
-    }
-}
-
 /// Every object's path redrawn as the movement behind it: see
 /// [`hz_programme::curve`].
 fn curve(parts: &mut [Part], sample_rate: u32) {
@@ -2073,7 +2016,7 @@ fn in_step(parts: &mut [Part], source: &Source, clustering: bool) {
             _ => &[],
         })
         .collect();
-    let unit = unit_samples(sample_rate);
+    let unit = (overlay::block_samples(sample_rate) / BLOCK_UNITS) as u64;
     let stated = cadence::in_step(&paths, unit, cadence::SPAN, frames);
     for (part, stated) in parts.iter_mut().zip(stated) {
         if let Part::Object { keyframes, .. } = part {
@@ -2126,12 +2069,29 @@ fn sample_offset_of<'a>(
     unit_start: u64,
     frame: usize,
 ) -> u32 {
-    let moved = states.into_iter().filter_map(|(part, state)| {
-        let has =
-            |part: &Part| matches!(part, Part::Object { keyframes, .. } if !keyframes.is_empty());
-        parts.get(part).is_some_and(has).then_some(state.sample_pos)
-    });
-    cadence::moment(moved, unit_start, frame as u64) as u32
+    // The unit at the highest rate the format carries is 160 samples.
+    let mut moved = [0u16; 160];
+    for (part, state) in states {
+        let Some(Part::Object { keyframes, .. }) = parts.get(part) else {
+            continue;
+        };
+        if keyframes.is_empty() || state.sample_pos < unit_start {
+            continue;
+        }
+        let offset = (state.sample_pos - unit_start) as usize;
+        if offset < frame.min(moved.len()) {
+            moved[offset] += 1;
+        }
+    }
+    let mut chosen = 0usize;
+    let mut most = 0u16;
+    for (offset, count) in moved.iter().enumerate().take(frame) {
+        if *count > most {
+            most = *count;
+            chosen = offset;
+        }
+    }
+    chosen as u32
 }
 
 /// One span of audio, mixed and ready, and what its block of metadata says.
@@ -2727,12 +2687,8 @@ fn remember(said: &mut Vec<Keyframe>, states: &[(usize, Keyframe)], watched: &[u
 /// the ones it states, which are the kept elements and the sources in the
 /// spare slots — not the first of the sources, which need not be those.
 fn watched(overlaid: &Overlaid) -> Vec<usize> {
-    stated(overlaid.elements, &overlaid.slots)
-}
-
-/// The parts an overlay states: the `kept` elements, and the sources of `slots`.
-fn stated(kept: usize, slots: &[usize]) -> Vec<usize> {
-    let slots = slots.iter().map(|index| kept + index);
+    let kept = overlaid.elements;
+    let slots = overlaid.slots.iter().map(|index| kept + index);
     (0..kept).chain(slots).collect()
 }
 
@@ -2777,7 +2733,7 @@ fn overlay_payload(
     let slotted = overlaid.slots.iter().map(|index| {
         let (_, state) = &states[overlaid.elements + index];
         match at {
-            Some(at) => cadence::ramp_left(state, at),
+            Some(at) => ramp_left(state, at),
             None => state.ramp_samples,
         }
     });
@@ -2829,7 +2785,7 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
             if !still {
                 arrives = k
                     .sample_pos
-                    .saturating_add(u64::from(cadence::ramp_left(k, k.sample_pos)));
+                    .saturating_add(u64::from(ramp_left(k, k.sample_pos)));
             }
             before = Some(now);
             still
@@ -2842,6 +2798,13 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
             }
         }
     }
+}
+
+/// What is left at sample `at` of the ramp of an update, as a payload stated
+/// it: one that asked for more than a payload can say has arrived by then.
+fn ramp_left(state: &Keyframe, at: u64) -> u32 {
+    let gone = at.saturating_sub(state.sample_pos);
+    u64::from(state.ramp_samples.min(cadence::LONGEST)).saturating_sub(gone) as u32
 }
 
 /// The ramp of a payload whose elements ask for these.
@@ -3214,19 +3177,22 @@ fn stated_gain(linear: f64) -> f64 {
 
 /// The gain in the whole decibels the syntax carries.
 fn gain_of(linear: f64) -> Gain {
-    match cadence::decibels(linear) {
-        None => Gain::Silent,
-        Some(db) if db.abs() < 0.5 => Gain::Unity,
-        Some(db) => Gain::Decibels(db.round() as i8),
+    if linear <= 1e-5 {
+        return Gain::Silent;
     }
+    let db = 20.0 * linear.log10();
+    if db.abs() < 0.5 {
+        return Gain::Unity;
+    }
+    Gain::Decibels(db.round().clamp(-49.0, 15.0) as i8)
 }
 
 /// Object size, which the master carries as a width from 0 to 1.
 pub(crate) fn size_of(spread: f64) -> Size {
-    match cadence::sizes(spread) {
-        0.0 => Size::Point,
-        steps => Size::Uniform(steps.round() as u8),
+    if spread <= 0.0 {
+        return Size::Point;
     }
+    Size::Uniform((spread * 31.0).round().clamp(1.0, 31.0) as u8)
 }
 
 /// How long this block takes to arrive.

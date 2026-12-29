@@ -3,8 +3,8 @@
 //! for a source in a spare element.
 
 use crate::fixtures;
-use hz_meta::oamd::{Fine, ObjectAudioMetadata, Position, Size};
-use hz_programme::path::{Path as Trajectory, State};
+use hz_meta::oamd::{Fine, ObjectAudioMetadata, Position};
+use hz_programme::path::Path as Trajectory;
 use hz_programme::source::Source;
 use hz_programme::{Part, cadence, curve_parts, parts_of};
 use hz_render::Keyframe;
@@ -63,17 +63,12 @@ fn stated(dir: &Path, objects: &[Vec<Keyframe>]) -> PathBuf {
     for (object, keyframes) in objects.iter().enumerate() {
         for k in keyframes {
             let [x, y, z] = k.position;
-            let gain = match k.gain {
-                0.0 => "-inf".to_string(),
-                gain => format!("{}", 20.0 * gain.log10()),
-            };
             events.push_str(&format!(
                 "  - ID: {}\n    samplePos: {}\n    active: true\n    pos: [{x}, {y}, {z}]\n    \
-                 snap: false\n    elevation: true\n    zones: all\n    size: {}\n    \
-                 importance: 1.0\n    gain: {gain}\n    rampLength: {}\n",
+                 snap: false\n    elevation: true\n    zones: all\n    size: 0.0\n    \
+                 importance: 1.0\n    gain: 0\n    rampLength: {}\n",
                 4 + object,
                 k.sample_pos,
-                k.spread,
                 k.ramp_samples,
             ));
         }
@@ -107,22 +102,16 @@ fn played(stream: &[u8], whole: bool) -> Vec<Vec<[f64; 3]>> {
 
 /// The same of the [`OBJECTS`] elements from `first` on.
 fn played_from(stream: &[u8], whole: bool, first: usize) -> Vec<Vec<[f64; 3]>> {
-    let states = states_from(stream, whole, first);
-    let places = |states: Vec<State>| states.iter().map(|s| s.position).collect();
-    states.into_iter().map(places).collect()
-}
-
-/// The same with how loud and how large each is.
-fn states_from(stream: &[u8], whole: bool, first: usize) -> Vec<Vec<State>> {
     let mut out = vec![Vec::with_capacity(SAMPLES); OBJECTS];
-    let mut from = [State::of(&Keyframe::default()); OBJECTS];
+    let mut from = [[0.0; 3]; OBJECTS];
     let (mut to, mut start, mut ramp) = (from, 0u64, 0u64);
     let (mut at, mut unit, mut substreams, mut evolution) = (0, 0u64, 0, false);
-    let place = |from: State, to: State, start: u64, ramp: u64, t: u64| {
+    let place = |from: [f64; 3], to: [f64; 3], start: u64, ramp: u64, t: u64| {
         if t >= start + ramp {
             return to;
         }
-        from.lerp(to, (t - start) as f64 / ramp as f64)
+        let along = (t - start) as f64 / ramp as f64;
+        std::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * along)
     };
     while at < stream.len() {
         let read = hz_mlp::reader::access_unit(&stream[at..], substreams, evolution).unwrap();
@@ -149,24 +138,12 @@ fn states_from(stream: &[u8], whole: bool, first: usize) -> Vec<Vec<State>> {
             {
                 let block = &metadata.blocks[0];
                 for object in 0..OBJECTS {
-                    let stated = &block.objects[first + object];
-                    let render = stated.render.unwrap();
+                    let render = block.objects[first + object].render.unwrap();
                     from[object] = place(from[object], to[object], start, ramp, t);
-                    to[object] = State {
-                        position: if whole {
-                            render.position.to_master()
-                        } else {
-                            render.to_master()
-                        },
-                        gain: stated
-                            .gain
-                            .decibels()
-                            .map_or(0.0, |db| 10f64.powf(f64::from(db) / 20.0)),
-                        spread: match render.size {
-                            Size::Point => 0.0,
-                            Size::Uniform(steps) => f64::from(steps) / 31.0,
-                            size => panic!("{size:?}"),
-                        },
+                    to[object] = if whole {
+                        render.position.to_master()
+                    } else {
+                        render.to_master()
                     };
                 }
                 (start, ramp) = (t, u64::from(block.ramp.samples()));
@@ -451,251 +428,6 @@ fn a_stream_of_a_curved_description_has_its_path() {
         let out = furthest(&paths, &played(&stream, false));
         assert!(out < 0.12, "{}: {out}", from.display());
     }
-}
-
-/// An object that is put somewhere and slides on from there in one access unit is
-/// there for a decoder, whatever the others do that share the payload's ramp: it is
-/// where its path is from the end of that unit on, but for what a step rounds, and
-/// what it moves in a unit. And so for one that is kept by an overlay, and for a
-/// source in a spare element.
-#[test]
-fn an_object_goes_on_from_where_it_is_put() {
-    const PUT: u64 = 4_000;
-    let to = |sample_pos: u64, x: f64, ramp_samples: u32| Keyframe {
-        sample_pos,
-        position: [x, 1.0, 0.0],
-        ramp_samples,
-        ..Keyframe::default()
-    };
-    let slide = 1280;
-    // Still, moving just as long, in one move after another, arrived long ago, and
-    // first said in the same unit.
-    let all_along = |k: u64| to(k * 1280, (k % 2) as f64, 1280);
-    // Two that change in one unit do so together: a payload has one moment.
-    let others = |goes_on: u64| {
-        [
-            ("still", vec![to(0, 0.0, 0)]),
-            ("beside", vec![to(0, 0.0, 0), to(goes_on, 0.5, slide)]),
-            ("along", (0..8).map(all_along).collect()),
-            ("over", vec![to(0, 0.0, 1024), to(1_100, 0.5, 1024)]),
-            (
-                "later",
-                vec![to(goes_on + 5, 0.5, 0), to(goes_on + 10, -0.5, 200)],
-            ),
-        ]
-    };
-    let overlay = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
-    for (which, how, first) in [
-        ("plain", "--fast", 1),
-        ("kept", &overlay, 1),
-        ("source", &overlay, 13),
-    ] {
-        // At once, for a while, in a ramp that is a sample from over, or in one that
-        // is over in the next unit.
-        for (at, start, lasts, ramp) in [
-            (PUT, -1.0, 0, 0),
-            (PUT, 0.0, 20, 0),
-            (PUT, -1.0, 19, 20),
-            (PUT - 10, -1.0, 20, 20),
-            (0, -1.0, 0, 0),
-            (0, 0.0, 20, 0),
-        ] {
-            for (name, other) in &others(at + u64::from(lasts)) {
-                // Alone in its unit, it takes as long as the ramp of any other.
-                if at == PUT - 10 && ["along", "over"].contains(name) {
-                    continue;
-                }
-                let dir = fixtures::scratch("curves", &format!("put-{which}-{name}"));
-                let mut object = vec![
-                    to(at, start, ramp),
-                    to(at + u64::from(lasts), 1.0, slide - lasts),
-                ];
-                if at > 0 {
-                    object.insert(0, to(0, 0.5, 0));
-                }
-                let mut objects = vec![vec![to(0, 0.0, 0)]; 14];
-                objects[first - 1] = object.clone();
-                objects[first] = other.clone();
-                let input = stated(&dir, &objects);
-                let stream = written(&dir, &input, "encode", how);
-                // Of two sources the first element is for the one nearest the front.
-                let aside = |updates: &[Keyframe]| updates[0].position[0].abs();
-                let behind = which == "source" && aside(&object) > aside(other);
-                let mut both = played_from(&stream, false, first);
-                both.rotate_left(usize::from(behind));
-                let [played, beside] = &both[..] else {
-                    unreachable!("two of them")
-                };
-                let path = Trajectory::new(&object);
-                // One that starts to move later has the ramp of all start again.
-                let ends = (at + u64::from(lasts)) / 40 * 40 + 39;
-                for t in ends..at + 1_100 {
-                    let want = path.segment(t, &mut 0).at(t).position[0];
-                    let steps = (played[t as usize][0] - want).abs() * 31.0;
-                    assert!(
-                        steps < 2.6,
-                        "{which}, {name}, {at}, {start}: {steps} at {t}"
-                    );
-                }
-                // One that is said later is where that is until then.
-                let steps = (beside[3_000][0] - other[0].position[0]).abs() * 31.0;
-                assert!(
-                    *name != "later" || at == 0 || steps < 0.6,
-                    "{which}: {steps}"
-                );
-            }
-        }
-    }
-}
-
-/// All that a payload gives an object time to reach, at once and at random: where it is
-/// on each axis, how loud and how large. An object is put somewhere for less than an
-/// access unit, in any part of one, and sent on. As that unit ends it is where the
-/// description has it, in every one of them, and from there on it goes where that goes.
-/// And so for one kept by an overlay and for a source in a spare element, with
-/// `--curves` and without.
-#[test]
-fn whatever_an_object_goes_on_from_is_there() {
-    let mut seed = 0x1234_5678_9abc_def1u64;
-    let mut random = move |n: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed % n
-    };
-    // Whole steps, so that what a payload rounds is not what is measured.
-    let steps = |s: &State| {
-        let [x, y, z] = s.position;
-        let level = cadence::decibels(s.gain).unwrap_or(-50.0);
-        [
-            x * 31.0,
-            y * 31.0,
-            z * 15.0,
-            level,
-            cadence::sizes(s.spread),
-        ]
-    };
-    let overlay = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
-    for (which, how, first) in [
-        ("plain", "--fast", 1),
-        ("kept", &overlay[..], 1),
-        ("source", &overlay, 13),
-    ] {
-        for curves in ["", " --curves"] {
-            let any = |random: &mut dyn FnMut(u64) -> u64| Keyframe {
-                position: [
-                    random(63) as f64 / 31.0 - 1.0,
-                    random(63) as f64 / 31.0 - 1.0,
-                    random(16) as f64 / 15.0,
-                ],
-                gain: match random(4) {
-                    0 => 0.0,
-                    _ => 10f64.powf(-(random(50) as f64) / 20.0),
-                },
-                spread: random(32) as f64 / 31.0,
-                ..Keyframe::default()
-            };
-            // Two that go on at the same samples: a payload has one moment.
-            let at = |x: f64| Keyframe {
-                position: [x, 1.0, 0.0],
-                ..Keyframe::default()
-            };
-            let mut pair = [vec![at(0.0)], vec![at(0.5)]];
-            let mut put = Vec::new();
-            for turn in 1..70u64 {
-                let sample_pos = turn * 2_600 + random(40);
-                let goes_on = sample_pos + random(40);
-                // Some change in one thing only, there and from there on.
-                let one = random(8) as usize;
-                let then = [one, random(8) as usize][random(2) as usize];
-                for object in &mut pair {
-                    let before = *object.last().unwrap();
-                    let (from, to) = (any(&mut random), any(&mut random));
-                    let only = |new: Keyframe, one: usize, before: Keyframe| {
-                        let mut out = before;
-                        match one {
-                            axis @ 0..3 => out.position[axis] = new.position[axis],
-                            3 => out.gain = new.gain,
-                            4 => out.spread = new.spread,
-                            _ => out = new,
-                        }
-                        out
-                    };
-                    let from = only(from, one, before);
-                    object.push(Keyframe {
-                        sample_pos,
-                        ramp_samples: 0,
-                        ..from
-                    });
-                    object.push(Keyframe {
-                        sample_pos: goes_on,
-                        ramp_samples: 1_280,
-                        ..only(to, then, from)
-                    });
-                }
-                put.push(goes_on);
-            }
-            let dir = fixtures::scratch("curves", &format!("random-{which}{}", curves.trim()));
-            let mut objects = vec![vec![at(0.0)]; 14];
-            objects[first - 1..=first].clone_from_slice(&pair);
-            let input = stated(&dir, &objects);
-            let stream = written(&dir, &input, "encode", &format!("{how}{curves}"));
-            let played = states_from(&stream, false, first);
-            for (object, played) in pair.iter().zip(&played) {
-                let path = Trajectory::new(object);
-                let is = |t: u64| path.segment(t, &mut 0).at(t);
-                for &goes_on in &put {
-                    let ends = goes_on / 40 * 40 + 40;
-                    let to = is(goes_on + 1_280);
-                    // It is put there less than a unit before, from where it was then.
-                    let [was, put] = [goes_on - 40, goes_on].map(|t| steps(&is(t)));
-                    for t in (ends..goes_on + 1_280).step_by(97) {
-                        let (want, got) = (is(t), played[t as usize]);
-                        // What it goes in a unit, and what a step rounds. A fade is
-                        // a line in what it multiplies by, not in decibels.
-                        let (want, got, to) = (steps(&want), steps(&got), steps(&to));
-                        for value in [0, 1, 2, 4] {
-                            let off = (want[value] - got[value]).abs();
-                            let step = (want[value] - to[value]).abs() * 40.0
-                                / (goes_on + 1_280 - t).max(40) as f64;
-                            // To lose a step or two can be nearer than to have all in step.
-                            let little = (put[value] - was[value]).abs() < 2.1;
-                            assert!(
-                                off < 1.1 + step || little && off < 2.1,
-                                "{which}{curves}, {value}: {off} at {t}, from {goes_on}"
-                            );
-                        }
-                    }
-                    // Where it is loud as the unit ends tells where it goes on from.
-                    let (want, got) = (steps(&is(ends))[3], steps(&played[ends as usize])[3]);
-                    let near = steps(&is(ends + 40))[3];
-                    assert!(
-                        (want - got).abs() < 1.1 + (want - near).abs(),
-                        "{which}{curves}: {want} dB, {got}, at {ends} from {goes_on}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// A source takes a spare element by where it starts, whatever is restated of it.
-#[test]
-fn a_source_that_slides_at_once_starts_where_it_is_put() {
-    let dir = fixtures::scratch("curves", "put-spare");
-    let to = |x: f64, ramp_samples: u32| Keyframe {
-        position: [x, 1.0, 0.0],
-        ramp_samples,
-        ..Keyframe::default()
-    };
-    // One spare element, and both sources in front: it is for the first.
-    let mut objects: Vec<_> = (0..14).map(|k| vec![to(k as f64 / 14.0, 0)]).collect();
-    objects.extend([vec![to(0.0, 0), to(1.0, 1280)], vec![to(0.0, 0)]]);
-    let input = stated(&dir, &objects);
-    let how = format!("--fast --overlay 2 --overlay-spare {UNGUARDED}");
-    let stream = written(&dir, &input, "encode", &how);
-    let played = &played_from(&stream, false, 14)[1];
-    assert_eq!(played[5_000][0], 1.0);
 }
 
 /// A source in a spare element moves over the ramps the path was given, though
