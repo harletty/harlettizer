@@ -189,6 +189,10 @@ fn over<const R: usize, const C: usize>(
 /// matrix (Cholesky). Only that half is read. Nothing on the diagonal is the root of
 /// less than `least`.
 ///
+/// The caller first adds something in proportion to the diagonal, as a share of the mean
+/// energy of the signals: the products of signals that are the same have no inverse, and by
+/// rounding their gains would have no end. `least` is for silence alone.
+///
 /// Each sum is over the rows above, from the first on.
 pub(crate) fn factor(values: &mut [f64], order: usize, least: f64) {
     wide!(factor_here(values, order, least))
@@ -490,6 +494,28 @@ mod tests {
                 };
                 assert_eq!(value, wanted, "{order}: {:?}", at(n));
             }
+        }
+    }
+
+    /// Nine signals that are the same, however loud, share the work once each has a
+    /// little of its own.
+    #[test]
+    fn signals_that_are_the_same_have_gains() {
+        const ORDER: usize = 9;
+        let mut noise = Noise::new(7);
+        for level in [1.0, 1e-2, 1e-4, 1e-6].repeat(20) {
+            let sound: Vec<f64> = (0..64).map(|_| level * noise.next()).collect();
+            let energy: f64 = sound.iter().map(|x| x * x).sum();
+            let mut values = vec![energy; ORDER * ORDER];
+            let own = values.iter_mut().step_by(ORDER + 1);
+            own.for_each(|own| *own += 1e-4 * energy + 1e-18);
+            factor(&mut values, ORDER, 1e-18);
+            // An object that is the sound too.
+            let mut gains = [[energy; COLUMNS]; ORDER];
+            half(&values, ORDER, &mut gains);
+            other_half(&values, ORDER, &mut gains);
+            let near = |gain: &f64| (gain * ORDER as f64 - 1.0).abs() < 1e-3;
+            assert!(gains.iter().flatten().all(near), "{level}: {gains:?}");
         }
     }
 }
