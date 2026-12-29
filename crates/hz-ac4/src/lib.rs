@@ -34,28 +34,36 @@ mod asf;
 mod asf_tables;
 pub mod aspx;
 mod aspx_tables;
+mod channels;
 pub mod dsi;
 pub mod extender;
+pub mod extension;
 pub mod frame;
 mod framing;
 mod huffman;
 mod masking;
 mod mdct;
+mod near;
 pub mod oamd;
 pub mod presentation;
 pub mod qmf;
 mod qmf_tables;
 mod reserve;
+mod scratch;
 mod shape;
 mod tables;
 mod temporal;
 #[cfg(test)]
 mod testing;
+mod threads;
 pub mod toc;
 mod wide;
 
 pub use mdct::DELAY;
 pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
+
+/// 18 dB over full scale: what a sample is held to.
+pub const INPUT_LIMIT: f32 = 8.0;
 
 /// Something the shape of stream written here cannot carry, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
