@@ -358,6 +358,7 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
     /// again. In the first the last of those is where it is sent, or is sent elsewhere.
     /// From the moment of the second it is, and nothing jumps in it, which would take as
     /// long as the others go on for; but one that is sent elsewhere by then may miss it.
+    /// Where something jumps in every unit, it is as long after as the longest ramp.
     fn put(&self, index: u64) -> Option<[u64; 2]> {
         let put = |object: usize| {
             let own = self.within(object, index).len();
@@ -378,7 +379,8 @@ impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
             let busy = |(moment, index): &(&Moment, u64)| {
                 moment.at / self.unit == *index && (moment.at_once || moment.at < stops)
             };
-            let busy = units.take(LONGEST as usize).take_while(busy).count() as u64;
+            let most = u64::from(LONGEST) / self.unit;
+            let busy = units.take(most as usize).take_while(busy).count() as u64;
             Some([index, index + busy])
         };
         let last = (0..self.objects.len()).filter_map(put);
@@ -1432,6 +1434,26 @@ mod tests {
             told += 1;
         }
         assert!(told > 4_000, "{told}");
+    }
+
+    /// What is weighed for a start is no longer for what goes on for ever after it.
+    #[test]
+    fn what_never_rests_is_not_waited_for() {
+        let put = [to(0, -1.0, 0), to(4000, 0.0, 0), to(4001, 1.0, 100)];
+        let jumps = |n: u64| to(n * UNIT + 5, if n % 2 == 0 { -0.7 } else { 0.7 }, 0);
+        let jumps: Vec<Keyframe> = (0..5_000).map(jumps).collect();
+        let tracks = [&put[..], &jumps].map(|updates| {
+            Track::new(&Object {
+                updates,
+                left: false,
+            })
+        });
+        let moments = moments(&tracks, UNIT, u64::MAX, u64::MAX, true);
+        let mut decoder = Decoder::new(&tracks, &moments, UNIT, u64::MAX, true, &rounded);
+        while decoder.due().is_some_and(|index| index < 100) {
+            decoder.state(decoder.due().expect("one"), |_, _| ());
+        }
+        assert_eq!(decoder.put(100), Some([102, 102 + 2047 / UNIT]));
     }
 
     /// A size that changes at once while nothing is on its way does so at once.
