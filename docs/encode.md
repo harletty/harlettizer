@@ -217,11 +217,12 @@ elements. A bed other than the LFE is carried, so an original decoded with
 
 - **The elements' metadata is the master's**, element for element and unit for
   unit — position, gain, size, snap, zones, at the sample the master moved
-  them, but for a move that lasts longer than a payload can say or all the way
-  to the next update, which is in steps, and for what moves while an object goes
-  on from where it was put in the same unit ([`docs/adm.md`](adm.md)): the payload rides the unit that holds the move and says how far into
+  them: the payload rides the unit that holds the move and says how far into
   it the move falls, which is what a reference stream does and what a decoder
-  dates the metadata from. `the_elements_state_exactly_what_the_master_said_of_them`
+  dates the metadata from. There are two exceptions, both in
+  [`docs/adm.md`](adm.md). A move that lasts longer than a payload can say, or
+  all the way to the next update, is in steps. And where an object is put
+  somewhere and sent on at once, all of them can go in step until it is there. `the_elements_state_exactly_what_the_master_said_of_them`
   pins the fields, `an_element_is_restated_at_the_unit_the_master_moved_it_in`
   the unit and `a_payload_takes_effect_at_the_sample_the_master_moved_at` the
   sample. `--cluster` keeps neither: it states the positions its own fold

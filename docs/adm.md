@@ -225,12 +225,12 @@ states such a move in steps of 1280 samples or less. An object that jumps while 
 takes as long; one that jumps later does not.
 
 A payload has room for one update of an object, too, in each access unit of 40 samples
-at 48 kHz. One that is put somewhere and sent on within a unit would go on from
-wherever it was before: its place, its gain or its size at the start would be lost. So
-`encode` can state all the objects as they are when that unit ends, with no ramp, and
-then in step, as with `--curves`, until that one is where it was sent. They are then
-early by what they move in the unit. Both ways are played as a decoder would, and this
-one is taken where it has the objects nearer to their paths.
+at 48 kHz. One that is put somewhere and sent on less than a unit later would go on
+from wherever it was before: its place, its gain or its size at the start would be lost.
+So `encode` can state all the objects as they are when that unit ends, with no ramp, and
+then in step, as with `--curves`, until that one is where it was sent. A change of theirs
+is then up to a unit early or late. Both ways are played as a decoder would, and this one
+is taken where it has the objects nearer to their paths.
 
 BS.2076 has every block of an object give a position. One that does not can still
 have a gain before the first that does, in a master set or in an ADM file: it is
