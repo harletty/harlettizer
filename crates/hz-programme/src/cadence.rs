@@ -288,13 +288,14 @@ impl Restated {
 }
 
 /// Whether an object has to be stated where it is when a unit `ends`, at the update
-/// `put`, for the `last` of the unit not to send it on from somewhere else. The one stated before is
-/// `went`; there is none at the programme's start, when it is nowhere.
+/// `put`, for the `last` of the unit not to send it on from somewhere else. The one
+/// stated before is `went`; there is none at the programme's start, when it is nowhere.
 ///
-/// How far off that is tells, so a move that goes on through several updates loses
-/// nothing. It has to be more than a payload rounds by. And it is made up for all
-/// through the last one's ramp, while an object that is stated anew is only early, from
-/// `put` on, where it gets by the end of the unit: it has to be more than that comes to.
+/// How far off that is tells, in the steps a payload has ([`apart`]), so a move that
+/// goes on through several updates loses nothing. It has to be more than a payload
+/// rounds by, which is half of one. And it is made up for all through the last one's
+/// ramp, while an object that is stated anew is only early, from `put` on, where it gets
+/// by the end of the unit: it has to be more than that comes to.
 fn loses(
     segments: &[Segment],
     went: Option<&Keyframe>,
@@ -318,8 +319,23 @@ fn loses(
     missed > ROUNDED && missed * (arrives(last) - t) as f64 > early * (ends - put.sample_pos) as f64
 }
 
-/// Half a step of the places a payload states, of 31 from the middle to a wall.
-const ROUNDED: f64 = 0.5 / 31.0;
+/// What a payload rounds by, in its steps.
+const ROUNDED: f64 = 0.5;
+
+/// The steps of the places a payload states, from the middle to a wall.
+const PLACES: f64 = 31.0;
+
+/// A gain in decibels, as far as a payload states them, which it does in whole ones.
+/// `None` is silence, which it states as such.
+pub fn decibels(gain: f64) -> Option<f64> {
+    if gain <= 1e-5 {
+        return None;
+    }
+    Some((20.0 * gain.log10()).clamp(QUIETEST, 15.0))
+}
+
+/// The quietest gain a payload states, in decibels. Silence is a step below it.
+const QUIETEST: f64 = -49.0;
 
 /// When an update is over, if nothing cuts it short.
 fn arrives(keyframe: &Keyframe) -> u64 {
@@ -339,11 +355,13 @@ fn at(segments: &[Segment], t: u64) -> State {
     segments[segments.partition_point(|s| s.end <= t)].at(t)
 }
 
-/// How far two states are apart, along the axis they are furthest on, or in gain.
+/// How far two states are apart, in the steps a payload states them in: along the
+/// axis they are furthest on, or in gain.
 fn apart(a: &State, b: &State) -> f64 {
     let places = a.position.iter().zip(&b.position);
-    let off = places.map(|(a, b)| (a - b).abs());
-    off.fold((a.gain - b.gain).abs(), f64::max)
+    let off = places.map(|(a, b)| (a - b).abs() * PLACES);
+    let level = |state: &State| decibels(state.gain).unwrap_or(QUIETEST - 1.0);
+    off.fold((level(a) - level(b)).abs(), f64::max)
 }
 
 /// The longest ramp a payload of object metadata states outright.
@@ -781,6 +799,39 @@ mod tests {
             let on = [&arrived[..], &[to(2010, 3.0, 100)]].concat();
             assert_eq!(in_units(&[&on], UNIT)[0], on, "{from} {there}");
         }
+    }
+
+    /// And what a fade starts from, in the decibels a payload states it in: a start
+    /// that is a step from what it would be without it is not lost, however quiet.
+    #[test]
+    fn a_unit_loses_where_a_fade_starts_from() {
+        let fade = |at: u64, gain: f64, ramp_samples: u32| Keyframe {
+            gain,
+            ..to(at, 0.0, ramp_samples)
+        };
+        let gains = (-49..=15).map(|db| 10f64.powf(f64::from(db) / 20.0));
+        let gains: Vec<f64> = [0.0, 1e-4].into_iter().chain(gains).collect();
+        for first in [0, 20] {
+            for &from in &gains {
+                for &there in &gains {
+                    // At the start of the programme, and after having been there.
+                    let starts = [fade(0, from, 0), fade(first, there, 1280)];
+                    let later = [fade(0, there, 0), fade(400, from, 0)];
+                    let later = [&later[..], &[fade(400 + first, there, 1280)]].concat();
+                    let (a, b) = (decibels(from), decibels(there));
+                    let same = a.map(f64::round) == b.map(f64::round);
+                    for updates in [&starts[..], &later] {
+                        let stated = &in_units(&[updates], UNIT)[0];
+                        assert_eq!(stated == updates, same, "{first}: {from}, {there}");
+                    }
+                }
+            }
+        }
+        // Nor anything of a fade that goes on.
+        let dense: Vec<_> = (0..100)
+            .map(|n| fade(40 + 32 * n, 1.0 - n as f64 / 110.0, 32))
+            .collect();
+        assert_eq!(in_units(&[&dense], UNIT)[0], dense);
     }
 
     /// There, all of them are where they are as the unit ends, and none asks for a

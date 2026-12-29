@@ -3218,14 +3218,11 @@ fn stated_gain(linear: f64) -> f64 {
 
 /// The gain in the whole decibels the syntax carries.
 fn gain_of(linear: f64) -> Gain {
-    if linear <= 1e-5 {
-        return Gain::Silent;
+    match cadence::decibels(linear) {
+        None => Gain::Silent,
+        Some(db) if db.abs() < 0.5 => Gain::Unity,
+        Some(db) => Gain::Decibels(db.round() as i8),
     }
-    let db = 20.0 * linear.log10();
-    if db.abs() < 0.5 {
-        return Gain::Unity;
-    }
-    Gain::Decibels(db.round().clamp(-49.0, 15.0) as i8)
 }
 
 /// Object size, which the master carries as a width from 0 to 1.

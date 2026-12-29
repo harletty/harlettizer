@@ -409,15 +409,23 @@ fn a_slide_starts_where_it_is_said_to() {
             harlettizer(args, &file, &[Path::new("--out"), &out]);
             fs::read(out).unwrap()
         };
-        for (at, first) in [(0, 0), (0, 20), (4000, 0), (4000, 20)] {
+        // A place, and a gain: a fade from hardly heard to silence, 12 dB apart.
+        let places = ([(0.0, 1.0), (0.25, 1.0)], (1.0, 1.0));
+        let gains = ([(0.25, 0.004), (0.25, 0.015)], (0.25, 0.0));
+        let moments = [(0, 0), (0, 20), (4000, 0), (4000, 20)];
+        for ((at, first), (starts, there)) in moments
+            .into_iter()
+            .flat_map(|moment| [(moment, places), (moment, gains)])
+        {
             let (from, end) = (at + first, at + 1280);
+            let said = |at: u64, length: u64, (x, gain): (f64, f64)| block(at, length, x, gain);
             let mut streams = Vec::new();
-            for start in [0.0, 0.25] {
-                let slide = |start: f64| {
+            for start in starts {
+                let slide = |start: (f64, f64)| {
                     let mut blocks = vec![
-                        jump(block(at, first, start, 1.0), 0),
-                        block(from, end - from, 1.0, 1.0),
-                        jump(block(end, all - end, 1.0, 1.0), 0),
+                        jump(said(at, first, start), 0),
+                        said(from, end - from, there),
+                        jump(said(end, all - end, there), 0),
                     ];
                     if at > 0 {
                         blocks.insert(0, jump(block(0, at, 0.5, 1.0), 0));
@@ -426,15 +434,20 @@ fn a_slide_starts_where_it_is_said_to() {
                 };
                 let slides = written("slides.wav", slide(start));
                 let gone = (UNIT - first) as f64 / (end - from) as f64;
-                let mut spelled = slide(start + (1.0 - start) * gone);
+                let along = |from: f64, to: f64| from + (to - from) * gone;
+                let got = (along(start.0, there.0), along(start.1, there.1));
+                let mut spelled = slide(got);
                 let step = spelled.len() - 2;
-                spelled[step - 1] = jump(block(at, UNIT, start + (1.0 - start) * gone, 1.0), 0);
-                spelled[step] = jump(block(at + UNIT, 1280 - UNIT, 1.0, 1.0), 1280 - UNIT);
+                spelled[step - 1] = jump(said(at, UNIT, got), 0);
+                spelled[step] = jump(said(at + UNIT, 1280 - UNIT, there), 1280 - UNIT);
                 let expected = written("spelled.wav", spelled);
-                assert!(slides == expected, "{args:?}: {at}, {first}, {start}");
+                assert!(slides == expected, "{args:?}: {at}, {first}, {start:?}");
                 streams.push(slides);
             }
-            assert!(streams[0] != streams[1], "{args:?}: {at}, {first}");
+            assert!(
+                streams[0] != streams[1],
+                "{args:?}: {at}, {first}, {there:?}"
+            );
         }
     }
 }
