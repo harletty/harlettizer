@@ -247,16 +247,19 @@ impl Trellis {
                 wanted
             }
             None => {
-                let wanted = self.at(before, LEAST_PRICE);
-                self.settle(before, most, wanted);
+                let wanted = self.with_room(before);
+                if wanted > most {
+                    let bits = self.at(before, LEAST_PRICE);
+                    self.settle(before, most, bits);
+                }
                 wanted
             }
         };
         for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
             *on = self.on[d] || self.chosen.objects.iter().any(|o| o.wet[d].is_some());
         }
-        let bits = self.chosen.code(before).least();
-        if wanted <= most { bits } else { wanted }
+        self.chosen.code(before);
+        wanted
     }
 
     /// Take the objects of a problem, of which nothing is wanted of the decorrelators.
@@ -297,9 +300,8 @@ impl Trellis {
         self.fill_in(None);
         let dry = self.at(before, LEAST_PRICE);
         self.fill_in(Some(filling.wanted(heard, held, &self.chosen, &weights)));
-        let wanted = self.at(before, LEAST_PRICE);
+        let wanted = self.with_room(before);
         if wanted <= most {
-            self.guard(before, most);
             return wanted;
         }
         // By now no want is counted in the error of an object: it is that of the
@@ -347,6 +349,13 @@ impl Trellis {
         }
         swap(&mut self.best, &mut self.chosen);
         wanted
+    }
+
+    /// Choose as if there were room for any, and give the bits.
+    fn with_room(&mut self, before: Option<&Matrices>) -> usize {
+        self.at(before, LEAST_PRICE);
+        self.guard(before, usize::MAX);
+        bits(&mut self.chosen, &self.on, before).least()
     }
 
     /// Go from what is chosen where a bit costs next to nothing, and takes so
@@ -1370,7 +1379,15 @@ mod tests {
                 let most = if same { steady } else { other };
                 let before = (below(4, &mut source) > 0).then_some(&held);
                 if decorrelators == 0 {
-                    trellis.choose(&problem, None, before, header + most);
+                    // What there would be with room for any is the same in just enough,
+                    // and is what is wanted in fewer.
+                    let all = trellis.choose(&problem, None, before, 10_000);
+                    let ample = trellis.chosen.clone();
+                    assert_eq!(ample.bits(before), all, "seed {seed}, frame {frame}");
+                    assert_eq!(trellis.choose(&problem, None, before, all), all);
+                    assert_eq!(trellis.chosen, ample, "seed {seed}, frame {frame}");
+                    let wanted = trellis.choose(&problem, None, before, header + most);
+                    assert_eq!(wanted, all, "seed {seed}, frame {frame}");
                 } else {
                     // What is wanted of them, whatever anybody has missed.
                     trellis.set(&problem);
