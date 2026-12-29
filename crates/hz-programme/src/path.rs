@@ -176,10 +176,10 @@ impl Path {
     }
 
     /// The segment holding sample `t`, searched from `hint` onwards: the
-    /// callers walk forwards.
+    /// callers walk forwards, or go back and walk on from there.
     pub fn segment(&self, t: u64, hint: &mut usize) -> &Segment {
         if self.segments[*hint].start > t {
-            *hint = 0;
+            *hint = self.segments.partition_point(|s| s.end <= t);
         }
         while self.segments[*hint].end <= t {
             *hint += 1;
@@ -240,12 +240,18 @@ impl Gains {
 
     /// The gain of object `index` over the `frames` samples from `at`, in the
     /// straight lines it goes in: what [`Gains::of`] says of each, to write down.
-    pub fn fades(&self, index: usize, at: u64, frames: usize) -> Option<Vec<Fade>> {
+    pub fn fades(
+        &self,
+        index: usize,
+        at: u64,
+        frames: usize,
+    ) -> Option<impl Iterator<Item = Fade> + '_> {
         let (path, _) = self.0.get(index)?.as_ref()?;
         let end = at + frames as u64;
         let first = path.segments.partition_point(|s| s.end <= at);
-        let within = path.segments[first..].iter().take_while(|s| s.start < end);
-        let fade = |s: &Segment| {
+        let within = path.segments[first..].iter();
+        let within = within.take_while(move |s| s.start < end);
+        let fade = move |s: &Segment| {
             let (start, stop) = (s.start.max(at), s.end.min(end));
             Fade {
                 first: (start - at) as usize,
@@ -254,7 +260,7 @@ impl Gains {
                 to: s.at(stop).gain,
             }
         };
-        Some(within.map(fade).collect())
+        Some(within.map(fade))
     }
 
     /// Whether no object has its gain here.
@@ -378,7 +384,7 @@ mod tests {
         assert!(gains.fades(1, 0, 1280).is_none());
         let path = Path::new(&fading);
         for at in (0..5120).step_by(1280) {
-            let fades = gains.fades(2, at, 1280).unwrap();
+            let fades: Vec<Fade> = gains.fades(2, at, 1280).unwrap().collect();
             assert_eq!(fades.iter().map(|f| f.frames).sum::<usize>(), 1280);
             let mut gain = gains.of(2, at).unwrap();
             for n in 0..1280 {

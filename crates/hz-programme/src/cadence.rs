@@ -95,16 +95,32 @@ pub fn settled(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
 /// far, and asks for no time. Once such a ramp is cut in shorter ones no length
 /// tells it from the ramps of a master set, and that does: see [`glides`].
 ///
-/// The keyframes are in order. The programme is over at `end`.
+/// The programme is over at `end`, and what starts from there on is not cut like the
+/// rest. The last ramp before it is so ended too where it goes on in one after it, if
+/// it is a move ([`stepped`]).
+///
+/// The keyframes are in order.
 pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
     let path = Path::new(keyframes);
-    let mut out = Vec::with_capacity(keyframes.len());
+    let heard = keyframes.partition_point(|k| k.sample_pos < end);
+    let moves = stepped(keyframes, end);
+    let mut out = Vec::with_capacity(keyframes.len() + 1);
     for (index, keyframe) in keyframes.iter().enumerate() {
         out.push(*keyframe);
-        let stops = stops(keyframes, index).min(end);
-        let next = keyframes.get(index + 1).filter(|k| k.sample_pos == stops);
-        let goes_on = next.is_some_and(|k| k.ramp_samples == 0 || k.ramp_samples > LONGEST);
-        if keyframe.ramp_samples > LONGEST && keyframe.sample_pos < stops && !goes_on {
+        let next = keyframes.get(index + 1);
+        let stops = stops(keyframes, index);
+        let is_over = if keyframe.ramp_samples > LONGEST {
+            let stops = stops.min(end);
+            let next = next.filter(|k| k.sample_pos == stops);
+            let goes_on = next.is_some_and(|k| {
+                k.ramp_samples == 0 || (k.ramp_samples > LONGEST && index + 1 < heard)
+            });
+            (keyframe.sample_pos < stops && !goes_on).then_some(stops)
+        } else {
+            let goes_on = next.is_some_and(|k| k.ramp_samples > 0) && joined(&keyframes[index..]);
+            (index + 1 == heard && moves && goes_on).then_some(stops)
+        };
+        if let Some(stops) = is_over {
             let state = arriving(path.segments(), stops);
             out.push(Keyframe {
                 sample_pos: stops,
@@ -116,6 +132,15 @@ pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
     out
 }
 
+/// Whether the ramp of the first of these updates ends where the next one is.
+fn joined(keyframes: &[Keyframe]) -> bool {
+    let [one, next, ..] = keyframes else {
+        return false;
+    };
+    let ramp = u64::from(one.ramp_samples);
+    ramp > 0 && one.sample_pos.saturating_add(ramp) == next.sample_pos
+}
+
 /// Whether an object goes all the way to where an update has it, and is not sent
 /// there for the update's sake: a ramp ends where the next update has none. A
 /// description's block that moves an object all through itself reads so
@@ -125,20 +150,22 @@ pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
 ///
 /// The keyframes are in order.
 pub fn glides(keyframes: &[Keyframe]) -> bool {
-    keyframes.windows(2).any(|two| {
-        let ramp = u64::from(two[0].ramp_samples);
-        let arrives = two[0].sample_pos.saturating_add(ramp);
-        ramp > 0 && two[1].sample_pos == arrives && two[1].ramp_samples == 0
-    })
+    let mut each = keyframes.windows(2);
+    each.any(|two| joined(two) && two[1].ramp_samples == 0)
 }
 
 /// Whether [`in_blocks`] has an object's path in short ramps, in a programme that is
 /// over at `end`: by the ramps that start before that, as nothing else is heard.
+///
+/// Moves that follow one another without a pause are one, and only the update after the
+/// last says that they are moves. It counts wherever it is, for a programme that is cut
+/// short to be the start of the whole one.
 pub fn stepped(keyframes: &[Keyframe], end: u64) -> bool {
     let heard = keyframes.partition_point(|k| k.sample_pos < end);
-    // The update that says the last of them has arrived can be at the end, or after.
-    let arrives = keyframes.len().min(heard + 1);
-    too_long(&keyframes[..heard]) || glides(&keyframes[..arrives])
+    let from_last = keyframes[heard.saturating_sub(1)..].windows(2);
+    let after = from_last.take_while(|two| joined(two)).count();
+    let said = if heard > 0 { heard + after } else { 0 };
+    too_long(&keyframes[..heard]) || glides(&keyframes[..said])
 }
 
 /// An object's updates as a mix takes them that has it, all through a block, where
@@ -1498,6 +1525,33 @@ mod tests {
         let told = [to(0, 0.0, 0), to(9_000, 1.0, 1_000), to(10_000, 1.0, 0)];
         let of = [9_000, 9_001, 10_000, 10_001].map(|end| stepped(&told, end));
         assert_eq!(of, [false, true, true, true]);
+    }
+
+    /// Moves without a pause between them are said to be moves once, after the last: so
+    /// many as are heard are cut in short ramps, wherever that is.
+    #[test]
+    fn moves_are_gone_along_with_wherever_the_programme_is_over() {
+        let slides = |until: u64| (0..until).map(|n| to(n * 1536, (n % 2) as f64, 1536));
+        let whole: Vec<Keyframe> = slides(6).chain([to(6 * 1536, 1.0, 0)]).collect();
+        let at = |told: &[Keyframe], end: u64, t: u64| {
+            let mixed = in_blocks(told, SPAN, end);
+            let (mut next, mut state) = (0, crate::path::start(&mixed));
+            crate::path::advance(&mixed, &mut next, &mut state, t);
+            state.position
+        };
+        for end in (1..=10_000).step_by(127) {
+            assert!(stepped(&whole, end), "{end}");
+            for t in (SPAN - 1..end).step_by(SPAN as usize) {
+                assert_eq!(at(&whole, end, t), at(&whole, 10_000, t), "{end}, {t}");
+            }
+        }
+        assert!(!stepped(&whole, 0) && !stepped(&[], 10));
+        // Not if they never arrive, or another starts later than the last one ends.
+        let paused = [&whole[..3], &[to(4_700, 0.0, 300), to(5_000, 0.0, 0)]].concat();
+        for told in [&whole[..6], &paused] {
+            assert!((1..=4_608).all(|end| !stepped(told, end)));
+        }
+        assert!(stepped(&paused, 4_701));
     }
 
     /// A size that changes at once while nothing is on its way does so at once.

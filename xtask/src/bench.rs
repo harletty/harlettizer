@@ -293,15 +293,28 @@ impl Walk<'_> {
         sources
     }
 
-    /// The samples of entry `index` of [`Walk::sources`], from its `channel`, with
-    /// the gain on them that an object has there.
-    fn samples(&self, state: &mut [Track], index: usize, channel: usize, at: u64) -> Vec<f64> {
+    /// Fill `out` with the samples of a block, up to where the walk ends, of entry
+    /// `index` of [`Walk::sources`]: from its `channel`, with the gain on them that an
+    /// object has there, each `as_wanted`.
+    fn samples<T>(
+        &self,
+        state: &mut [Track],
+        (index, channel): (usize, usize),
+        at: u64,
+        as_wanted: impl Fn(f64) -> T,
+        out: &mut Vec<T>,
+    ) {
+        out.clear();
+        let frames = self.step.min(self.frames - at);
         match index.checked_sub(self.bed.len()) {
             Some(object) => {
-                let samples = state[object].samples_of(self.audio, channel, at, self.step);
-                samples.collect()
+                let samples = state[object].samples_of(self.audio, channel, at, frames);
+                out.extend(samples.map(as_wanted));
             }
-            None => self.audio.samples_of(channel, at, self.step).collect(),
+            None => {
+                let samples = self.audio.samples_of(channel, at, frames);
+                out.extend(samples.map(as_wanted));
+            }
         }
     }
 
@@ -356,9 +369,8 @@ impl Walk<'_> {
             previous.resize_with(sources.len(), || vec![0.0f32; self.channels]);
             for (index, source) in sources.iter().enumerate() {
                 self.panner.gains(source.position, source.size, &mut now);
-                let samples = self.samples(&mut state, index, channels[index], at);
-                signal.clear();
-                signal.extend(samples.iter().take(frames).map(|s| *s as f32));
+                let entry = (index, channels[index]);
+                self.samples(&mut state, entry, at, |s| s as f32, &mut signal);
                 signal.resize(frames, 0.0);
                 // The first block has nothing to ramp from and starts where it
                 // ends up.
@@ -415,6 +427,7 @@ impl Walk<'_> {
         let mut previous: Option<Clustering> = None;
         let mut placing: Vec<Object> = Vec::new();
         let mut signals: Vec<Vec<f32>> = Vec::new();
+        let mut samples: Vec<f64> = Vec::new();
         let mut gains: Vec<f64> = Vec::new();
         let mut mixed: Vec<Vec<f32>> = vec![Vec::new(); elements];
         let mut from: Vec<Vec<f64>> = Vec::new();
@@ -432,9 +445,8 @@ impl Walk<'_> {
             gains.clear();
             for (index, source) in sources.iter().enumerate() {
                 let signal = &mut signals[index];
-                let samples = self.samples(&mut state, index, channels[index], at);
-                signal.clear();
-                signal.extend(samples.iter().take(frames).map(|s| *s as f32));
+                let entry = (index, channels[index]);
+                self.samples(&mut state, entry, at, |s| s as f32, signal);
                 signal.resize(frames, 0.0);
                 scene.push(source, signal.iter().map(|s| f64::from(*s)));
                 gains.push(source.gain);
@@ -446,12 +458,12 @@ impl Walk<'_> {
                 && smoother.recorded() < blocks
             {
                 let later = smoother.recorded() * self.step;
-                let frames = self.step.min(self.frames - later);
                 ahead.start();
                 let sources = self.sources(&mut state_ahead, later);
                 for (index, source) in sources.iter().enumerate() {
-                    let samples = self.samples(&mut state_ahead, index, channels[index], later);
-                    ahead.push(source, samples.into_iter().take(frames as usize));
+                    let entry = (index, channels[index]);
+                    self.samples(&mut state_ahead, entry, later, |s| s, &mut samples);
+                    ahead.push(source, samples.iter().copied());
                 }
                 let read: Vec<f64> = ahead.finish().iter().map(|o| o.energy).collect();
                 smoother.record(&read);

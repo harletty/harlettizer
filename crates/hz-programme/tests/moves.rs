@@ -336,6 +336,20 @@ fn whatever_follows_a_move_is_read_as_it_is_written() {
     every_sequence(|all| check(WHOLE, 2000, all, -600));
 }
 
+/// A programme cut short is the start of the whole one, wherever it is over: moves that
+/// follow one another are gone along with as far as there is sound.
+#[test]
+fn whatever_is_heard_of_the_moves_is_as_in_the_whole() {
+    every_sequence(|all| {
+        let (_, moves, end) = described(WHOLE, SPAN, all);
+        for one in &moves[1..] {
+            for over in [one.start, one.start + 1, (one.start + one.end) / 2] {
+                check(WHOLE, SPAN, all, over as i64 - end as i64);
+            }
+        }
+    });
+}
+
 /// Two updates at one sample are in the order of their blocks, however the times of
 /// the object and of its blocks were rounded.
 #[test]

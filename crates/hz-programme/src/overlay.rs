@@ -739,11 +739,13 @@ impl Overlaid {
     /// among the master's elements and sources. For before each block's
     /// [`Overlaid::span`].
     pub fn faded(&mut self, gains: &Gains, at: u64, frames: usize) {
-        self.fades.clear();
         if self.report.is_some() {
-            let sources = self.elements..self.elements + self.sources;
-            let fades = sources.map(|index| gains.fades(index, at, frames));
-            self.fades.extend(fades.map(Option::unwrap_or_default));
+            self.fades.resize_with(self.sources, Vec::new);
+            for (source, fades) in self.fades.iter_mut().enumerate() {
+                fades.clear();
+                let index = self.elements + source;
+                fades.extend(gains.fades(index, at, frames).into_iter().flatten());
+            }
         }
     }
 
