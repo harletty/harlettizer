@@ -66,6 +66,7 @@ mod temporal;
 mod testing;
 mod threads;
 pub mod toc;
+mod trellis;
 pub mod upmix;
 mod wet;
 mod wide;
