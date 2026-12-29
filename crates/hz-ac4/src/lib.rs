@@ -30,6 +30,7 @@
 // Until the encoder that calls all of it is here.
 #![allow(dead_code)]
 
+pub mod ajoc;
 mod asf;
 mod asf_tables;
 pub mod aspx;

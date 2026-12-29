@@ -28,6 +28,13 @@ The first rule is to not write what can be read in two ways.
 | `aspx_limiter` 0, `aspx_tsg_ptr` other than none, `aspx_balance` 1, `aspx_preflat` 1, interleaved coding and companding | 1, none, 0, 0, none ([below](#above-a-crossover)) |
 | A group of several blocks behind a shorter block | that first block has scale factors of its own ([above](#transform)) |
 | `b_enable_mdct_stereo_proc` 1, `var_coding_config` 1 | signals coded alone, each with its own `sf_info()` |
+| Time-differential matrices across a change of `ajoc_quant_select` | those rows by frequency |
+| More than one A-JOC data point | one, which every frame has |
+| `ajoc_object_present` 0 | an object that is there and has no signal in it |
+| `ajoc_decorr_enable` 0 after 1, or another `ajoc_num_decorr` | a decorrelator that was on stays on, with no row where nothing wants it |
+| More than three decorrelators | three at most, one of each filter |
+| Matrices of eight numbers of bands | 12, or 1 for a routing |
+| `b_keep_dmx_de_coeffs` 1 | 0, with no dialogue object to have coefficients |
 
 ## Frames and metadata
 
@@ -196,3 +203,49 @@ neither says what it read.
 
 **The odd signal**: the last three signals are coded as a pair and one alone
 (`var_coding_config` 0). baka-ac4 does not decode the other way.
+
+## Matrices
+
+What is written where objects are made of fewer signals. baka-ac4 gives all of it
+back as the encoder has it, to 131 dB. MacinDecode parses it, and with a crossover
+plays it too, as the encoder has it.
+
+**A signal that is left out has a gain of 0** (part 2 §6.3.6.2.6, sparse matrices),
+in that frame, and is what a difference in time is taken from in the next. The
+text says the first and not the second. *Ours.* Seen, both.
+
+**Differences between bands wrap** (pseudocode 16): the sum is taken modulo the
+number of steps, so the book of 101 covers every change. Differences in time do
+not, and their book has 201. *Ours.* Seen.
+
+**The steps of a difference in time are those of the frame it is written in.**
+An object whose quantiser changes would then take steps of one size for the
+other. Not written: rows are coded along frequency in that frame.
+
+**The gain of the routing** is 1.0009766, or 0.0085 dB. Neither quantiser has 1.
+Seen.
+
+**An independent frame** has no difference in time. The ramp into it is still from
+the gains before, which a decoder that starts there has as nothing.
+
+**Misprints** (part 2 pseudocode 16): a wet row that is not there is stored by the
+index of a signal, `ch`, in a loop over decorrelators, `de`; and `diff_type` has the
+same indices for a wet row as for a dry one. Each row is taken to have its own.
+
+**The end of a matrix ramp** (part 2 pseudocode 17). As printed, a ramp takes
+one step more than its length: `curr_ramp_len <= target_ramp_len`, from 0. It is
+read as landing on the target. *Shared* at first; settled: on streams whose
+objects change signals every third frame, both decoders give what that reading
+does, to 130 dB; against what the printed one does the ratio is 0 dB. With the
+ramp of one slot, the slot a matrix starts in still has the old gains, and the
+next one has the new.
+
+**A step inside a frame** (pseudocode 17): slot `ajoc_start_pos` still has the
+gains of before, and the one `ajoc_ramp_len` later has the new ones, as at the end
+of a ramp over the whole frame. *Ours*, from the reading of the ramp above. Seen.
+
+**The start of a stream.** The first matrix ramps from nothing. With the routing,
+whose ramp is of one slot from the start of the frame, a decoder plays the first
+slot of objects, 64 samples, as silence, and is at full level from the second: no
+overshoot. With a ramp over the whole frame it is there at the start of the next,
+and with a point later in the frame it is silent up to that.
