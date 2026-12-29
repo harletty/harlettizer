@@ -419,7 +419,9 @@ impl AudioBlockFormat {
         let up = Some(cut_short([previous.rtime, taken_short]));
         let arrived = clock.sample([previous.rtime, taken])
             <= clock.sample([self.rtime, up]).saturating_add(1);
-        let state = |b: &Self| (b.gain.unwrap_or(1.0), b.width.unwrap_or(0.0));
+        // An object is no larger than the room: as degrees most widths are more.
+        let size = |b: &Self| b.width.unwrap_or(0.0).clamp(0.0, 1.0);
+        let state = |b: &Self| (b.gain.unwrap_or(1.0), size(b));
         if arrived && from == position && state(previous) == state(self) {
             0
         } else {

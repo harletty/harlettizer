@@ -12,8 +12,7 @@ use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
 use hz_io::adm::model::{
-    AudioBlockFormat, AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position,
-    TypeDefinition,
+    AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position, TypeDefinition,
 };
 use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
@@ -430,7 +429,7 @@ pub fn keyframes_of(
             position,
             gain: block.gain.unwrap_or(1.0),
             ramp_samples: placed.ramp,
-            spread: size_of(block),
+            spread: block.width.unwrap_or(0.0).clamp(0.0, 1.0),
             // The description carries importance as 0 to 10; the fold weighs
             // objects by it as a fraction. Absent is one, not zero: an object
             // nobody ranked is an object that matters.
@@ -450,11 +449,6 @@ pub fn keyframes_of(
         });
     }
     out
-}
-
-/// The size of an object in a block, as [`keyframes_of`] has it.
-fn size_of(block: &AudioBlockFormat) -> f64 {
-    block.width.unwrap_or(0.0).clamp(0.0, 1.0)
 }
 
 /// What a description is written for.
@@ -537,9 +531,9 @@ pub fn curve_blocks(
                 block.cartesian = Some(true);
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
-                // Its size on the way there. A block that has that one already is left
-                // to say it as it does, or not at all.
-                if size_of(&block) != keyframe.spread {
+                // Its size on the way there, of the room. A block that says none is left
+                // so where it has none.
+                if block.width.unwrap_or(0.0) != keyframe.spread {
                     block.width = Some(keyframe.spread);
                 }
             }
@@ -749,6 +743,17 @@ mod tests {
         // A still one, cut in blocks, does not move through them.
         let still = vec![block(0, 0.5, None), block(1000, 0.5, None)];
         assert_eq!(ramps(still), [0, 0]);
+        // One that grows does: from nothing to all of the room, but no further, as
+        // the degrees of a polar block have it.
+        let sized = |widths: [f64; 3]| {
+            let mut blocks = [0, 1000, 2000].map(|start| block(start, 0.5, None));
+            for (block, width) in blocks.iter_mut().zip(widths) {
+                block.width = Some(width);
+            }
+            ramps(blocks.to_vec())
+        };
+        assert_eq!(sized([0.0, 20.0, 45.0]), [0, 1000, 0]);
+        assert_eq!(sized([0.0, 0.5, 0.5]), [0, 1000, 0]);
         // After a gap it is there at once, be it of a sample.
         let after = |start| ramps(vec![block(0, 0.5, None), block(start, 1.0, None)]);
         assert_eq!((after(1000), after(1001)), (vec![0, 1000, 0], vec![0, 0]));

@@ -642,7 +642,9 @@ fn weight_of(block: &BlockReport, source: usize, element: usize) -> (f64, f64) {
 ///
 /// Nor does an object that moves for longer than a payload can say, or all the way
 /// to its next update: the stream has its move in steps
-/// ([`hz_programme::cadence::in_blocks`]), and it is counted apart.
+/// ([`hz_programme::cadence::in_blocks`]), and it is counted apart. One that goes in step
+/// with another for a while ([`hz_programme::cadence::in_units`]) is not: the stream says
+/// more of it than the master, and the report that it could be so.
 fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<String> {
     let theirs = MasterSet::open(master)?;
     let ours = MasterSet::open(decoded)?;
@@ -712,7 +714,8 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
     } else {
         format!(
             "  metadata    {} of {objects} moving elements are not where or when the master \
-             put them: {differing:?}",
+             put them, or are told in step with one that is put somewhere and sent on at \
+             once: {differing:?}",
             differing.len()
         )
     });

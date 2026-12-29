@@ -605,12 +605,13 @@ fn whatever_an_object_goes_on_from_is_there() {
             for turn in 1..70u64 {
                 let sample_pos = turn * 2_600 + random(40);
                 let goes_on = sample_pos + random(40);
-                // Some change in one thing only.
+                // Some change in one thing only, there and from there on.
                 let one = random(8) as usize;
+                let then = [one, random(8) as usize][random(2) as usize];
                 for object in &mut pair {
                     let before = *object.last().unwrap();
                     let (from, to) = (any(&mut random), any(&mut random));
-                    let only = |new: Keyframe| {
+                    let only = |new: Keyframe, one: usize, before: Keyframe| {
                         let mut out = before;
                         match one {
                             axis @ 0..3 => out.position[axis] = new.position[axis],
@@ -620,15 +621,16 @@ fn whatever_an_object_goes_on_from_is_there() {
                         }
                         out
                     };
+                    let from = only(from, one, before);
                     object.push(Keyframe {
                         sample_pos,
                         ramp_samples: 0,
-                        ..only(from)
+                        ..from
                     });
                     object.push(Keyframe {
                         sample_pos: goes_on,
                         ramp_samples: 1_280,
-                        ..only(to)
+                        ..only(to, then, from)
                     });
                 }
                 put.push(goes_on);
@@ -645,6 +647,8 @@ fn whatever_an_object_goes_on_from_is_there() {
                 for &goes_on in &put {
                     let ends = goes_on / 40 * 40 + 40;
                     let to = is(goes_on + 1_280);
+                    // It is put there less than a unit before, from where it was then.
+                    let [was, put] = [goes_on - 40, goes_on].map(|t| steps(&is(t)));
                     for t in (ends..goes_on + 1_280).step_by(97) {
                         let (want, got) = (is(t), played[t as usize]);
                         // What it goes in a unit, and what a step rounds. A fade is
@@ -654,8 +658,10 @@ fn whatever_an_object_goes_on_from_is_there() {
                             let off = (want[value] - got[value]).abs();
                             let step = (want[value] - to[value]).abs() * 40.0
                                 / (goes_on + 1_280 - t).max(40) as f64;
+                            // To lose a step or two can be nearer than to have all in step.
+                            let little = (put[value] - was[value]).abs() < 2.1;
                             assert!(
-                                off < 1.1 + step,
+                                off < 1.1 + step || little && off < 2.1,
                                 "{which}{curves}, {value}: {off} at {t}, from {goes_on}"
                             );
                         }

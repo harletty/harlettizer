@@ -35,7 +35,7 @@ enum Does {
 }
 use Does::*;
 
-const ALL: [Does; 14] = [
+const ALL: [Does; 15] = [
     Slide(1280),
     Slide(1920),
     Slide(700),
@@ -47,6 +47,7 @@ const ALL: [Does; 14] = [
     Ramp(1536, 900),
     Ramp(3000, 6000),
     Ramp(3000, 3000),
+    Ramp(3000, 900),
     RampInPlace(480, 3000),
     Gap(500),
     Unplaced(2000),

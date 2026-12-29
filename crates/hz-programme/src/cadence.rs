@@ -143,7 +143,9 @@ pub fn glides(keyframes: &[Keyframe]) -> bool {
 /// ([`crate::path::Gains`]). A block ends at a multiple of `span`, which is [`SPAN`]
 /// for an encoder, or at `end`, where the programme does.
 pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
-    if too_long(keyframes) || glides(keyframes) {
+    // What is said after the end is not heard.
+    let heard = keyframes.partition_point(|k| k.sample_pos < end);
+    if too_long(&keyframes[..heard]) || glides(keyframes) {
         settled(&short_ramps(keyframes, span, end), end)
     } else {
         keyframes.to_vec()
@@ -911,10 +913,15 @@ fn moments(tracks: &[Track], unit: u64, span: u64, end: u64, prompt: bool) -> Ve
         let heard = segments.partition_point(|s| s.start < end);
         for (index, segment) in segments[..heard].iter().enumerate() {
             // A size that changes at once does so by an update of its own, below, but
-            // for one that goes on from there in the same unit.
+            // for one that goes on from there in the same unit: or, if it is to be
+            // `prompt`, for an object that does in any way.
             let ends = unit_end(segment.start, unit);
             let mut within = segments[index..].iter().take_while(|s| s.start < ends);
-            let grows = within.any(|s| s.from.spread != s.to.spread);
+            let goes = |s: &Segment| match prompt {
+                true => s.from != s.to,
+                false => s.from.spread != s.to.spread,
+            };
+            let grows = within.any(goes);
             let jumps = index > 0 && {
                 let (before, after) = (segments[index - 1].to, segment.from);
                 let put = |state: State| (state.position, state.gain);
@@ -1096,6 +1103,16 @@ mod tests {
         ] {
             assert_eq!(moments(updates), lost, "{updates:?}");
             assert!(!lost.is_empty() || in_units(&[updates], UNIT)[0] == updates);
+        }
+        // What it goes on in need not be what it was put in: a size, and then a way.
+        let sized = |to: Keyframe| Keyframe { spread: 1.0, ..to };
+        for sent in [400, 420] {
+            let put = [
+                to(0, 0.0, 0),
+                sized(to(400, 0.0, 0)),
+                sized(to(sent, 1.0, 1280)),
+            ];
+            assert_eq!(moments(&put), [400], "{sent}");
         }
         // One that takes a while to get where it already is is there after a unit.
         let there = [to(0, 0.0, 0), to(400, 1.0, 0), to(410, 1.0, 100)];
@@ -1454,6 +1471,14 @@ mod tests {
             decoder.state(decoder.due().expect("one"), |_, _| ());
         }
         assert_eq!(decoder.put(100), Some([102, 102 + 2047 / UNIT]));
+    }
+
+    /// What an object is told once the programme is over does not change the mix.
+    #[test]
+    fn a_long_ramp_after_the_end_is_not_heard() {
+        let told = [to(0, 0.0, 0), to(480, 1.0, 1800), to(9_749, 0.0, 3_000)];
+        assert_eq!(in_blocks(&told, SPAN, 9_450), told);
+        assert_ne!(in_blocks(&told, SPAN, 12_000), told);
     }
 
     /// A size that changes at once while nothing is on its way does so at once.

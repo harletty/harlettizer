@@ -2033,7 +2033,7 @@ mod tests {
             Keyframe {
                 sample_pos: 0,
                 position: [-1.0, 1.0, 0.75],
-                spread: 0.8,
+                spread: 0.0,
                 mode,
                 ..Keyframe::default()
             },
@@ -2055,16 +2055,16 @@ mod tests {
         for (frame, (metadata, _)) in frames.iter().enumerate() {
             let render = metadata.blocks[0].objects[1].render.unwrap();
             let t = ((frame as u64 + 1) * FRAME_SAMPLES as u64).saturating_sub(LATENCY as u64);
-            let want = trajectory.segment(t, &mut hint).at(t).position;
+            let want = trajectory.segment(t, &mut hint).at(t);
             assert_eq!(
                 (render.position, render.fine),
                 {
-                    let want = Render::at(want, Precision::Extended);
+                    let want = Render::at(want.position, Precision::Extended);
                     (want.position, want.fine)
                 },
                 "frame {frame}"
             );
-            assert_eq!(render.size, hz_meta::oamd::Size::Uniform(25), "size 0.8");
+            assert_eq!(render.size, crate::encode::size_of(want.spread));
             assert!(render.snap, "frame {frame}");
             assert_eq!(render.zones, 1);
             assert_eq!(render.screen, Some((3, 1)));
@@ -2074,6 +2074,8 @@ mod tests {
         // across: x code 15, where the core's clock (5888) would say 18.
         let render = frames[3].0.blocks[0].objects[1].render.unwrap();
         assert_eq!(render.position.x, 15);
+        // And as large as it is by then, on its way to 0.8.
+        assert_eq!(render.size, hz_meta::oamd::Size::Uniform(6));
     }
 
     /// A folded element renders as the class of what it carries: objects
