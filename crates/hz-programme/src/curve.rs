@@ -29,7 +29,7 @@
 //!   on the other;
 //! - a stop, which is a hold much longer than the pace around it accounts
 //!   for — see [`Settings::pause`];
-//! - an object with a gain that is not a finite number;
+//! - an object with a gain or a size that is not a finite number;
 //! - an axis that moved by fewer than [`Settings::least_range`] steps in all,
 //!   which is a value trembling between two codes and not a movement;
 //! - a movement that would come out hardly more even than it went in — see
@@ -44,7 +44,7 @@
 //! on its own. A path that turns a corner in the room is one axis stopping and
 //! another starting, and neither knows about the other.
 
-use crate::path::{Path, Segment};
+use crate::path::{Path, Segment, State};
 use hz_render::Keyframe;
 
 /// The steps a delivery payload rounds a position to, in the master's own
@@ -146,8 +146,8 @@ const AT_ONCE: u64 = 3072;
 /// Take the steps of a grid out of an object's path.
 ///
 /// `keyframes` are one object's, whole: a movement is recognised by what comes
-/// after it as much as by what came before. An object with a gain that is not
-/// a number has no path to speak of, and is left alone.
+/// after it as much as by what came before. An object with a gain or a size that
+/// is not a number has no path to speak of, and is left alone.
 pub fn curve(keyframes: &[Keyframe], sample_rate: u32, settings: &Settings) -> Curved {
     let mut curved = Curved {
         keyframes: keyframes.to_vec(),
@@ -158,7 +158,9 @@ pub fn curve(keyframes: &[Keyframe], sample_rate: u32, settings: &Settings) -> C
     let room = settings.tolerance > settings.chord && settings.chord >= 0.0;
     if !room
         || keyframes.len() < settings.least_moves.max(LEAST_MOVES)
-        || !keyframes.iter().all(|k| k.gain.is_finite())
+        || !keyframes
+            .iter()
+            .all(|k| k.gain.is_finite() && k.spread.is_finite())
         || !on_grid(keyframes, &settings.grid)
     {
         return curved;
@@ -271,7 +273,7 @@ fn cuts(
                 .sample_pos
                 .saturating_add(u64::from(before.ramp_samples))
                 > k.sample_pos;
-            let elsewhere = k.position != before.position || k.gain != before.gain;
+            let elsewhere = State::of(k) != State::of(before);
             let at_once = k.ramp_samples == 0 && (elsewhere || under_way);
             if at_once {
                 // The sample it takes effect on is its own: a movement after
@@ -932,6 +934,7 @@ fn restate(
                 rate(&pair[0]) != rate(&pair[1])
             };
             if bends(&|s| [s.from.gain, s.to.gain])
+                || bends(&|s| [s.from.spread, s.to.spread])
                 || (0..3).any(|axis| {
                     within(axis, at).is_none()
                         && bends(&|s| [s.from.position[axis], s.to.position[axis]])
@@ -945,7 +948,7 @@ fn restate(
             if pair[1].sample_pos >= end {
                 break;
             }
-            let how = |k: &Keyframe| (k.spread, k.importance, k.mode);
+            let how = |k: &Keyframe| (k.importance, k.mode);
             if how(&pair[0]) != how(&pair[1]) {
                 times.push(pair[1].sample_pos);
             }
@@ -1165,9 +1168,10 @@ mod tests {
                 }
                 assert!(b.position[2] >= -1e-12, "under the floor");
                 assert!((a.gain - b.gain).abs() < 1e-9, "gain at {}", i * 16);
+                assert!((a.spread - b.spread).abs() < 1e-9, "size at {}", i * 16);
                 let force = |list: &[Keyframe]| {
                     let k = list[list.partition_point(|k| k.sample_pos <= i * 16).max(1) - 1];
-                    (k.spread, k.importance, k.mode)
+                    (k.importance, k.mode)
                 };
                 assert_eq!(force(&source), force(&curved.keyframes));
             }

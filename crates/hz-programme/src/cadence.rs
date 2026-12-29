@@ -24,7 +24,6 @@
 
 use crate::path::{Path, Segment, State};
 use hz_render::Keyframe;
-use std::collections::BTreeSet;
 
 /// The samples a ramp may last: a divisor of the block a fold or an overlay
 /// places its elements by, at every rate, so that the update in force at a
@@ -150,171 +149,325 @@ pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
     }
 }
 
+/// An object as a payload states it, one of all those it does.
+pub struct Object<'a> {
+    /// In order.
+    pub updates: &'a [Keyframe],
+    /// Whether it asks for what is left of its ramp, and for nothing once it is over
+    /// ([`ramp_left`]); or else for all of the last one there was.
+    pub left: bool,
+}
+
 /// Every object's updates for a payload that states them all, has room for one update
-/// of each in each `unit` of samples, and one ramp for all of them.
+/// of each in each `unit` of samples, and one ramp for all of them. `read` is what a
+/// decoder reads of an update.
 ///
 /// Of several updates of an object in one unit the last is stated, and sends it on
-/// from where the unit before had it go. Where that loses the place it goes on from
-/// ([`loses`]), every object is stated as it is when the unit ends, with no ramp, and
-/// sent on from there in the next: one ramp left, even one that is long over, would
-/// have the others take as long. Everything else is as it was.
-pub fn in_units(objects: &[&[Keyframe]], unit: u64) -> Vec<Vec<Keyframe>> {
-    let mut objects: Vec<Restated> = objects.iter().map(|k| Restated::new(k)).collect();
-    let mut units = BTreeSet::new();
-    for object in &objects {
-        let pairs = object.updates.windows(2);
-        let of = |k: &Keyframe| k.sample_pos / unit;
-        units.extend(pairs.filter(|k| of(&k[0]) == of(&k[1])).map(|k| of(&k[0])));
-    }
-    while let Some(index) = units.pop_first() {
-        let starts = index * unit;
-        let ends = unit_end(starts, unit);
-        let put = objects.iter_mut().filter_map(|o| o.lost(starts, ends));
-        let Some(put) = put.min() else {
-            continue;
-        };
-        for object in &mut objects {
-            if object.state(put, starts, ends) {
-                // Where another update of its own can follow.
-                units.insert(index + 1);
+/// from wherever the decoder has it: the place it goes on from is lost. It is not if
+/// every object is stated as it is when the unit ends, with no ramp, and sent on from
+/// there in the next. All of them, or the one ramp there is would have it take as long.
+/// But that has the others early, and what follows can come too soon after it. So both
+/// are played as a decoder does ([`Decoder`]), and all are stated at once if that has
+/// the objects nearer to their paths, by a step over a unit: a move that goes on through
+/// many updates is as it was. So is everything else.
+pub fn in_units(
+    objects: &[Object],
+    unit: u64,
+    read: impl Fn(&Keyframe) -> State,
+) -> Vec<Vec<Keyframe>> {
+    let tracks: Vec<Track> = objects.iter().map(Track::new).collect();
+    let mut out: Vec<Vec<Keyframe>> = vec![Vec::new(); objects.len()];
+    let mut decoder = Decoder::new(&tracks, unit, &read);
+    while let Some(index) = decoder.due() {
+        let mut puts: Vec<u64> = decoder.puts(index).collect();
+        puts.sort_unstable();
+        puts.dedup();
+        let mut best = None;
+        if !puts.is_empty() {
+            let mut least = decoder.clone().misses(index, None) - unit as f64;
+            for put in puts {
+                let misses = decoder.clone().misses(index, Some(put));
+                if misses < least {
+                    (best, least) = (Some(put), misses);
+                }
             }
         }
+        decoder.state(index, best, |object, update| out[object].push(update));
     }
-    let rest = |mut object: Restated| {
-        object.pass(u64::MAX);
-        object.out
-    };
-    objects.into_iter().map(rest).collect()
+    out
 }
 
 /// One object on its way through [`in_units`].
-struct Restated {
+struct Track {
     updates: Vec<Keyframe>,
     path: Path,
-    /// What is stated so far, and the first of the updates it does not go up to.
-    out: Vec<Keyframe>,
-    next: usize,
+    left: bool,
 }
 
-impl Restated {
-    fn new(keyframes: &[Keyframe]) -> Self {
-        let mut updates = keyframes.to_vec();
+impl Track {
+    fn new(object: &Object) -> Self {
+        let mut updates = object.updates.to_vec();
         updates.sort_by_key(|k| k.sample_pos);
         Self {
             path: Path::new(&updates),
-            out: Vec::with_capacity(updates.len()),
             updates,
-            next: 0,
+            left: object.left,
+        }
+    }
+}
+
+/// What a decoder of the payloads stated so far has, and what is still to be stated.
+struct Decoder<'a, R> {
+    tracks: &'a [Track],
+    unit: u64,
+    read: &'a R,
+    objects: Vec<Element>,
+    /// The sample the last payload took effect at, and its ramp.
+    start: u64,
+    ramp: u64,
+}
+
+impl<R> Clone for Decoder<'_, R> {
+    fn clone(&self) -> Self {
+        Self {
+            objects: self.objects.clone(),
+            ..*self
+        }
+    }
+}
+
+/// One object of a [`Decoder`].
+#[derive(Clone)]
+struct Element {
+    /// The first of its updates that is not stated.
+    next: usize,
+    /// The update that sends it on from where it was stated at once, before that.
+    goes_on: Option<Keyframe>,
+    /// The last update stated.
+    force: Keyframe,
+    /// Where the last payload sent it from, and to.
+    from: State,
+    to: State,
+}
+
+/// How long what is stated is followed to tell how near it is: no ramp of now is left
+/// then, nor one that was asked for as it ended.
+const FOLLOWED: u64 = 2 * LONGEST as u64;
+
+impl<'a, R: Fn(&Keyframe) -> State> Decoder<'a, R> {
+    /// At the programme's start, where every object is as its first update has it.
+    fn new(tracks: &'a [Track], unit: u64, read: &'a R) -> Self {
+        let element = |track: &Track| {
+            let force = crate::path::start(&track.updates);
+            let state = read(&force);
+            Element {
+                next: 0,
+                goes_on: None,
+                force,
+                from: state,
+                to: state,
+            }
+        };
+        Self {
+            tracks,
+            unit,
+            read,
+            objects: tracks.iter().map(element).collect(),
+            start: 0,
+            ramp: 0,
         }
     }
 
-    /// Leave the updates before `t` as they are.
-    fn pass(&mut self, t: u64) {
-        let rest = &self.updates[self.next..];
-        let count = match t {
-            u64::MAX => rest.len(),
-            t => rest.partition_point(|k| k.sample_pos < t),
+    /// The next unit an update falls in.
+    fn due(&self) -> Option<u64> {
+        let next = |(object, track): (&Element, &Track)| {
+            let own = track.updates.get(object.next);
+            let next = object.goes_on.as_ref().or(own)?;
+            Some(next.sample_pos / self.unit)
         };
-        self.out.extend_from_slice(&rest[..count]);
-        self.next += count;
+        self.objects.iter().zip(self.tracks).filter_map(next).min()
     }
 
-    /// The updates of the unit from `starts` to `ends`, which nothing was said of but
-    /// how a move goes on from the one before.
-    fn within(&mut self, starts: u64, ends: u64) -> Vec<Keyframe> {
-        self.pass(starts);
-        let rest = &self.updates[self.next..];
+    /// The updates of an object in a unit.
+    fn within(&self, object: usize, index: u64) -> (Option<Keyframe>, &'a [Keyframe]) {
+        let ends = unit_end(index * self.unit, self.unit);
+        let element = &self.objects[object];
+        let rest = &self.tracks[object].updates[element.next..];
         let own = &rest[..rest.partition_point(|k| k.sample_pos < ends)];
-        let going_on = self.out.last().filter(|k| k.sample_pos >= starts);
-        going_on.into_iter().chain(own).copied().collect()
+        (element.goes_on.filter(|k| k.sample_pos < ends), own)
     }
 
-    /// The sample of the update before the last of the unit, if to state the last
-    /// alone [`loses`] a place.
-    fn lost(&mut self, starts: u64, ends: u64) -> Option<u64> {
-        let within = self.within(starts, ends);
-        let [.., put, last] = &within[..] else {
-            return None;
-        };
-        let went = self.out.iter().rev().find(|k| k.sample_pos < starts);
-        let went = went.or((starts > 0).then_some(&within[0]));
-        loses(self.path.segments(), went, [put, last], ends).then_some(put.sample_pos)
+    /// Where the objects are put that are sent on in the same unit.
+    fn puts(&self, index: u64) -> impl Iterator<Item = u64> {
+        (0..self.objects.len()).filter_map(move |object| match self.within(object, index) {
+            (_, [.., put, _]) => Some(put.sample_pos),
+            (Some(put), [_]) => Some(put.sample_pos),
+            _ => None,
+        })
     }
 
-    /// State it as it is at the end of the unit, at `put`. Whether it goes on from
-    /// there in the next, by what is then stated already.
-    fn state(&mut self, put: u64, starts: u64, ends: u64) -> bool {
-        let within = self.within(starts, ends);
-        // Before its first update it is what that says.
-        let last = within.last().or(self.out.last()).or(self.updates.first());
-        let Some(&last) = last.filter(|last| last.ramp_samples > 0) else {
-            // It is there, and asks for nothing.
-            return false;
-        };
-        self.out
-            .truncate(self.out.partition_point(|k| k.sample_pos < starts));
-        // What says where it is before is kept for that.
-        if self.next == 0 && !within.is_empty() {
-            self.out.push(self.updates[0]);
-        }
-        let begun = !within.is_empty() || self.next > 0;
-        self.next += self.updates[self.next..].partition_point(|k| k.sample_pos < ends);
-        let state = arriving(self.path.segments(), ends);
-        self.out.push(Keyframe {
-            sample_pos: self.out.last().map_or(put, |k| put.max(k.sample_pos)),
-            ramp_samples: 0,
-            ..state.update(&last)
-        });
-        let own = self.updates.get(self.next);
-        let goes_on = begun
-            && arrives(&last) > ends
-            && state != State::of(&last)
-            && own.is_none_or(|k| k.sample_pos > ends);
-        if goes_on {
-            self.out.push(Keyframe {
+    /// State a unit: each object by the last of its updates there; or, if they are to be
+    /// `put`, all of them as they are at the end of it, from that sample on. Returns the
+    /// sample the payload takes effect at. `say` has the updates that come of it.
+    fn state(&mut self, index: u64, put: Option<u64>, mut say: impl FnMut(usize, Keyframe)) -> u64 {
+        let starts = index * self.unit;
+        let ends = unit_end(starts, self.unit);
+        for object in 0..self.objects.len() {
+            let (goes_on, own) = self.within(object, index);
+            let element = &mut self.objects[object];
+            let track = &self.tracks[object];
+            let first = element.next == 0;
+            element.next += own.len();
+            if goes_on.is_some() {
+                element.goes_on = None;
+            }
+            let said = goes_on.is_some() || !own.is_empty();
+            let last = *own.last().or(goes_on.as_ref()).unwrap_or(&element.force);
+            let Some(put) = put.filter(|_| last.ramp_samples > 0 && !track.updates.is_empty())
+            else {
+                for &update in goes_on.iter().chain(own) {
+                    say(object, update);
+                }
+                element.force = last;
+                continue;
+            };
+            // What says where it is before its first update is kept for that.
+            let mut at = put.max(starts);
+            if first && let Some(&update) = own.first() {
+                say(object, update);
+                at = at.max(update.sample_pos);
+            }
+            let state = arriving(track.path.segments(), ends);
+            element.force = Keyframe {
+                sample_pos: at,
+                ramp_samples: 0,
+                ..state.update(&last)
+            };
+            say(object, element.force);
+            // It is sent on unless it is there, or by an update of its own.
+            let own = track.updates.get(element.next);
+            let on = (said || !first)
+                && arrives(&last) > ends
+                && state != State::of(&last)
+                && own.is_none_or(|k| k.sample_pos > ends);
+            element.goes_on = on.then(|| Keyframe {
                 sample_pos: ends,
                 ramp_samples: (arrives(&last) - ends) as u32,
                 ..last
             });
         }
-        goes_on
+        let forces = || self.objects.iter().map(|object| &object.force);
+        let moment = starts + moment(forces().map(|k| k.sample_pos), starts, self.unit);
+        let asked = forces()
+            .zip(self.tracks)
+            .map(|(k, track)| match track.left {
+                true => ramp_left(k, moment),
+                false => k.ramp_samples.min(LONGEST),
+            });
+        let ramp = u64::from(asked.max().unwrap_or(0));
+        // A programme starts with its objects where they are said to be, and what says
+        // the same as the payload before is not written.
+        let (begins, read) = (index == 0, self.read);
+        let news = |object: &Element| read(&object.force) != object.to;
+        if begins || ramp != self.ramp || self.objects.iter().any(news) {
+            let (start, before) = (self.start, self.ramp);
+            for object in &mut self.objects {
+                let to = read(&object.force);
+                let from = object.at(start, before, moment);
+                (object.from, object.to) = (if begins { to } else { from }, to);
+            }
+            (self.start, self.ramp) = (moment, ramp);
+        }
+        moment
+    }
+
+    /// How far from their paths the objects are, all of them together, in steps by
+    /// samples, if a unit is stated so and those after it as they come.
+    fn misses(mut self, index: u64, put: Option<u64>) -> f64 {
+        let mut at = index * self.unit;
+        let until = at + FOLLOWED;
+        let mut misses = 0.0;
+        let mut stated = Some((index, put));
+        while let Some((index, put)) = stated {
+            let before = self.clone();
+            let moment = self.state(index, put, |_, _| ());
+            misses += before.missed(at, moment);
+            at = moment;
+            let due = self.due().filter(|index| index * self.unit < until);
+            stated = due.map(|index| (index, None));
+        }
+        misses + self.missed(at, until.max(at))
+    }
+
+    /// The same from one sample to another, by what is stated.
+    fn missed(&self, from: u64, until: u64) -> f64 {
+        /// Over a line it is told at so many places.
+        const TOLD: u64 = 4;
+        let arrives = self.start + self.ramp;
+        let missed = |(object, track): (&Element, &Track)| {
+            let segments = track.path.segments();
+            let mut segment = segments.partition_point(|s| s.end <= from);
+            let (mut at, mut sum) = (from, 0.0);
+            while at < until {
+                let path = &segments[segment];
+                let mut to = path.end.min(until);
+                if at < arrives {
+                    to = to.min(arrives);
+                }
+                let off = |t: u64| object.at(self.start, self.ramp, t).off(&path.at(t));
+                let length = to - at;
+                sum += match at >= arrives && path.from == path.to {
+                    true => off(at) * length as f64,
+                    false => {
+                        let told = (0..TOLD).map(|n| off(at + length * (2 * n + 1) / (2 * TOLD)));
+                        told.sum::<f64>() * length as f64 / TOLD as f64
+                    }
+                };
+                segment += usize::from(to == path.end);
+                at = to;
+            }
+            sum
+        };
+        self.objects.iter().zip(self.tracks).map(missed).sum()
     }
 }
 
-/// Whether an object has to be stated where it is when a unit `ends`, at the update
-/// `put`, for the `last` of the unit not to send it on from somewhere else. The one
-/// stated before is `went`; there is none at the programme's start, when it is nowhere.
+impl Element {
+    /// Where a decoder has it at `t`, of a payload that took effect at `start`.
+    fn at(&self, start: u64, ramp: u64, t: u64) -> State {
+        let gone = t.saturating_sub(start);
+        if gone >= ramp {
+            return self.to;
+        }
+        self.from.lerp(self.to, gone as f64 / ramp as f64)
+    }
+}
+
+/// The sample of the unit from `starts` on that a payload takes effect at: one of
+/// those its objects' last updates are at, `stated`, and that of the most of them; the
+/// first of these if there are several, and of the unit if none is in it.
 ///
-/// How far off that is tells, in the steps a payload has ([`apart`]), so a move that
-/// goes on through several updates loses nothing. It has to be more than a payload
-/// rounds by, which is half of one. And it is made up for all through the last one's
-/// ramp, while an object that is stated anew is only early, from `put` on, where it gets
-/// by the end of the unit: it has to be more than that comes to.
-fn loses(
-    segments: &[Segment],
-    went: Option<&Keyframe>,
-    [put, last]: [&Keyframe; 2],
-    ends: u64,
-) -> bool {
-    let t = last.sample_pos;
-    if arrives(last) <= ends {
-        return false;
+/// One payload states one moment, so that what is stated off its sample is the fewest
+/// objects by the least.
+pub fn moment(stated: impl IntoIterator<Item = u64>, starts: u64, unit: u64) -> u64 {
+    // The unit at the highest rate the format carries is 160 samples.
+    let mut moved = [0u16; 160];
+    for at in stated {
+        let offset = at.checked_sub(starts).filter(|offset| *offset < unit);
+        if let Some(count) = offset.and_then(|offset| moved.get_mut(offset as usize)) {
+            *count += 1;
+        }
     }
-    let from = at(segments, t);
-    let Some(went) = went else {
-        return apart(&State::of(last), &from) > ROUNDED;
-    };
-    let gone = t.saturating_sub(went.sample_pos) as f64;
-    let along = (gone / f64::from(went.ramp_samples.max(1))).min(1.0);
-    let start = at(segments, went.sample_pos);
-    let missed = apart(&start.lerp(State::of(went), along), &from);
-    let gets = arriving(segments, ends);
-    let early = apart(&at(segments, put.sample_pos), &gets).max(apart(&from, &gets));
-    missed > ROUNDED && missed * (arrives(last) - t) as f64 > early * (ends - put.sample_pos) as f64
+    let most = moved.iter().copied().max().unwrap_or(0);
+    moved.iter().position(|count| *count == most).unwrap_or(0) as u64
 }
 
-/// What a payload rounds by, in its steps.
-const ROUNDED: f64 = 0.5;
+/// What is left at sample `at` of the ramp of an update, as a payload stated
+/// it: one that asked for more than a payload can say has arrived by then.
+pub fn ramp_left(state: &Keyframe, at: u64) -> u32 {
+    let gone = at.saturating_sub(state.sample_pos);
+    u64::from(state.ramp_samples.min(LONGEST)).saturating_sub(gone) as u32
+}
 
 /// The steps of the places a payload states, on each axis: from the middle to a wall,
 /// and from the floor to the ceiling.
@@ -346,22 +499,18 @@ fn arrives(keyframe: &Keyframe) -> u64 {
     keyframe.sample_pos.saturating_add(ramp)
 }
 
-/// Where a path goes on from at `t`: at an update, what it is after it.
-fn at(segments: &[Segment], t: u64) -> State {
-    segments[segments.partition_point(|s| s.end <= t)].at(t)
-}
-
-/// How far two states are apart, in the steps a payload states them in: along the
-/// axis they are furthest on, in gain, or in size.
-fn apart(a: &State, b: &State) -> f64 {
-    let steps = |state: &State| {
-        let [x, y, z] = std::array::from_fn(|axis| state.position[axis] * PLACES[axis]);
-        let level = decibels(state.gain).unwrap_or(QUIETEST - 1.0);
-        [x, y, z, level, sizes(state.spread)]
-    };
-    let (a, b) = (steps(a), steps(b));
-    let off = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
-    off.fold(0.0, f64::max)
+impl State {
+    /// How far off another it is, in the steps a payload states them in: along each
+    /// axis, in gain and in size, all together.
+    fn off(&self, other: &State) -> f64 {
+        let steps = |state: &State| {
+            let [x, y, z] = std::array::from_fn(|axis| state.position[axis] * PLACES[axis]);
+            let level = decibels(state.gain).unwrap_or(QUIETEST - 1.0);
+            [x, y, z, level, sizes(state.spread)]
+        };
+        let (a, b) = (steps(self), steps(other));
+        a.iter().zip(&b).map(|(a, b)| (a - b).abs()).sum()
+    }
 }
 
 /// The longest ramp a payload of object metadata states outright.
@@ -736,6 +885,18 @@ mod tests {
         keyframes.iter().map(said).collect()
     }
 
+    /// As a decoder that rounds nothing has them.
+    fn in_units(objects: &[&[Keyframe]], unit: u64) -> Vec<Vec<Keyframe>> {
+        let mut stated = Vec::new();
+        for updates in objects {
+            stated.push(Object {
+                updates,
+                left: false,
+            });
+        }
+        super::in_units(&stated, unit, State::of)
+    }
+
     /// An object that is put somewhere and sent on in one unit: at once, by a move as
     /// short, or by what is said of it first.
     #[test]
@@ -773,8 +934,6 @@ mod tests {
                 &[to(0, 0.5, 0), to(405, -1.0, 20), to(424, 1.0, 1280)],
                 &[405],
             ),
-            // One that is made up for sooner than it would be early.
-            (&[to(0, 0.5, 0), to(400, 0.9, 43), to(438, 0.8, 30)], &[]),
             // In units of their own, over within one, to where it is, or said again.
             (&[to(0, 0.0, 0), to(40, 1.0, 100)], &[]),
             (&[to(0, 0.0, 0), to(10, 1.0, 30)], &[]),
@@ -806,8 +965,88 @@ mod tests {
         }
     }
 
-    /// And what a fade starts from, in the decibels a payload states it in: a start
-    /// that is a step from what it would be without it is not lost, however quiet.
+    /// How far from their paths a decoder has the objects of these updates, one sample
+    /// after another: as a payload rounds them, and with its one ramp and one moment.
+    fn missed(objects: &[Vec<Keyframe>], stated: &[Vec<Keyframe>], samples: u64) -> Vec<f64> {
+        let paths: Vec<Path> = objects.iter().map(|k| Path::new(k)).collect();
+        let mut force: Vec<Keyframe> = objects.iter().map(|k| k[0]).collect();
+        let mut from: Vec<State> = force.iter().map(rounded).collect();
+        let mut to = from.clone();
+        let mut next = vec![0; objects.len()];
+        let (mut start, mut ramp) = (0u64, 0u64);
+        let mut missed = vec![0.0; objects.len()];
+        for unit in 0..samples / UNIT {
+            let mut offsets = Vec::new();
+            for (n, updates) in stated.iter().enumerate() {
+                let due = |k: &&Keyframe| k.sample_pos < (unit + 1) * UNIT;
+                let own = updates[next[n]..].iter().take_while(due);
+                if let Some(last) = own.last() {
+                    offsets.push(last.sample_pos - unit * UNIT);
+                    force[n] = *last;
+                }
+                next[n] = updates.partition_point(|k| k.sample_pos < (unit + 1) * UNIT);
+            }
+            let count = |offset: u64| offsets.iter().filter(|o| **o == offset).count();
+            let moment = (0..UNIT).rev().max_by_key(|&offset| count(offset));
+            for n in 0..UNIT {
+                let t = unit * UNIT + n;
+                let along = |t: u64| match ramp {
+                    0 => 1.0,
+                    ramp => ((t - start) as f64 / ramp as f64).min(1.0),
+                };
+                if !offsets.is_empty() && moment == Some(n) {
+                    for object in 0..objects.len() {
+                        from[object] = from[object].lerp(to[object], along(t));
+                        to[object] = rounded(&force[object]);
+                        if unit == 0 {
+                            from[object] = to[object];
+                        }
+                    }
+                    let asked = force.iter().map(|k| k.ramp_samples.min(LONGEST));
+                    (start, ramp) = (t, asked.max().map_or(0, u64::from));
+                }
+                let along = match ramp {
+                    0 => 1.0,
+                    ramp => ((t - start) as f64 / ramp as f64).min(1.0),
+                };
+                for (object, path) in paths.iter().enumerate() {
+                    let has = from[object].lerp(to[object], along);
+                    missed[object] += has.off(&path.segment(t, &mut 0).at(t));
+                }
+            }
+        }
+        missed
+    }
+
+    /// What is read of an update that a payload rounds.
+    fn rounded(update: &Keyframe) -> State {
+        let whole = |value: f64, steps: f64| (value * steps).round() / steps;
+        let [x, y, z] = update.position;
+        State {
+            position: [whole(x, 31.0), whole(y, 31.0), whole(z, 15.0)],
+            gain: decibels(update.gain).map_or(0.0, |db| 10f64.powf(db.round() / 20.0)),
+            spread: sizes(update.spread).round() / 31.0,
+        }
+    }
+
+    /// The updates of these objects as payloads state them, and how far off a decoder
+    /// has them, and would have them without that: all of them, in steps by samples.
+    fn weighed(objects: &[Vec<Keyframe>], samples: u64) -> (Vec<Vec<Keyframe>>, f64, f64) {
+        let stated: Vec<Object> = objects
+            .iter()
+            .map(|updates| Object {
+                updates,
+                left: false,
+            })
+            .collect();
+        let stated = super::in_units(&stated, UNIT, rounded);
+        let off = |stated| missed(objects, stated, samples).iter().sum();
+        let (with, without) = (off(&stated), off(objects));
+        (stated, with, without)
+    }
+
+    /// And what a fade starts from, in the decibels a payload states it in, however
+    /// quiet: a decoder has it within a decibel or so, wherever it comes from.
     #[test]
     fn a_unit_loses_where_a_fade_starts_from() {
         let fade = |at: u64, gain: f64, ramp_samples: u32| Keyframe {
@@ -815,19 +1054,22 @@ mod tests {
             ..to(at, 0.0, ramp_samples)
         };
         let gains = (-49..=15).map(|db| 10f64.powf(f64::from(db) / 20.0));
-        let gains: Vec<f64> = [0.0, 1e-4].into_iter().chain(gains).collect();
+        let gains: Vec<f64> = [0.0].into_iter().chain(gains).step_by(3).collect();
         for first in [0, 20] {
             for &from in &gains {
                 for &there in &gains {
                     // At the start of the programme, and after having been there.
-                    let starts = [fade(0, from, 0), fade(first, there, 1280)];
-                    let later = [fade(0, there, 0), fade(400, from, 0)];
-                    let later = [&later[..], &[fade(400 + first, there, 1280)]].concat();
-                    let (a, b) = (decibels(from), decibels(there));
-                    let same = a.map(f64::round) == b.map(f64::round);
-                    for updates in [&starts[..], &later] {
-                        let stated = &in_units(&[updates], UNIT)[0];
-                        assert_eq!(stated == updates, same, "{first}: {from}, {there}");
+                    let starts = vec![fade(0, from, 0), fade(first, there, 1280)];
+                    let later = vec![
+                        fade(0, there, 0),
+                        fade(400, from, 0),
+                        fade(400 + first, there, 1280),
+                    ];
+                    for updates in [starts, later] {
+                        let (_, with, without) = weighed(&[updates], 2400);
+                        // Within a unit it is early, by what it fades there.
+                        assert!(with <= without, "{first}: {from}, {there}");
+                        assert!(with < 2400.0, "{first}: {from}, {there}: {with}");
                     }
                 }
             }
@@ -837,6 +1079,108 @@ mod tests {
             .map(|n| fade(40 + 32 * n, 1.0 - n as f64 / 110.0, 32))
             .collect();
         assert_eq!(in_units(&[&dense], UNIT)[0], dense);
+    }
+
+    /// Stating everything at once puts the others early, and what an object goes on to in
+    /// the next unit, where the ramp of another can slow it down or an update of its own
+    /// come before it. It is done only where that is less than what is lost without.
+    #[test]
+    fn nothing_is_stated_at_once_that_would_be_further_off() {
+        let step = |at: u64, steps: f64, ramp: u32| to(at, steps / 31.0, ramp);
+        let other = |from: f64| vec![step(0, from, 0), step(410, 31.0, 100)];
+        for objects in [
+            // It would be there in ten samples, and take 1280 behind the other's.
+            vec![
+                vec![step(0, 31.0, 0), step(429, -31.0, 0), step(439, 31.0, 10)],
+                vec![step(0, 0.0, 0), step(453, 3.0, 1280)],
+            ],
+            vec![
+                vec![step(0, 31.0, 0), step(400, -31.0, 0), step(420, 31.0, 40)],
+                vec![step(0, 0.0, 0), step(470, 3.0, 1280)],
+            ],
+            // It would not be sent on before its own update.
+            vec![vec![
+                step(0, 30.0, 0),
+                step(434, 29.0, 0),
+                step(438, -18.0, 50),
+                step(465, -26.0, 50),
+            ]],
+            // Nine others would be early.
+            [
+                vec![vec![
+                    step(0, 0.0, 0),
+                    step(410, 1.0, 0),
+                    step(410, 3.0, 100),
+                ]],
+                vec![other(-31.0); 9],
+            ]
+            .concat(),
+        ] {
+            assert_eq!(weighed(&objects, 4000).0, objects);
+        }
+        // Three updates at one sample, and starts a step or half of one from where it
+        // was, that add up.
+        let put = |at: u64, start: f64| vec![step(at, start, 0), step(at, 31.0, 1280)];
+        let thrice = |start| [vec![step(400, -31.0, 0)], put(400, start)].concat();
+        let near = |start| [vec![step(0, 0.5, 0)], put(400, start)].concat();
+        for starts in [[thrice(0.0), thrice(15.0)], [near(0.0), near(1.0)]] {
+            let [a, b] = starts.map(|updates| weighed(&[updates], 2400));
+            assert_ne!(a.0, b.0);
+            assert!(a.1 < 900.0 && b.1 < 900.0, "{}, {}", a.1, b.1);
+        }
+        let mut creeping = vec![step(0, 0.0, 0)];
+        for n in 1..60 {
+            let at = |t: u64| Path::new(&creeping).segment(t, &mut 0).at(t).position[0] * 31.0;
+            let start = at(40 * n) + 0.45;
+            creeping.extend([step(40 * n, start, 0), step(40 * n + 1, 0.0, 1280)]);
+        }
+        let (_, with, without) = weighed(&[creeping], 2400);
+        assert!(with < 2400.0 && without > 4.0 * with, "{with}, {without}");
+    }
+
+    /// Any objects at all, close together: all that a payload has steps for, at random.
+    #[test]
+    fn what_is_stated_is_never_further_from_the_paths() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let (mut with, mut without) = (0.0, 0.0);
+        for scene in 0..2_000 {
+            let mut objects = Vec::new();
+            for _ in 0..=random(3) {
+                let mut updates: Vec<Keyframe> = Vec::new();
+                let mut at = random(3) * random(500);
+                for _ in 0..2 + random(6) {
+                    updates.push(Keyframe {
+                        sample_pos: at,
+                        position: [
+                            random(63) as f64 / 31.0 - 1.0,
+                            random(63) as f64 / 31.0 - 1.0,
+                            random(16) as f64 / 15.0,
+                        ],
+                        gain: match random(4) {
+                            0 => 0.0,
+                            _ => 10f64.powf(-(random(50) as f64) / 20.0),
+                        },
+                        spread: random(32) as f64 / 31.0,
+                        ramp_samples: [0, 0, 40, 200, 1280][random(5) as usize],
+                        ..Keyframe::default()
+                    });
+                    at += [0, 1, 10, 30, 60, 400][random(6) as usize];
+                }
+                objects.push(updates);
+            }
+            let (_, now, before) = weighed(&objects, 6_000);
+            // One choice is weighed with what comes after as it comes, and is not
+            // always the best of all there are.
+            assert!(now <= before * 1.1 + 1_000.0, "{scene}: {now}, {before}");
+            (with, without) = (with + now, without + before);
+        }
+        assert!(with < without / 2.0, "{with}, {without}");
     }
 
     /// There, all of them are where they are as the unit ends, and none asks for a

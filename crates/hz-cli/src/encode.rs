@@ -51,7 +51,7 @@ use hz_programme::fold::Placer;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
 use hz_programme::part::Redrawn;
-use hz_programme::path::{self, Gains};
+use hz_programme::path::{self, Gains, State};
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
@@ -582,12 +582,13 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         let overlaid = overlaying(&parts)?;
         // What a payload states: of a clustering no object, and of an overlay no
         // source that is only mixed.
+        let kept = overlaid.as_ref().map_or(parts.len(), |(kept, _)| *kept);
         let stated: Vec<usize> = match &overlaid {
             _ if config.cluster.is_some() => Vec::new(),
             Some((kept, slots)) => stated(*kept, slots),
             None => (0..parts.len()).collect(),
         };
-        in_units(&mut parts, &stated, source.sample_rate());
+        in_units(&mut parts, &stated, kept, source.sample_rate());
         (Precision::Standard, overlaid)
     };
     if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
@@ -1989,18 +1990,34 @@ fn unit_samples(sample_rate: u32) -> u64 {
 }
 
 /// The parts `stated` as the access units can state them together: see
-/// [`cadence::in_units`].
-fn in_units(parts: &mut [Part], stated: &[usize], sample_rate: u32) {
-    let updates = |&part: &usize| match &parts[part] {
-        Part::Object { keyframes, .. } => &keyframes[..],
-        _ => &[],
+/// [`cadence::in_units`]. Those from the `kept` first on are sources in spare elements,
+/// which ask for what is left of their ramps: see [`overlay_payload`].
+fn in_units(parts: &mut [Part], stated: &[usize], kept: usize, sample_rate: u32) {
+    let object = |&part: &usize| cadence::Object {
+        updates: match &parts[part] {
+            Part::Object { keyframes, .. } => keyframes,
+            _ => &[],
+        },
+        left: part >= kept,
     };
-    let updates: Vec<&[Keyframe]> = stated.iter().map(updates).collect();
-    let restated = cadence::in_units(&updates, unit_samples(sample_rate));
+    let objects: Vec<cadence::Object> = stated.iter().map(object).collect();
+    let restated = cadence::in_units(&objects, unit_samples(sample_rate), read_back);
     for (&part, restated) in stated.iter().zip(restated) {
         if let Part::Object { keyframes, .. } = &mut parts[part] {
             *keyframes = restated;
         }
+    }
+}
+
+/// What a decoder reads of an update.
+fn read_back(update: &Keyframe) -> State {
+    State {
+        position: Render::at(update.position, Precision::Standard).to_master(),
+        gain: stated_gain(update.gain),
+        spread: match size_of(update.spread) {
+            Size::Uniform(steps) => f64::from(steps) / 31.0,
+            _ => 0.0,
+        },
     }
 }
 
@@ -2106,29 +2123,12 @@ fn sample_offset_of<'a>(
     unit_start: u64,
     frame: usize,
 ) -> u32 {
-    // The unit at the highest rate the format carries is 160 samples.
-    let mut moved = [0u16; 160];
-    for (part, state) in states {
-        let Some(Part::Object { keyframes, .. }) = parts.get(part) else {
-            continue;
-        };
-        if keyframes.is_empty() || state.sample_pos < unit_start {
-            continue;
-        }
-        let offset = (state.sample_pos - unit_start) as usize;
-        if offset < frame.min(moved.len()) {
-            moved[offset] += 1;
-        }
-    }
-    let mut chosen = 0usize;
-    let mut most = 0u16;
-    for (offset, count) in moved.iter().enumerate().take(frame) {
-        if *count > most {
-            most = *count;
-            chosen = offset;
-        }
-    }
-    chosen as u32
+    let moved = states.into_iter().filter_map(|(part, state)| {
+        let has =
+            |part: &Part| matches!(part, Part::Object { keyframes, .. } if !keyframes.is_empty());
+        parts.get(part).is_some_and(has).then_some(state.sample_pos)
+    });
+    cadence::moment(moved, unit_start, frame as u64) as u32
 }
 
 /// One span of audio, mixed and ready, and what its block of metadata says.
@@ -2774,7 +2774,7 @@ fn overlay_payload(
     let slotted = overlaid.slots.iter().map(|index| {
         let (_, state) = &states[overlaid.elements + index];
         match at {
-            Some(at) => ramp_left(state, at),
+            Some(at) => cadence::ramp_left(state, at),
             None => state.ramp_samples,
         }
     });
@@ -2826,7 +2826,7 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
             if !still {
                 arrives = k
                     .sample_pos
-                    .saturating_add(u64::from(ramp_left(k, k.sample_pos)));
+                    .saturating_add(u64::from(cadence::ramp_left(k, k.sample_pos)));
             }
             before = Some(now);
             still
@@ -2839,13 +2839,6 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
             }
         }
     }
-}
-
-/// What is left at sample `at` of the ramp of an update, as a payload stated
-/// it: one that asked for more than a payload can say has arrived by then.
-fn ramp_left(state: &Keyframe, at: u64) -> u32 {
-    let gone = at.saturating_sub(state.sample_pos);
-    u64::from(state.ramp_samples.min(cadence::LONGEST)).saturating_sub(gone) as u32
 }
 
 /// The ramp of a payload whose elements ask for these.
