@@ -33,7 +33,7 @@ use hz_meta::oamd::{Block, Gain, Object, ObjectAudioMetadata, Precision, Ramp, R
 use hz_meta::programme::{Information, Loudness, Preprocessing, true_peak_code};
 use hz_programme::fold::{self, Folder, Member};
 use hz_programme::mix::{Headroom, Mixing};
-use hz_programme::path::{self, Path as Trajectory};
+use hz_programme::path::{self, Path as Trajectory, State};
 use hz_render::{Keyframe, Mode};
 use std::path::{Path, PathBuf};
 
@@ -60,7 +60,7 @@ pub enum Element {
         path: Trajectory,
         hint: usize,
         /// Its updates, the next one due and the last one in force: what
-        /// its size and rendering are, which do not ramp.
+        /// its rendering is, which does not ramp.
         keyframes: Vec<Keyframe>,
         next: usize,
         current: Keyframe,
@@ -90,14 +90,15 @@ impl Element {
         }
     }
 
-    /// Where it is, and how loud, at sample `t`.
-    fn state(&mut self, t: u64) -> ([f64; 3], f64) {
+    /// Where it is, how loud and how large, at sample `t`.
+    fn state(&mut self, t: u64) -> State {
         match self {
-            Self::Object { path, hint, .. } => {
-                let state = path.segment(t, hint).at(t);
-                (state.position, state.gain)
-            }
-            Self::Bed { position, .. } => (*position, 1.0),
+            Self::Object { path, hint, .. } => path.segment(t, hint).at(t),
+            Self::Bed { position, .. } => State {
+                position: *position,
+                gain: 1.0,
+                spread: 0.0,
+            },
         }
     }
 
@@ -105,7 +106,9 @@ impl Element {
     /// size, and whether it snaps, which zones confine it, how it follows
     /// the screen and whether its height counts.
     fn render(&mut self, t: u64, precision: Precision) -> Render {
-        let (position, _) = self.state(t);
+        let State {
+            position, spread, ..
+        } = self.state(t);
         match self {
             Self::Object {
                 keyframes,
@@ -115,7 +118,7 @@ impl Element {
             } => {
                 path::advance(keyframes, next, current, t);
                 Render {
-                    size: crate::encode::size_of(current.spread),
+                    size: crate::encode::size_of(spread),
                     ..rendered(position, current.mode, precision)
                 }
             }
@@ -744,7 +747,7 @@ impl Direct {
             let channel = element.channel();
             for n in 0..FRAME_SAMPLES {
                 signal[DELAY + n] = if n < got {
-                    let (_, gain) = element.state(at + n as u64);
+                    let gain = element.state(at + n as u64).gain;
                     (f64::from(input[n * stride + channel]) * gain) as f32
                 } else {
                     0.0

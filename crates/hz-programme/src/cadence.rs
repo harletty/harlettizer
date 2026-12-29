@@ -59,10 +59,8 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
             let state = arriving(segments, to);
             out.push(Keyframe {
                 sample_pos: at,
-                position: state.position,
-                gain: state.gain,
                 ramp_samples: (to - at) as u32,
-                ..*keyframe
+                ..state.update(keyframe)
             });
             at = to;
         }
@@ -110,10 +108,8 @@ pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
             let state = arriving(path.segments(), stops);
             out.push(Keyframe {
                 sample_pos: stops,
-                position: state.position,
-                gain: state.gain,
                 ramp_samples: 0,
-                ..*keyframe
+                ..state.update(keyframe)
             });
         }
     }
@@ -266,15 +262,13 @@ impl Restated {
         let state = arriving(self.path.segments(), ends);
         self.out.push(Keyframe {
             sample_pos: self.out.last().map_or(put, |k| put.max(k.sample_pos)),
-            position: state.position,
-            gain: state.gain,
             ramp_samples: 0,
-            ..last
+            ..state.update(&last)
         });
         let own = self.updates.get(self.next);
         let goes_on = begun
             && arrives(&last) > ends
-            && state != target(&last)
+            && state != State::of(&last)
             && own.is_none_or(|k| k.sample_pos > ends);
         if goes_on {
             self.out.push(Keyframe {
@@ -308,12 +302,12 @@ fn loses(
     }
     let from = at(segments, t);
     let Some(went) = went else {
-        return apart(&target(last), &from) > ROUNDED;
+        return apart(&State::of(last), &from) > ROUNDED;
     };
     let gone = t.saturating_sub(went.sample_pos) as f64;
     let along = (gone / f64::from(went.ramp_samples.max(1))).min(1.0);
     let start = at(segments, went.sample_pos);
-    let missed = apart(&start.lerp(target(went), along), &from);
+    let missed = apart(&start.lerp(State::of(went), along), &from);
     let gets = arriving(segments, ends);
     let early = apart(&at(segments, put.sample_pos), &gets).max(apart(&from, &gets));
     missed > ROUNDED && missed * (arrives(last) - t) as f64 > early * (ends - put.sample_pos) as f64
@@ -322,8 +316,9 @@ fn loses(
 /// What a payload rounds by, in its steps.
 const ROUNDED: f64 = 0.5;
 
-/// The steps of the places a payload states, from the middle to a wall.
-const PLACES: f64 = 31.0;
+/// The steps of the places a payload states, on each axis: from the middle to a wall,
+/// and from the floor to the ceiling.
+const PLACES: [f64; 3] = [31.0, 31.0, 15.0];
 
 /// A gain in decibels, as far as a payload states them, which it does in whole ones.
 /// `None` is silence, which it states as such.
@@ -332,6 +327,14 @@ pub fn decibels(gain: f64) -> Option<f64> {
         return None;
     }
     Some((20.0 * gain.log10()).clamp(QUIETEST, 15.0))
+}
+
+/// A size in the steps a payload states it in, which are whole ones, or a point.
+pub fn sizes(spread: f64) -> f64 {
+    if spread <= 0.0 {
+        return 0.0;
+    }
+    (spread * 31.0).clamp(1.0, 31.0)
 }
 
 /// The quietest gain a payload states, in decibels. Silence is a step below it.
@@ -343,25 +346,22 @@ fn arrives(keyframe: &Keyframe) -> u64 {
     keyframe.sample_pos.saturating_add(ramp)
 }
 
-fn target(keyframe: &Keyframe) -> State {
-    State {
-        position: keyframe.position,
-        gain: keyframe.gain,
-    }
-}
-
 /// Where a path goes on from at `t`: at an update, what it is after it.
 fn at(segments: &[Segment], t: u64) -> State {
     segments[segments.partition_point(|s| s.end <= t)].at(t)
 }
 
 /// How far two states are apart, in the steps a payload states them in: along the
-/// axis they are furthest on, or in gain.
+/// axis they are furthest on, in gain, or in size.
 fn apart(a: &State, b: &State) -> f64 {
-    let places = a.position.iter().zip(&b.position);
-    let off = places.map(|(a, b)| (a - b).abs() * PLACES);
-    let level = |state: &State| decibels(state.gain).unwrap_or(QUIETEST - 1.0);
-    off.fold((level(a) - level(b)).abs(), f64::max)
+    let steps = |state: &State| {
+        let [x, y, z] = std::array::from_fn(|axis| state.position[axis] * PLACES[axis]);
+        let level = decibels(state.gain).unwrap_or(QUIETEST - 1.0);
+        [x, y, z, level, sizes(state.spread)]
+    };
+    let (a, b) = (steps(a), steps(b));
+    let off = a.iter().zip(&b).map(|(a, b)| (a - b).abs());
+    off.fold(0.0, f64::max)
 }
 
 /// The longest ramp a payload of object metadata states outright.
@@ -441,10 +441,8 @@ fn divided(
             let state = arriving(segments, to);
             out.push(Keyframe {
                 sample_pos: at,
-                position: state.position,
-                gain: state.gain,
                 ramp_samples: (to - at) as u32,
-                ..*keyframe
+                ..state.update(keyframe)
             });
         }
     }
@@ -580,12 +578,10 @@ fn restate(
             index,
             Keyframe {
                 sample_pos: moment.at,
-                position: state.position,
-                gain: state.gain,
                 // While anything moves the next moment is within a span and
                 // a unit; further off, nothing does.
                 ramp_samples: if ramp > span + unit { 0 } else { ramp as u32 },
-                ..keyframes[force]
+                ..state.update(&keyframes[force])
             },
         );
     }
@@ -618,7 +614,16 @@ fn moments(
         let segments = path.segments();
         let heard = segments.partition_point(|s| s.start < end);
         for (index, segment) in segments[..heard].iter().enumerate() {
-            let jumps = index > 0 && segments[index - 1].to != segment.from;
+            // A size that changes at once does so by an update of its own, below, but
+            // for one that goes on from there in the same unit.
+            let ends = unit_end(segment.start, unit);
+            let mut within = segments[index..].iter().take_while(|s| s.start < ends);
+            let grows = within.any(|s| s.from.spread != s.to.spread);
+            let jumps = index > 0 && {
+                let (before, after) = (segments[index - 1].to, segment.from);
+                let put = |state: State| (state.position, state.gain);
+                put(before) != put(after) || grows && before.spread != after.spread
+            };
             let moves = segment.end != u64::MAX && segment.from != segment.to;
             // Over within the unit it starts in: a payload has no time to
             // say it moves.

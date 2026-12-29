@@ -409,19 +409,41 @@ fn a_slide_starts_where_it_is_said_to() {
             harlettizer(args, &file, &[Path::new("--out"), &out]);
             fs::read(out).unwrap()
         };
-        // A place, and a gain: a fade from hardly heard to silence, 12 dB apart.
-        let places = ([(0.0, 1.0), (0.25, 1.0)], (1.0, 1.0));
-        let gains = ([(0.25, 0.004), (0.25, 0.015)], (0.25, 0.0));
+        // Where it is from side to side and how high, how loud and how large. The fade
+        // is from hardly heard to silence, 12 dB apart; the others start a step apart.
+        let state = [0.25, 0.0, 1.0, 0.0];
+        let from = |value: usize, starts: [f64; 2], there: f64| {
+            let with = |to: f64| {
+                let mut state = state;
+                state[value] = to;
+                state
+            };
+            (starts.map(with), with(there))
+        };
+        let values = [
+            from(0, [0.0, 0.25], 1.0),
+            from(1, [2.0 / 15.0, 3.0 / 15.0], 1.0),
+            from(2, [0.004, 0.015], 0.0),
+            from(3, [2.0 / 31.0, 3.0 / 31.0], 1.0),
+        ];
         let moments = [(0, 0), (0, 20), (4000, 0), (4000, 20)];
         for ((at, first), (starts, there)) in moments
             .into_iter()
-            .flat_map(|moment| [(moment, places), (moment, gains)])
+            .flat_map(|moment| values.map(|value| (moment, value)))
         {
             let (from, end) = (at + first, at + 1280);
-            let said = |at: u64, length: u64, (x, gain): (f64, f64)| block(at, length, x, gain);
+            let said = |at: u64, length: u64, [x, z, gain, width]: [f64; 4]| {
+                let mut block = block(at, length, x, gain);
+                block.width = Some(width);
+                match &mut block.position {
+                    Some(Position::Cartesian { z: height, .. }) => *height = z,
+                    _ => unreachable!("placed in a room"),
+                }
+                block
+            };
             let mut streams = Vec::new();
             for start in starts {
-                let slide = |start: (f64, f64)| {
+                let slide = |start: [f64; 4]| {
                     let mut blocks = vec![
                         jump(said(at, first, start), 0),
                         said(from, end - from, there),
@@ -434,8 +456,7 @@ fn a_slide_starts_where_it_is_said_to() {
                 };
                 let slides = written("slides.wav", slide(start));
                 let gone = (UNIT - first) as f64 / (end - from) as f64;
-                let along = |from: f64, to: f64| from + (to - from) * gone;
-                let got = (along(start.0, there.0), along(start.1, there.1));
+                let got = std::array::from_fn(|k| start[k] + (there[k] - start[k]) * gone);
                 let mut spelled = slide(got);
                 let step = spelled.len() - 2;
                 spelled[step - 1] = jump(said(at, UNIT, got), 0);

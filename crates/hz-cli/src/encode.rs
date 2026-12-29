@@ -3227,10 +3227,10 @@ fn gain_of(linear: f64) -> Gain {
 
 /// Object size, which the master carries as a width from 0 to 1.
 pub(crate) fn size_of(spread: f64) -> Size {
-    if spread <= 0.0 {
-        return Size::Point;
+    match cadence::sizes(spread) {
+        0.0 => Size::Point,
+        steps => Size::Uniform(steps.round() as u8),
     }
-    Size::Uniform((spread * 31.0).round().clamp(1.0, 31.0) as u8)
 }
 
 /// How long this block takes to arrive.

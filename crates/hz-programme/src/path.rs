@@ -9,18 +9,41 @@
 
 use hz_render::Keyframe;
 
-/// Where an object is and how loud, at one moment.
+/// Where an object is, how loud and how large, at one moment: what an update gives it
+/// time to reach. How it is rendered beyond that ([`hz_render::Mode`]) has nothing
+/// between two values, and changes as an update says so.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct State {
     pub position: [f64; 3],
     pub gain: f64,
+    pub spread: f64,
 }
 
 impl State {
+    /// What an update asks for.
+    pub fn of(keyframe: &Keyframe) -> State {
+        State {
+            position: keyframe.position,
+            gain: keyframe.gain,
+            spread: keyframe.spread,
+        }
+    }
+
+    /// An update that asks for this, and is `like` another in everything else.
+    pub fn update(self, like: &Keyframe) -> Keyframe {
+        Keyframe {
+            position: self.position,
+            gain: self.gain,
+            spread: self.spread,
+            ..*like
+        }
+    }
+
     pub fn lerp(self, to: State, a: f64) -> State {
         State {
             position: [0, 1, 2].map(|i| self.position[i] + (to.position[i] - self.position[i]) * a),
             gain: self.gain + (to.gain - self.gain) * a,
+            spread: self.spread + (to.spread - self.spread) * a,
         }
     }
 }
@@ -70,11 +93,7 @@ impl Path {
     pub fn new(keyframes: &[Keyframe]) -> Self {
         let mut keyframes = keyframes.to_vec();
         keyframes.sort_by_key(|k| k.sample_pos);
-        let first = start(&keyframes);
-        let mut from = State {
-            position: first.position,
-            gain: first.gain,
-        };
+        let mut from = State::of(&start(&keyframes));
         let mut to = from;
         let (mut ramp_start, mut ramp_end) = (0u64, 0u64);
         let mut last = 0u64;
@@ -120,10 +139,7 @@ impl Path {
             let t = keyframe.sample_pos;
             close(&mut segments, from, to, ramp_start, ramp_end, last, t);
             let now = value(from, to, ramp_start, ramp_end, t);
-            let target = State {
-                position: keyframe.position,
-                gain: keyframe.gain,
-            };
+            let target = State::of(keyframe);
             from = if keyframe.ramp_samples == 0 {
                 target
             } else {

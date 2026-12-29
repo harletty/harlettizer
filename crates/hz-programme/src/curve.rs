@@ -973,9 +973,8 @@ fn restate(
                         .filter(|p| p.start() < to)
                         .map_or(state.position[axis], |p| p.value(to))
                 }),
-                gain: state.gain,
                 ramp_samples: (to - at) as u32,
-                ..keyframes[force.saturating_sub(1)]
+                ..state.update(&keyframes[force.saturating_sub(1)])
             });
         }
         next = keyframes.partition_point(|k| k.sample_pos < end).max(next);
