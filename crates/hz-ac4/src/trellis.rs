@@ -1308,8 +1308,8 @@ mod tests {
         most: f64,
         /// Frames where rows were tried with some in time and with none.
         both: usize,
-        /// What is heard of the error in each frame.
-        errors: Vec<f64>,
+        /// What is heard of the error in each frame of the last scene.
+        errors: [f64; 8],
     }
 
     /// Go through frames whose gains stay, shrink, change sign, fall to nothing,
@@ -1441,7 +1441,7 @@ mod tests {
                 let (found, none) = (error(&chosen), error(&silent));
                 let at = format!("seed {seed}, frame {frame}: {found}");
                 assert!(found <= none, "{at} for {none} of silence");
-                subsets.errors.push(found);
+                subsets.errors[frame] = found;
                 if let Some(before) = before {
                     let mut whole = before.clone();
                     for (rows, object) in whole.objects.iter_mut().zip(&trellis.objects) {
