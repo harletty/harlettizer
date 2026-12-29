@@ -1,8 +1,9 @@
 //! AC-4 encoding with advanced joint object coding (A-JOC).
 //!
 //! **Under construction**, piece by piece: PLAN.md phase 6. What there is writes
-//! whole streams, at a constant or a mean rate, of a coded downmix and of objects
-//! that are each one of its signals ([`encoder::Encoder`]).
+//! whole streams, at a constant or a mean rate: a coded downmix, and objects that are
+//! each one of its signals ([`encoder::Encoder`]) or are rebuilt from fewer by fitted
+//! gains ([`Parametric`]).
 //!
 //! # Scope
 //!
@@ -28,8 +29,6 @@
 //!   a stream whose terms do not allow it.
 
 #![deny(unsafe_code)]
-// Until the encoder that fits matrices is here, and calls the rest.
-#![allow(dead_code)]
 
 mod above;
 pub mod ajoc;
@@ -54,6 +53,7 @@ mod masking;
 mod mdct;
 mod near;
 pub mod oamd;
+mod parametric;
 pub mod presentation;
 pub mod qmf;
 mod qmf_tables;
@@ -77,6 +77,7 @@ mod wide;
 pub use downmix::Signals;
 pub use fitter::Fitter;
 pub use mdct::DELAY;
+pub use parametric::Parametric;
 pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
 
 /// 18 dB over full scale: what a sample is held to.
