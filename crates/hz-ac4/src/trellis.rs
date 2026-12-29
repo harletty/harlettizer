@@ -667,16 +667,18 @@ impl Trellis {
                     }
                     let now = object.rounded(index, quantiser);
                     let known = before.map(|before| before.values(index));
-                    for (known, left) in [None, known]
+                    for (in_time, left) in [None, known]
                         .into_iter()
                         .zip(left)
                         .take(1 + usize::from(known.is_some()))
                     {
                         let left = left.saturating_sub(flags);
-                        let found = row.within(&now, steps, known, left, &mut self.paths);
+                        let found = row.within(&now, steps, in_time, left, &mut self.paths);
                         let Some(values) = found else { continue };
-                        let taken = steps.row_bits(known.as_ref(), &values) + flags;
-                        let each = -row.error(&values) / taken as f64;
+                        // As the frame is then written, whichever way it was found.
+                        let taken = steps.taken(known.as_ref(), &values);
+                        let taken = bits.with(Taken::default(), taken).least() + flags;
+                        let each = -row.error(&values) / (taken - bits.least()) as f64;
                         if each > value {
                             (value, best) = (each, Some((o, index, quantiser, values)));
                         }
@@ -1306,6 +1308,8 @@ mod tests {
         most: f64,
         /// Frames where rows were tried with some in time and with none.
         both: usize,
+        /// What is heard of the error in each frame.
+        errors: Vec<f64>,
     }
 
     /// Go through frames whose gains stay, shrink, change sign, fall to nothing,
@@ -1437,6 +1441,7 @@ mod tests {
                 let (found, none) = (error(&chosen), error(&silent));
                 let at = format!("seed {seed}, frame {frame}: {found}");
                 assert!(found <= none, "{at} for {none} of silence");
+                subsets.errors.push(found);
                 if let Some(before) = before {
                     let mut whole = before.clone();
                     for (rows, object) in whole.objects.iter_mut().zip(&trellis.objects) {
@@ -1541,6 +1546,15 @@ mod tests {
         let mut subsets = Subsets::default();
         go_through(0..4000, false, 0, &mut subsets);
         assert!(subsets.both > 1000, "{subsets:?}");
+    }
+
+    /// The bits that are left go to the row that makes up for the most by what the frame
+    /// takes with it, also to say that a row is in time: another has an error of 1.02.
+    #[test]
+    fn the_last_bits_are_counted_as_they_are_written() {
+        let mut subsets = Subsets::default();
+        go_through(606..607, false, 0, &mut subsets);
+        assert!(subsets.errors[1] < 0.97, "{:?}", subsets.errors);
     }
 
     /// Nor with rows of decorrelators beside those of signals.
