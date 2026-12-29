@@ -211,14 +211,19 @@ impl Subbands {
 
     /// Sum what the gains of the oldest frame are heard in: from its point on, in
     /// two halves, and in the next, where they give way.
+    ///
+    /// # Panics
+    /// If they are not all there by the end of the frame: this encoder writes no such
+    /// point, and those of the next frame would start from others.
     pub fn hear(&mut self, point: Point) -> &Heard {
         let Heard {
             parts,
             reached,
             bare,
         } = &mut self.heard;
+        assert!(point.start + point.length <= SLOTS, "{point:?}");
         parts.iter_mut().for_each(Covariances::clear);
-        let from = (point.start + 1).min(SLOTS - 1);
+        let from = point.start + 1;
         let half = from + (SLOTS - from) / 2;
         let part_of = |slot: usize| match slot {
             slot if slot < from => None,
@@ -350,7 +355,7 @@ mod tests {
             subbands.covariances.push_back(sums);
             subbands.steady.push_back([[0.0; BANDS]; MAX_OBJECTS]);
         }
-        for (start, length) in [(0, 32), (10, 8), (20, 64)] {
+        for (start, length) in [(0, 32), (10, 8), (20, 12), (31, 1)] {
             let point = Point { start, length };
             let from = start + 1;
             let half = from + (SLOTS - from) / 2;
@@ -366,7 +371,7 @@ mod tests {
                 // Band 0 is a subband of 64 parts of an energy of 64.
                 let found = parts[n].energy(0, 0);
                 assert!((found - wanted).abs() < 1e-9, "{n}: {found}, {wanted}");
-                let count = range.len() as f64;
+                let count = range.len().max(1) as f64;
                 let way = |slot: usize| ((slot - start) as f64 / length as f64).min(1.0);
                 let wanted = match n {
                     2 => 1.0,
@@ -520,7 +525,7 @@ mod tests {
         const FRAMES: usize = 6;
         const BAND: usize = 6;
         // The first slot of each part. The last slot is heard whatever the point is.
-        let points = [(4, 8, [5, 18]), (31, 1, [31, 31]), (0, 32, [1, 16])];
+        let points = [(4, 8, [5, 18]), (31, 1, [32, 32]), (0, 32, [1, 16])];
         for scale in [1.0, 1e-4] {
             let mut source = Noise::new(4);
             // Loud at the end of each frame, and quiet from there on.

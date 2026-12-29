@@ -276,6 +276,7 @@ impl Filling {
         for band in 0..BANDS {
             self.band.set(band, heard, held, matrices, weights);
             self.band.search();
+            self.band.take_back();
             let Wanted { best, worth } = &mut self.wanted;
             for d in 0..self.band.decorrelators {
                 let index = d * BANDS + band;
@@ -590,26 +591,43 @@ impl Band {
         }
     }
 
+    /// Take back the gains that others have made worse than none since they were found,
+    /// until there is none: without one, the others are worth something else.
+    fn take_back(&mut self) {
+        let mut same = false;
+        while !same {
+            same = true;
+            for d in 0..self.decorrelators {
+                self.take(d);
+                for at in 0..self.objects.len() {
+                    let gain = self.objects[at].gains[d];
+                    if gain == 0.0 {
+                        continue;
+                    }
+                    self.around(at, d);
+                    if self.with(at, d, 0.0) <= self.with(at, d, gain) {
+                        self.put(at, d, 0.0);
+                        same = false;
+                    }
+                }
+            }
+        }
+    }
+
     /// What each gain of a decorrelator is worth: by what the error is without it,
     /// or with [`UNWANTED`] where there is none.
     fn worth(&mut self, d: usize, mut give: impl FnMut(&Object, f64)) {
         self.take(d);
         for at in 0..self.objects.len() {
             self.around(at, d);
-            let mut gain = self.objects[at].gains[d];
-            let without = self.with(at, d, 0.0);
-            let mut worth = (without - self.with(at, d, gain)) / (gain * gain);
-            // Not one that others have made worse than none since it was found.
-            if gain == 0.0 || worth <= 0.0 {
-                if gain != 0.0 {
-                    gain = 0.0;
-                    self.put(at, d, gain);
-                    self.around(at, d);
-                }
-                let none = self.with(at, d, gain);
+            let gain = self.objects[at].gains[d];
+            let none = self.with(at, d, 0.0);
+            let worth = if gain == 0.0 {
                 let costs = UNWANTED.map(|by| (self.with(at, d, by) - none) / (by * by));
-                worth = costs.into_iter().fold(0.0, f64::max);
-            }
+                costs.into_iter().fold(0.0, f64::max)
+            } else {
+                (none - self.with(at, d, gain)) / (gain * gain)
+            };
             give(&self.objects[at], worth);
         }
     }
@@ -923,26 +941,31 @@ mod tests {
     #[test]
     fn an_unwanted_gain_costs_no_more_than_its_price() {
         let mut source = Noise::new(12);
-        let mut held_to = 0;
+        let (mut held_to, mut taken_back) = (0, 0);
         for _ in 0..50 {
             let mut band = band(&mut source);
             band.search();
             // The object that nothing is found for.
             band.objects[3].gains = [0.0; MAX_DECORRELATORS];
+            let found: Vec<Wet> = band.objects.iter().map(|object| object.gains).collect();
+            band.take_back();
+            let gains: Vec<Wet> = band.objects.iter().map(|object| object.gains).collect();
+            taken_back += usize::from(gains != found);
             for d in 0..3 {
-                let gains: Vec<Wet> = band.objects.iter().map(|object| object.gains).collect();
                 let mut prices = Vec::new();
                 band.worth(d, |object, price| prices.push((object.gains[d], price)));
-                // Not where a gain was taken back on the way: the prices are of others.
-                if band.objects.iter().map(|object| object.gains).ne(gains) {
-                    continue;
-                }
                 for (at, &(gain, price)) in prices.iter().enumerate() {
+                    let error = band.error();
                     if gain != 0.0 {
                         assert!(price > 0.0, "{gain} is worse than none");
+                        band.objects[at].gains[d] = 0.0;
+                        let lost = (band.error() - error) / (gain * gain);
+                        band.objects[at].gains[d] = gain;
+                        let near = 1e-9 * (1.0 + error) / (gain * gain).min(1.0);
+                        assert!((lost - price).abs() < near, "{lost}, {price}");
                         continue;
                     }
-                    let none = band.error();
+                    let none = error;
                     for by in [-1.5, -0.5, 0.5, 1.5] {
                         band.objects[at].gains[d] = by;
                         let cost = (band.error() - none) / (by * by);
@@ -953,7 +976,7 @@ mod tests {
                 }
             }
         }
-        assert!(held_to > 100, "{held_to}");
+        assert!(held_to > 100 && taken_back > 0, "{held_to}, {taken_back}");
     }
 
     /// No step of one gain makes it any better, as far as the rounds go.
@@ -1272,6 +1295,37 @@ mod tests {
             "{filled:?} {largest}"
         );
         assert!(filled[2] > 5 && filled[3] == 0, "{filled:?}");
+    }
+
+    /// Also where the search leaves a gain that is worse than none, as it does in the
+    /// scenes of the last four seeds.
+    #[test]
+    fn what_is_wanted_is_all_worth_its_price() {
+        for n in (0..20).chain([1053, 1754, 1941, 2368]) {
+            let scene = Scene::any(&mut Noise::new(n));
+            let mut filling = Filling::new(OBJECTS, WET);
+            let wanted = filling.wanted(&scene.heard(), &scene.held, &scene.new, &scene.weights());
+            let of = |all: &[Vec<f64>]| -> Gains {
+                std::array::from_fn(|o| std::array::from_fn(|d| all[o][d * BANDS + BAND]))
+            };
+            let (best, worth) = (of(&wanted.best), of(&wanted.worth));
+            let least = scene.error(&best);
+            for (o, d) in (0..OBJECTS * WET).map(|n| (n / WET, n % WET)) {
+                let gain = best[o][d];
+                if gain != 0.0 {
+                    let mut gains = best;
+                    gains[o][d] = 0.0;
+                    let price = (scene.error(&gains) - least) / (gain * gain);
+                    let near = 1e-9 * (1.0 + least / (gain * gain) + price.abs());
+                    let found = worth[o][d];
+                    assert!(found > 0.0, "{n} {o} {d}: {gain} is worse than none");
+                    assert!(
+                        (found - price).abs() < near,
+                        "{n} {o} {d}: {found}, {price}"
+                    );
+                }
+            }
+        }
     }
 
     /// Where both signs are heard alike, a gain has the one it had.
