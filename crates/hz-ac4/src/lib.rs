@@ -35,6 +35,7 @@ mod asf_tables;
 pub mod aspx;
 mod aspx_tables;
 mod channels;
+mod downmix;
 pub mod dsi;
 pub mod extender;
 pub mod extension;
@@ -51,6 +52,7 @@ mod qmf_tables;
 mod reserve;
 mod scratch;
 mod shape;
+mod switching;
 mod tables;
 mod temporal;
 #[cfg(test)]
@@ -59,6 +61,7 @@ mod threads;
 pub mod toc;
 mod wide;
 
+pub use downmix::Signals;
 pub use mdct::DELAY;
 pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
 
