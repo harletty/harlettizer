@@ -55,6 +55,7 @@ pub mod presentation;
 pub mod qmf;
 mod qmf_tables;
 mod reserve;
+mod row;
 mod scratch;
 mod shape;
 mod subbands;
