@@ -30,6 +30,7 @@
 // Until the encoder that calls all of it is here.
 #![allow(dead_code)]
 
+mod above;
 pub mod ajoc;
 mod asf;
 mod asf_tables;
@@ -39,6 +40,7 @@ mod channels;
 mod decorrelate;
 mod downmix;
 pub mod dsi;
+mod estimate;
 pub mod extender;
 pub mod extension;
 pub mod frame;

@@ -68,3 +68,8 @@ rayon = "1"
 # title into an afternoon. Keep dependencies optimised even in dev.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Its tests fit whole scenes and try every choice there is: minutes unoptimised.
+# Overflows and debug assertions are still checked.
+[profile.dev.package.hz-ac4]
+opt-level = 2

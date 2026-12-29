@@ -149,20 +149,26 @@ impl Bank {
         }
     }
 
-    /// A sample past [`INPUT_LIMIT`] is taken as the limit, and one that is not a
-    /// number as 0, as the encoder takes them: what goes on in a subband is summed
-    /// from slot to slot, and would never be a number again.
+    /// Those of an object are first [`taken_as`] numbers. What a decoder makes is as it
+    /// is: it can go past the limit of what was coded.
     pub fn slot(&mut self, pcm: &[f32; SUBBANDS]) -> Slot {
         let past = self.past.go_on::<640>(SUBBANDS);
         for (past, &sample) in past.iter_mut().zip(pcm.iter().rev()) {
-            let sample = if sample.is_nan() { 0.0 } else { sample };
-            *past = sample.clamp(-INPUT_LIMIT, INPUT_LIMIT);
+            *past = sample;
         }
         wide!({
             let (re, im) = WAVES.analyse(past, &WINDOW);
             std::array::from_fn(|k| (re[k].into(), im[k].into()))
         })
     }
+}
+
+/// A sample past [`INPUT_LIMIT`] is taken as the limit, and one that is not a number as
+/// 0, as the encoder takes them: what goes on in a subband is summed from slot to slot,
+/// and would never be a number again.
+pub(crate) fn taken_as(sample: f32) -> f32 {
+    let sample = if sample.is_nan() { 0.0 } else { sample };
+    sample.clamp(-INPUT_LIMIT, INPUT_LIMIT)
 }
 
 impl Subbands {
@@ -482,7 +488,7 @@ mod tests {
                     if let Some((of, bad)) = bad.filter(|bad| slot == 40 && bad.0 == index) {
                         pcm[of + 7] = bad;
                     }
-                    slots.push(bank.slot(&pcm));
+                    slots.push(bank.slot(&pcm.map(taken_as)));
                 }
             }
             let mut subbands = Subbands::new(1, 1, None);
