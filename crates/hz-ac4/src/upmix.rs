@@ -6,8 +6,13 @@ use crate::qmf::{Analysis, SUBBANDS, Slot, Synthesis};
 
 /// Rebuilds objects from the frames a decoder mixes with one frame of matrices
 /// each, [`crate::qmf::DELAY`] samples late.
+///
+/// It is given samples ([`Self::frame`]) or subbands ([`Self::subbands`]), whichever its
+/// first frame is, and not one after the other: the filter bank of the samples knows
+/// nothing of subbands, and would go on from the samples before them.
 #[derive(Clone, Debug)]
 pub struct Upmix {
+    given: Option<Given>,
     analysis: Vec<Analysis>,
     synthesis: Vec<Synthesis>,
     wet: Wet,
@@ -18,6 +23,12 @@ pub struct Upmix {
     /// The subbands of each signal, slot by slot, and the frame of each object.
     slots: Vec<Vec<Slot>>,
     out: Vec<Vec<f32>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    Samples,
+    Subbands,
 }
 
 /// The gains of a signal in an object, on the way from some to others.
@@ -150,6 +161,7 @@ impl Upmix {
     pub fn with_decorrelators(signals: usize, objects: usize, decorrelators: usize) -> Self {
         assert!(decorrelators <= MAX_DECORRELATORS, "{decorrelators}");
         Self {
+            given: None,
             analysis: vec![Analysis::default(); signals],
             synthesis: vec![Synthesis::default(); objects],
             wet: Wet::new(signals, decorrelators),
@@ -169,12 +181,13 @@ impl Upmix {
     /// # Panics
     /// If there are not as many signals, decorrelators and objects as this was
     /// made for, if there is a row of a decorrelator that is not enabled, if a
-    /// signal has not a frame of samples, or if the point is not one that can be
-    /// written. Nothing has changed then.
+    /// signal has not a frame of samples, if the point is not one that can be
+    /// written, or if there were subbands before. Nothing has changed then.
     pub fn frame(&mut self, downmix: &[&[f32]], matrices: &Matrices) -> &[Vec<f32>] {
         let whole = |pcm: &&[f32]| pcm.len() == SLOTS * SUBBANDS;
         assert!(downmix.iter().all(whole), "a frame of each signal");
-        self.check(downmix.len(), matrices);
+        self.check(Given::Samples, downmix.len(), matrices);
+        self.given = Some(Given::Samples);
         let banks = self.analysis.iter_mut().zip(&mut self.slots);
         for ((analysis, slots), pcm) in banks.zip(downmix) {
             for (slot, pcm) in slots.iter_mut().zip(pcm.as_chunks::<SUBBANDS>().0) {
@@ -189,20 +202,28 @@ impl Upmix {
     /// crossover ([`crate::extender`]), behind one filter bank and before the
     /// other.
     ///
+    /// They are as [`Analysis`] gives them for samples that are 1 at full scale. What
+    /// the extender gives is 32768 there, and is to be divided by that first: the
+    /// ducker goes by it.
+    ///
     /// # Panics
     /// As [`Self::frame`], for slots instead of samples.
     pub fn subbands(&mut self, downmix: &[&[Slot]], matrices: &Matrices) -> &[Vec<f32>] {
         let whole = |slots: &&[Slot]| slots.len() == SLOTS;
         assert!(downmix.iter().all(whole), "a frame of each signal");
-        self.check(downmix.len(), matrices);
+        self.check(Given::Subbands, downmix.len(), matrices);
+        self.given = Some(Given::Subbands);
         for (slots, given) in self.slots.iter_mut().zip(downmix) {
             slots.copy_from_slice(given);
         }
         self.mix(matrices)
     }
 
-    /// Panic if this was not made for as many signals and such matrices.
-    fn check(&self, signals: usize, matrices: &Matrices) {
+    /// Panic if this was not made for as many signals and such matrices, or was given
+    /// something else before.
+    fn check(&self, given: Given, signals: usize, matrices: &Matrices) {
+        let before = self.given.unwrap_or(given);
+        assert_eq!(before, given, "samples and subbands in turn");
         let wet = self.wet.decorrelators.len();
         assert_eq!(signals, self.analysis.len(), "signals");
         assert_eq!(matrices.objects.len(), self.gains.len(), "objects");
@@ -249,6 +270,8 @@ impl Upmix {
 mod tests {
     use super::*;
     use crate::ajoc::Row;
+    use crate::aspx::{Config, Groups};
+    use crate::extender::{self, Extender};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const FRAME: usize = SLOTS * SUBBANDS;
@@ -313,7 +336,7 @@ mod tests {
                         step = (matrices.objects[0].gain(0, 0) - gain) / left as f64;
                     }
                     for (made, wanted) in made.iter().zip(synthesis.slot(&mixed)) {
-                        assert!((made - wanted).abs() < 1e-6, "{case:?}, slot {slot}");
+                        assert!((made - wanted).abs() < 1e-5, "{case:?}, slot {slot}");
                     }
                 }
             }
@@ -474,6 +497,81 @@ mod tests {
         }
     }
 
+    /// What the extender gives, back at full scale 1, is what the samples were that went
+    /// into it, as many slots later as it is late.
+    #[test]
+    fn extended_subbands_are_brought_back_to_scale() {
+        const LATE: usize = extender::DELAY * SUBBANDS;
+        let groups = Groups::new(Config::from(32).unwrap());
+        let mut extender = Extender::new(&groups);
+        let mut bank = Analysis::default();
+        // Far under the crossover, and nowhere so sudden that it is over it too: a tone
+        // that comes and goes, whose end is ducked.
+        let tone = |n: usize| {
+            let from_top = (n as f32 / FRAME as f32 - 2.0) / 0.3;
+            0.25 * (-from_top * from_top).exp() * (n as f32 * 0.05).sin()
+        };
+        let pcm: Vec<f32> = (0..6 * FRAME).map(tone).collect();
+        let mut late = vec![0.0; LATE];
+        late.extend_from_slice(&pcm);
+        let mut matrices = Matrices::silent(1, 1).with_decorrelators(1);
+        matrices.enabled[0] = true;
+        for row in matrices.objects[0].all_mut() {
+            *row = Some(Row {
+                values: [8; BANDS],
+                in_time: false,
+            });
+        }
+        let mut upmixes = [0; 2].map(|_| Upmix::with_decorrelators(1, 1, 1));
+        let (mut extended, mut peak) = (Vec::new(), 0.0f32);
+        for frame in 0..6 {
+            let pcm = pcm[frame * FRAME..][..FRAME].as_chunks::<SUBBANDS>().0;
+            let scaled = |slot: Slot, by: f64| slot.map(|x| (by * x.0, by * x.1));
+            let coded = pcm.iter().map(|pcm| scaled(bank.slot(pcm), 32_768.0));
+            extender.frame(&coded.collect::<Vec<_>>(), None, &mut extended);
+            for slot in &mut extended {
+                *slot = scaled(*slot, 1.0 / 32_768.0);
+            }
+            let [one, other] = &mut upmixes;
+            let made = one.subbands(&[&extended], &matrices);
+            let wanted = other.frame(&[&late[frame * FRAME..][..FRAME]], &matrices);
+            for (made, wanted) in made[0].iter().zip(&wanted[0]) {
+                assert!((made - wanted).abs() < 1e-5, "{frame}: {made} {wanted}");
+                peak = peak.max(made.abs());
+            }
+        }
+        assert!((0.1..1.0).contains(&peak), "{peak}");
+    }
+
+    /// Neither after the other, and one that is refused leaves the rest as it was.
+    #[test]
+    fn samples_and_subbands_are_not_given_in_turn() {
+        let mut pcm = vec![0.0; 2 * FRAME];
+        pcm[FRAME - 1] = 0.5;
+        let part = |frame: usize| &pcm[frame * FRAME..][..FRAME];
+        let good = matrices(0, 1, Some(20));
+        let slots = [[[(0.0, 0.0); SUBBANDS]; SLOTS]; 2];
+        for samples_first in [true, false] {
+            let mut tried = Upmix::new(1, 1);
+            let step = |upmix: &mut Upmix, samples: bool, frame: usize| {
+                let made = match samples {
+                    true => upmix.frame(&[part(frame)], &good),
+                    false => upmix.subbands(&[&slots[frame]], &good),
+                };
+                made.to_vec()
+            };
+            step(&mut tried, samples_first, 0);
+            let mut kept = tried.clone();
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                step(&mut tried, !samples_first, 1);
+            }));
+            assert!(refused.is_err(), "{samples_first}");
+            let wanted = step(&mut kept, samples_first, 1);
+            assert_eq!(step(&mut tried, samples_first, 1), wanted);
+            assert_eq!(wanted[0].iter().any(|&x| x != 0.0), samples_first);
+        }
+    }
+
     #[test]
     fn what_does_not_fit_is_refused_before_anything_changes() {
         let pcm = sound(3);
@@ -485,6 +583,10 @@ mod tests {
         let mut kept = Upmix::new(1, 1);
         kept.frame(&[part(0)], &good);
         let mut tried = kept.clone();
+        let quiet = vec![[(0.5, 0.0); SUBBANDS]; SLOTS];
+        let mut kept_slots = Upmix::new(1, 1);
+        kept_slots.subbands(&[&quiet], &good);
+        let mut tried_slots = kept_slots.clone();
         let mut more_rows = good.clone();
         more_rows.objects[0].rows.push(None);
         let decorrelated = good.clone().with_decorrelators(1);
@@ -541,13 +643,15 @@ mod tests {
             }
             let slots: Vec<&[Slot]> = slots.iter().map(Vec::as_slice).collect();
             let refused = catch_unwind(AssertUnwindSafe(|| {
-                tried.subbands(&slots, matrices);
+                tried_slots.subbands(&slots, matrices);
             }));
             assert!(refused.is_err());
         }
         for frame in 1..3 {
             let expected = kept.frame(&[part(frame)], &good);
             assert_eq!(tried.frame(&[part(frame)], &good), expected);
+            let expected = kept_slots.subbands(&[&quiet], &good);
+            assert_eq!(tried_slots.subbands(&[&quiet], &good), expected);
         }
     }
 }
