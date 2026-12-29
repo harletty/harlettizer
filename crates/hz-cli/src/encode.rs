@@ -588,15 +588,15 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             Some((kept, slots)) => stated(*kept, slots),
             None => (0..parts.len()).collect(),
         };
-        in_units(&mut parts, &stated, kept, source.sample_rate());
+        if config.overlaying.spare {
+            for part in &mut parts[kept..] {
+                drop_still_ramps(part, Precision::Standard);
+            }
+        }
+        let kept = overlaid.is_some().then_some(kept);
+        in_units(&mut parts, &stated, kept, &source);
         (Precision::Standard, overlaid)
     };
-    if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
-        let kept = parts.len().saturating_sub(sources);
-        for part in &mut parts[kept..] {
-            drop_still_ramps(part, precision);
-        }
-    }
     let parts = parts;
     let source_channels = source.channels();
     let lfe_channel = parts.iter().find_map(|part| match part {
@@ -1990,18 +1990,21 @@ fn unit_samples(sample_rate: u32) -> u64 {
 }
 
 /// The parts `stated` as the access units can state them together: see
-/// [`cadence::in_units`]. Those from the `kept` first on are sources in spare elements,
-/// which ask for what is left of their ramps: see [`overlay_payload`].
-fn in_units(parts: &mut [Part], stated: &[usize], kept: usize, sample_rate: u32) {
+/// [`cadence::in_units`]. Of an overlay, those from the `kept` first on are sources in
+/// spare elements, which ask for what is left of their ramps: see [`overlay_payload`].
+/// It writes no payload that says what the one before did, where an encode of the
+/// objects alone, which has none `kept`, writes one for every update.
+fn in_units(parts: &mut [Part], stated: &[usize], kept: Option<usize>, source: &Source) {
     let object = |&part: &usize| cadence::Object {
         updates: match &parts[part] {
             Part::Object { keyframes, .. } => keyframes,
             _ => &[],
         },
-        left: part >= kept,
+        left: kept.is_some_and(|kept| part >= kept),
     };
     let objects: Vec<cadence::Object> = stated.iter().map(object).collect();
-    let restated = cadence::in_units(&objects, unit_samples(sample_rate), read_back);
+    let (unit, end) = (unit_samples(source.sample_rate()), source.frames());
+    let restated = cadence::in_units(&objects, unit, end, kept.is_none(), read_back);
     for (&part, restated) in stated.iter().zip(restated) {
         if let Part::Object { keyframes, .. } = &mut parts[part] {
             *keyframes = restated;

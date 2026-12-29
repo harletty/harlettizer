@@ -473,6 +473,64 @@ fn a_slide_starts_where_it_is_said_to() {
     }
 }
 
+/// It is not lost either on the way back to where the object was, while another says
+/// again where it stands and has time for it.
+#[test]
+fn a_start_is_not_lost_to_what_stands_still() {
+    let dir = fixtures::scratch("slides", "still");
+    let master = fixtures::master_of_objects(&dir, SAMPLES, 10);
+    let converted = dir.join("converted.wav");
+    harlettizer(&["convert"], &master, &[&converted]);
+    let jump = |block: AudioBlockFormat, length: u64| AudioBlockFormat {
+        jump_position: Some(JumpPosition {
+            flag: true,
+            interpolation_length: (length > 0).then(|| Time::at_sample(length, 48_000)),
+        }),
+        ..block
+    };
+    let all = SAMPLES as u64;
+    let spare = [&["encode"][..], &OVERLAY, &["--overlay-spare"]].concat();
+    // After the LFE: two that are kept, and the last two, which are sources.
+    for (object, still, args) in [
+        (10, 9, &["encode"][..]),
+        (2, 3, &spare),
+        (2, 10, &spare),
+        (10, 2, &spare),
+        (10, 9, &spare),
+    ] {
+        for again in [4040, 4096, 4319] {
+            let written = |start: f64| {
+                let file = fixtures::bw64_with(
+                    &converted,
+                    "still.wav",
+                    |adm| {
+                        for format in &mut adm.channel_formats[1..] {
+                            format.blocks = vec![jump(block(0, all, 0.5, 1.0), 0)];
+                        }
+                        adm.channel_formats[still].blocks = vec![
+                            jump(block(0, again, 0.5, 1.0), 0),
+                            jump(block(again, all - again, 0.5, 1.0), 1536),
+                        ];
+                        adm.channel_formats[object].blocks = vec![
+                            jump(block(0, 4000, 1.0, 1.0), 0),
+                            jump(block(4000, 1, start, 1.0), 0),
+                            jump(block(4001, all - 4001, 1.0, 1.0), 512),
+                        ];
+                    },
+                    |_, _, sample| sample,
+                );
+                let out = dir.join("out");
+                harlettizer(args, &file, &[Path::new("--out"), &out]);
+                fs::read(out).unwrap()
+            };
+            assert!(
+                written(-1.0) != written(0.0),
+                "{args:?}: {object}, {still}, {again}"
+            );
+        }
+    }
+}
+
 /// The account of an overlay says how loud a source is at each sample of a block:
 /// the samples it was given, times that, are what was mixed.
 #[test]
