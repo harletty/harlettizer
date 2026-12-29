@@ -57,6 +57,8 @@ pub(crate) struct Trellis {
     room: Room,
     paths: Paths,
     works: Vec<Work>,
+    /// The decorrelators that a decoder has on.
+    on: [bool; MAX_DECORRELATORS],
     /// What the decorrelators are to fill in, if there are any.
     filling: Option<Filling>,
 }
@@ -105,6 +107,24 @@ struct Kept {
     found: bool,
     rows: Vec<Option<Row>>,
     cost: f64,
+}
+
+/// The bits of matrices where `on` are the decorrelators that a decoder has on. What was
+/// wanted of another can have come to no row: then it is not turned on, and takes none.
+fn bits(
+    matrices: &mut Matrices,
+    on: &[bool; MAX_DECORRELATORS],
+    before: Option<&Matrices>,
+) -> Taken {
+    let objects = &matrices.objects;
+    let unused = |d: usize| !on[d] && objects.iter().all(|rows| rows.wet[d].is_none());
+    let enabled = matrices.enabled.iter().enumerate();
+    let less = enabled.filter(|&(d, &on)| on && unused(d)).count() * objects.len();
+    let bits = matrices.code(before);
+    Taken {
+        alone: bits.alone - less,
+        mixed: bits.mixed - less,
+    }
 }
 
 impl Trellis {
@@ -156,6 +176,7 @@ impl Trellis {
             room,
             paths: Paths::new(),
             works: vec![work; objects],
+            on: [false; MAX_DECORRELATORS],
             filling: (decorrelators > 0).then(|| Filling::new(objects, decorrelators)),
             chosen: silent.clone(),
             fitting: silent.clone(),
@@ -204,7 +225,10 @@ impl Trellis {
         most: usize,
     ) -> usize {
         self.set(problem);
-        let held = heard.map(|(_, held)| held).or(before);
+        self.on.fill(false);
+        if let Some(held) = heard.map(|(_, held)| held).or(before) {
+            self.on[..held.enabled.len()].copy_from_slice(&held.enabled);
+        }
         for matrices in [
             &mut self.chosen,
             &mut self.fitting,
@@ -212,9 +236,8 @@ impl Trellis {
             &mut self.alone,
             &mut self.best,
         ] {
-            for (d, on) in matrices.enabled.iter_mut().enumerate() {
-                *on = held.is_some_and(|held| held.enabled[d]);
-            }
+            let count = matrices.enabled.len();
+            matrices.enabled.copy_from_slice(&self.on[..count]);
         }
         let filling = heard.and_then(|heard| Some((self.filling.take()?, heard)));
         let wanted = match filling {
@@ -230,8 +253,7 @@ impl Trellis {
             }
         };
         for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
-            let held = held.is_some_and(|held| held.enabled[d]);
-            *on = held || self.chosen.objects.iter().any(|o| o.wet[d].is_some());
+            *on = self.on[d] || self.chosen.objects.iter().any(|o| o.wet[d].is_some());
         }
         let bits = self.chosen.code(before).least();
         if wanted <= most { bits } else { wanted }
@@ -272,12 +294,9 @@ impl Trellis {
                 *weight = object.weight;
             }
         }
-        self.fill_in(None, held);
+        self.fill_in(None);
         let dry = self.at(before, LEAST_PRICE);
-        self.fill_in(
-            Some(filling.wanted(heard, held, &self.chosen, &weights)),
-            held,
-        );
+        self.fill_in(Some(filling.wanted(heard, held, &self.chosen, &weights)));
         let wanted = self.at(before, LEAST_PRICE);
         if wanted <= most {
             self.guard(before, most);
@@ -285,7 +304,7 @@ impl Trellis {
         }
         // By now no want is counted in the error of an object: it is that of the
         // signals alone, and what is made of the decorrelators comes to it.
-        self.fill_in(None, held);
+        self.fill_in(None);
         self.at(before, LEAST_PRICE);
         self.settle(before, most, dry);
         let first = self.error();
@@ -294,10 +313,10 @@ impl Trellis {
         let mut least = first + filling.error(heard, held, &self.chosen, &weights);
         let missing = filling.wanted(heard, held, &self.chosen, &weights);
         swap(&mut self.best, &mut self.chosen);
-        self.fill_in(Some(missing), held);
+        self.fill_in(Some(missing));
         let both = self.at(before, LEAST_PRICE);
         self.settle(before, most, both);
-        self.fill_in(None, held);
+        self.fill_in(None);
         let mut keep = |all: &mut Self| {
             let error = all.error() + filling.error(heard, held, &all.chosen, &weights);
             if error <= least {
@@ -371,12 +390,9 @@ impl Trellis {
     }
 
     /// Have the objects want this of the decorrelators, or nothing. Those of which
-    /// something is wanted are on, with those that are held so.
-    fn fill_in(&mut self, wanted: Option<&Wanted>, held: &Matrices) {
-        let mut enabled = [false; MAX_DECORRELATORS];
-        for (on, held) in enabled.iter_mut().zip(&held.enabled) {
-            *on = *held;
-        }
+    /// something is wanted are on, with those that a decoder has on.
+    fn fill_in(&mut self, wanted: Option<&Wanted>) {
+        let mut enabled = self.on;
         for (o, object) in self.objects.iter_mut().enumerate() {
             let wet = &mut object.wet;
             let Some(wanted) = wanted else {
@@ -418,6 +434,13 @@ impl Trellis {
                 over.quantiser = held.quantiser;
                 if object.sounds {
                     over.copy(held);
+                }
+                // Of a decorrelator that nothing is wanted of, no row makes up for anything.
+                let worth = object.wet.worth.chunks_exact(BANDS);
+                for (row, worth) in over.wet.iter_mut().zip(worth) {
+                    if worth.iter().all(|&worth| worth == 0.0) {
+                        *row = None;
+                    }
                 }
             }
         }
@@ -505,22 +528,22 @@ impl Trellis {
             });
         };
         choose(before, &mut self.chosen);
-        let bits = self.chosen.code(before);
+        let taken = bits(&mut self.chosen, &self.on, before);
         // One row in time has every other say that it is not, a bit each. Where
         // these gains take about as few bits with none, others are chosen for
         // that.
-        if before.is_some() && bits.alone <= bits.least() + self.chosen.rows().count() {
+        if before.is_some() && taken.alone <= taken.least() + self.chosen.rows().count() {
             choose(None, &mut self.alone);
             // Each by the bits it is written in, which can be fewer than it was chosen for.
-            let cost = self.error() + price * bits.least() as f64;
+            let cost = self.error() + price * taken.least() as f64;
             swap(&mut self.alone, &mut self.chosen);
-            let there = self.chosen.code(before).least();
+            let there = bits(&mut self.chosen, &self.on, before).least();
             if self.error() + price * there as f64 <= cost {
                 return there;
             }
             swap(&mut self.alone, &mut self.chosen);
         }
-        bits.least()
+        taken.least()
     }
 
     /// Take what there is room for of matrices that take too many bits: a row or
@@ -1351,6 +1374,7 @@ mod tests {
                 } else {
                     // What is wanted of them, whatever anybody has missed.
                     trellis.set(&problem);
+                    trellis.on.fill(true);
                     for object in &mut trellis.objects {
                         let Wet { worth, best, .. } = &mut object.wet;
                         for gain in best {
@@ -1523,6 +1547,63 @@ mod tests {
         }
     }
 
+    /// Held gains of the signals can be the best without those of a decorrelator, that
+    /// nothing is wanted of any more.
+    #[test]
+    fn what_was_held_of_decorrelators_is_not_kept_with_the_rest() {
+        let step = Quantiser::Fine.step();
+        let of = |value| {
+            Some(Row {
+                values: [value; BANDS],
+                in_time: false,
+            })
+        };
+        let mut before = Matrices::silent(1, 2).with_decorrelators(1);
+        before.enabled[0] = true;
+        before.objects[0].rows[0] = of(1);
+        before.objects[1].rows[0] = of(10);
+        let mut without = before.clone();
+        before.objects[0].wet[0] = of(5);
+        let mut own = vec![0.0; BANDS * BANDS];
+        own.iter_mut().step_by(BANDS + 1).for_each(|own| *own = 1.0);
+        let problem = Problem {
+            signals: 1,
+            point: Point::RAMP,
+            own: Square::of(BANDS, own),
+            best: vec![vec![0.5001 * step; BANDS], vec![10.0 * step; BANDS]],
+        };
+        let mut trellis = Trellis::new(1, 2, 1);
+        let bits = trellis.choose(&problem, None, Some(&before), 1000);
+        assert_eq!(bits, without.code(Some(&before)).least());
+        assert_eq!(trellis.chosen, without);
+    }
+
+    /// What is wanted of a decorrelator can come to no row. It is then not paid for, and
+    /// what there would be with room for any is the same in just enough.
+    #[test]
+    fn a_decorrelator_without_a_row_takes_no_bits() {
+        let silent = Matrices::silent(1, 2).with_decorrelators(2);
+        for seed in 0..60 {
+            let mut source = Noise::new(seed);
+            let mut noise = || -> Vec<f32> {
+                let samples = (0..4 * 2048).map(|_| (0.3 * source.next()) as f32);
+                samples.collect()
+            };
+            let objects = [noise(), noise()];
+            let both = objects[0].iter().zip(&objects[1]);
+            let sum: Vec<f32> = both.map(|(a, b)| a + b).collect();
+            let mut estimator = Estimator::new(1, 2, true, None);
+            estimator.push(&[&sum], &[], &objects.each_ref().map(|pcm| &pcm[..]));
+            let (problem, heard) = estimator.problem(&vec![vec![0.0; BANDS]; 2]);
+            let heard = heard.map(|heard| (heard, &silent));
+            let mut trellis = Trellis::new(1, 2, 2);
+            let wanted = trellis.choose(problem, heard, None, 10_000);
+            let ample = trellis.chosen.clone();
+            let again = trellis.choose(problem, heard, None, wanted);
+            assert_eq!((again, &trellis.chosen), (wanted, &ample), "{seed}");
+        }
+    }
+
     /// With what the decorrelators are to fill in, by the sums of sounds that start, stop
     /// and move: in the bits there are, and with no more error than without any.
     #[test]
@@ -1589,6 +1670,15 @@ mod tests {
                 let wanted = trellis.choose(problem, Some((heard, &held)), before, most);
                 let chosen = trellis.chosen.clone();
                 assert!(chosen.bits(before) <= most);
+                // Those there would be with room for any are the same in just enough.
+                let all = trellis.choose(problem, Some((heard, &held)), before, 10_000);
+                let ample = trellis.chosen.clone();
+                assert_eq!(ample.bits(before), all, "{seed} {frame}");
+                assert_eq!(wanted, all, "{seed} {frame}");
+                trellis.choose(problem, Some((heard, &held)), before, all);
+                assert_eq!(trellis.chosen, ample, "{seed} {frame}");
+                trellis.choose(problem, Some((heard, &held)), before, most);
+                assert_eq!(trellis.chosen, chosen);
                 assert_eq!(chosen.point, problem.point);
                 // Without what is heard nothing is left of what was, and what a decoder has
                 // on is paid for.
@@ -1617,7 +1707,7 @@ mod tests {
                     let weights: Vec<_> = trellis.objects.iter().map(|x| x.weight).collect();
                     let mut error = |trellis: &mut Trellis, matrices: &Matrices| {
                         trellis.chosen.clone_from(matrices);
-                        trellis.fill_in(None, &held);
+                        trellis.fill_in(None);
                         trellis.error() + filling.error(heard, &held, matrices, &weights)
                     };
                     let without = dry.chosen.clone();
