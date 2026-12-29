@@ -16,7 +16,9 @@ const LONGEST: usize = 7;
 /// Slots kept: that of the longest delay, and the one that goes in.
 const KEPT: usize = 12 + 1;
 
-/// What is left in a filter or a ducker after a silence, under which it is none.
+/// The energy under which there is none, in what goes in and in what a filter or a
+/// ducker has left of it. It would go on for ever, in numbers so small that some
+/// machines are slow to reckon with them.
 const NOTHING: f64 = 1e-60;
 
 /// Tables 199 to 201: `a[1]` on, of D0, D1 and D2 in each region.
@@ -63,6 +65,10 @@ impl Ducker {
         self.peak = (ALPHA * self.peak).max(energy);
         self.smooth += ALPHA_SMOOTH * (energy - self.smooth);
         self.difference += ALPHA_SMOOTH * (self.peak - energy - self.difference);
+        // As long as it is no louder and no quieter, there is less and less of it.
+        if self.difference.abs() < 1e-30 * self.smooth {
+            self.difference = 0.0;
+        }
         match GAMMA * self.difference > self.smooth {
             true => self.smooth / (GAMMA * (self.difference + EPSILON)),
             false => 1.0,
@@ -104,6 +110,13 @@ impl Decorrelator {
     /// Pseudocodes 111 to 114, for a time slot.
     pub fn slot(&mut self, input: &Slot) -> Slot {
         let mut out = NONE;
+        let input = &input.map(|x| {
+            if energy(&[x]) < NOTHING {
+                (0.0, 0.0)
+            } else {
+                x
+            }
+        });
         self.late[self.next] = *input;
         for (region, &(start, delay, length)) in REGIONS.iter().enumerate() {
             let end = REGIONS.get(region + 1).map_or(SUBBANDS, |next| next.0);
@@ -134,8 +147,7 @@ impl Decorrelator {
             for y in &mut out[range.clone()] {
                 *y = (gain * y.0, gain * y.1);
             }
-            // All of it dies away for ever, in numbers that take longer the smaller
-            // they are. A ducker is not done before the filters it lowers are.
+            // A ducker is not done before the filters it lowers are.
             let mut left = 0.0;
             for subband in range.filter(|&subband| input[subband] == (0.0, 0.0)) {
                 left += forget(&mut self.kept, subband);
@@ -352,6 +364,30 @@ mod tests {
         // Table 197.
         let bands = [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3, 4, 5, 12, 29];
         assert!(DUCKED.windows(2).map(|band| band[1] - band[0]).eq(bands));
+    }
+
+    /// Nor is one left by a sound that goes on, more quietly or as good as not at all.
+    #[test]
+    fn a_ducker_has_no_number_too_small() {
+        for (level, over) in [(0.1, false), (1e-25, false), (1e-31, true), (1e-160, true)] {
+            let mut decorrelator = Decorrelator::new(0);
+            decorrelator.slot(&[(0.8, 0.0); SUBBANDS]);
+            for slot in 0..6000 {
+                decorrelator.slot(&[(level, 0.0); SUBBANDS]);
+                for one in &decorrelator.duckers {
+                    let all = [one.peak, one.smooth, one.difference];
+                    assert!(!all.iter().any(|x| x.is_subnormal()), "{level}: {slot}");
+                }
+                let kept = decorrelator.kept.iter().flatten();
+                assert!(
+                    !kept.copied().any(|x| x.0.is_subnormal()),
+                    "{level}: {slot}"
+                );
+            }
+            let done = decorrelator.duckers.iter().all(|one| one.left() == 0.0);
+            assert_eq!(done, over, "{level}");
+            assert!(decorrelator.duckers.iter().all(|one| one.difference == 0.0));
+        }
     }
 
     /// Whatever goes on in other subbands, of the same band of a ducker too. No number

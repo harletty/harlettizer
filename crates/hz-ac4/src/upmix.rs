@@ -51,9 +51,13 @@ impl Gains {
         self.from.iter().chain(&self.to).all(|&gain| gain == 0.0)
     }
 
-    /// Go to others from where these are.
+    /// Go to others from where these are. That is nowhere once it is next to it: ramps
+    /// to nothing that are cut short, one after the other, would never get there.
     fn turn(&mut self, reached: f64, to: [f64; BANDS]) {
-        self.from = std::array::from_fn(|band| self.at(band, reached));
+        self.from = std::array::from_fn(|band| {
+            let gain = self.at(band, reached);
+            if gain.abs() < 1e-30 { 0.0 } else { gain }
+        });
         self.to = to;
     }
 
@@ -293,6 +297,33 @@ mod tests {
             state as f32 / 0x7FFF_FFFF as f32 - 0.5
         };
         (0..frames * FRAME).map(|_| next()).collect()
+    }
+
+    #[test]
+    fn gains_that_go_to_nothing_get_there() {
+        let (mut upmix, pcm) = (Upmix::with_decorrelators(1, 1, 1), sound(1));
+        let mut matrices = matrices(0, 1, Some(20));
+        matrices.enabled = vec![true];
+        matrices.objects[0].wet = matrices.objects[0].rows.clone();
+        upmix.frame(&[&pcm], &matrices);
+        matrices.point.length = 64;
+        matrices.objects[0].rows[0] = None;
+        matrices.objects[0].wet[0] = None;
+        for frame in 0..200 {
+            upmix.frame(&[&pcm], &matrices);
+            for gains in upmix.gains[0].iter().chain(&upmix.wet.inputs[0]) {
+                // Half as much, frame by frame.
+                let silent = gains.silent();
+                assert!(
+                    if frame < 90 {
+                        !silent
+                    } else {
+                        silent || frame < 110
+                    },
+                    "{frame}"
+                );
+            }
+        }
     }
 
     /// Against pseudocode 17 step by step, which ends a ramp on its target as
