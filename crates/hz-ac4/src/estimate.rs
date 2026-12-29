@@ -16,7 +16,7 @@
 //! next can still make of it.
 
 use crate::above::{Above, NONE};
-use crate::ajoc::{BAND_STARTS, BANDS, Point, Quantiser, SLOTS};
+use crate::ajoc::{BAND_STARTS, BANDS, Point, SLOTS};
 use crate::aspx::{Groups, Interval};
 use crate::kernels::{self, COLUMNS, TOGETHER, add_rows, dots, product, times};
 use crate::qmf::{self, Analysis, SUBBANDS, Slot, Synthesis};
@@ -1216,6 +1216,7 @@ fn bound(own: &Square, wanted: &[f64], gains: &mut [f64], room: &mut Square, way
 mod tests {
     use super::*;
     use crate::INPUT_LIMIT;
+    use crate::ajoc::Quantiser;
     use crate::aspx::{Envelope, Floor, Framing};
     use crate::extender::{self, Extender};
     use crate::extension::Extension;
