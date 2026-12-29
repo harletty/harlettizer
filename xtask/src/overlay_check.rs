@@ -652,7 +652,9 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
     let theirs_by_channel = ids_by_channel(&theirs.config);
     let ours_by_channel = ids_by_channel(&ours.config);
     // What each channel is, and where a bed's speaker is, as the encoder has it.
-    let parts = parts_of(master, &Source::open(master, None)?)?;
+    let source = Source::open(master, None)?;
+    let end = source.frames();
+    let parts = parts_of(master, &source)?;
     let parts: BTreeMap<usize, Part> = parts.into_iter().map(|p| (p.channel(), p)).collect();
     let mut stepped = 0usize;
 
@@ -688,9 +690,7 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
                     adrift.push(element);
                 }
             }
-            Some(Part::Object { keyframes, .. })
-                if cadence::too_long(keyframes) || cadence::glides(keyframes) =>
-            {
+            Some(Part::Object { keyframes, .. }) if cadence::stepped(keyframes, end) => {
                 stepped += 1;
             }
             // An object: move for move.

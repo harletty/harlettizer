@@ -229,7 +229,7 @@ fn converted(
 }
 
 fn followed(keyframes: &[Keyframe]) -> bool {
-    cadence::too_long(keyframes) || cadence::glides(keyframes)
+    cadence::stepped(keyframes, u64::MAX)
 }
 
 /// Where a mix has the object, how loud and how large, as each of its blocks ends.
@@ -287,7 +287,8 @@ fn check(clock: Clock, first: u64, all: &[Does], after: i64) {
     let drawn = keyframes_of(&format, start, rate);
     let cut = converted(&format, start, frames, rate);
     assert_eq!(times(&drawn), times(&cut), "{clock:?} {all:?}");
-    assert_eq!(followed(&cut), followed(&direct), "{clock:?} {all:?}");
+    let mix = |keyframes: &[Keyframe]| cadence::stepped(keyframes, frames);
+    assert_eq!(mix(&cut), mix(&direct), "{clock:?} {all:?}");
     // A curve is no line, but goes to the same places.
     let near = if curves.movements > 0 { 0.02 } else { 1e-6 };
 

@@ -132,6 +132,15 @@ pub fn glides(keyframes: &[Keyframe]) -> bool {
     })
 }
 
+/// Whether [`in_blocks`] has an object's path in short ramps, in a programme that is
+/// over at `end`: by the ramps that start before that, as nothing else is heard.
+pub fn stepped(keyframes: &[Keyframe], end: u64) -> bool {
+    let heard = keyframes.partition_point(|k| k.sample_pos < end);
+    // The update that says the last of them has arrived can be at the end, or after.
+    let arrives = keyframes.len().min(heard + 1);
+    too_long(&keyframes[..heard]) || glides(&keyframes[..arrives])
+}
+
 /// An object's updates as a mix takes them that has it, all through a block, where
 /// it is as the block ends. One that an update moves all the way to the next
 /// ([`glides`]), or for longer than a payload can say ([`too_long`]), would be there
@@ -143,9 +152,7 @@ pub fn glides(keyframes: &[Keyframe]) -> bool {
 /// ([`crate::path::Gains`]). A block ends at a multiple of `span`, which is [`SPAN`]
 /// for an encoder, or at `end`, where the programme does.
 pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
-    // What is said after the end is not heard.
-    let heard = keyframes.partition_point(|k| k.sample_pos < end);
-    if too_long(&keyframes[..heard]) || glides(keyframes) {
+    if stepped(keyframes, end) {
         settled(&short_ramps(keyframes, span, end), end)
     } else {
         keyframes.to_vec()
@@ -1476,9 +1483,21 @@ mod tests {
     /// What an object is told once the programme is over does not change the mix.
     #[test]
     fn a_long_ramp_after_the_end_is_not_heard() {
-        let told = [to(0, 0.0, 0), to(480, 1.0, 1800), to(9_749, 0.0, 3_000)];
-        assert_eq!(in_blocks(&told, SPAN, 9_450), told);
-        assert_ne!(in_blocks(&told, SPAN, 12_000), told);
+        let told = [
+            to(0, 0.0, 0),
+            to(480, 1.0, 1800),
+            to(9_749, 0.0, 3_000),
+            to(12_749, 0.0, 0),
+        ];
+        for told in [&told[..3], &told] {
+            assert_eq!(in_blocks(told, SPAN, 9_450), told);
+            assert_eq!(in_blocks(told, SPAN, 9_749), told);
+            assert_ne!(in_blocks(told, SPAN, 9_750), told);
+        }
+        // Nor is a shorter one that arrives, but one that does at the end or after is.
+        let told = [to(0, 0.0, 0), to(9_000, 1.0, 1_000), to(10_000, 1.0, 0)];
+        let of = [9_000, 9_001, 10_000, 10_001].map(|end| stepped(&told, end));
+        assert_eq!(of, [false, true, true, true]);
     }
 
     /// A size that changes at once while nothing is on its way does so at once.
