@@ -244,6 +244,8 @@ next one has the new.
 gains of before, and the one `ajoc_ramp_len` later has the new ones, as at the end
 of a ramp over the whole frame. *Ours*, from the reading of the ramp above. Seen.
 
-**The start of a stream.** The first matrix ramps from nothing, so a decoder
-plays the first slot of objects, 64 samples, as silence, and is at full level
-from the second: no overshoot.
+**The start of a stream.** The first matrix ramps from nothing. With the routing,
+whose ramp is of one slot from the start of the frame, a decoder plays the first
+slot of objects, 64 samples, as silence, and is at full level from the second: no
+overshoot. With a ramp over the whole frame it is there at the start of the next,
+and with a point later in the frame it is silent up to that.
