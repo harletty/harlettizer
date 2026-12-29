@@ -249,3 +249,40 @@ whose ramp is of one slot from the start of the frame, a decoder plays the first
 slot of objects, 64 samples, as silence, and is at full level from the second: no
 overshoot. With a ramp over the whole frame it is there at the start of the next,
 and with a point later in the frame it is silent up to that.
+
+**The banks are not exact.** Analysis and synthesis (part 1 §5.7.3, §5.7.4) alone
+leave an error 75 dB under a tone where it is worst. It is the same in
+every decoder.
+
+## Decorrelators
+
+baka-ac4 gives back what the encoder has with its own, to 127 dB over whole
+signals. The first three of these were told from the other reading by what is then
+played.
+MacinDecode plays streams with a crossover alone, and in those it does the
+same: under it, what decorrelators make is as the encoder has it to 134 dB.
+
+**What goes into a decorrelator** (part 2 pseudocode 18) is by the matrices of the
+data points: for each, the sum over the objects of the size of their gain of the
+decorrelator and their gain of a signal; and *that* goes in a line from one point to
+the next. The formula of §5.7.3.6.2 can be read as that sum taken anew in each slot,
+of gains that are each on their way. That is another signal, by 5 to 10 dB of error
+where gains change. *Shared.* Seen.
+
+**Which filter each is** (part 2 §5.7.3.5): the first decorrelator is D0, the second
+D2 and the third D1. *Shared.* Seen.
+
+**The ducker's "previous frame"** (part 1 pseudocode 112) is the time slot before:
+the energy it is given is that of one slot (pseudocode 113). *Shared.* Seen.
+That energy is of a whole parameter band. In the one a crossover falls in, what is
+made up over the crossover so has a say in the gain of what is under it, and
+decoders that round the first differently differ in the second.
+
+**Its EPSILON** is stated for a scale of samples the text leaves open. Here it is
+that of samples of 16 bits. baka-ac4 agrees with samples of 1 at full scale. The
+two differ by under -139 dBFS over whole signals, and by -115 dBFS at the most in a
+sample. *Shared.*
+
+**A decorrelator that is turned off and on again**: whether its filters go on in
+between is not said, and decoders do not all do the same. Not written, nor is
+another number of decorrelators than before, which asks the same.
