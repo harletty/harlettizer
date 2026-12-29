@@ -16,7 +16,7 @@ const LONGEST: usize = 7;
 /// Slots kept: that of the longest delay, and the one that goes in.
 const KEPT: usize = 12 + 1;
 
-/// What is left in the filters after a silence, under which it is none.
+/// What is left in a filter or a ducker after a silence, under which it is none.
 const NOTHING: f64 = 1e-60;
 
 /// Tables 199 to 201: `a[1]` on, of D0, D1 and D2 in each region.
@@ -67,6 +67,11 @@ impl Ducker {
             true => self.smooth / (GAMMA * (self.difference + EPSILON)),
             false => 1.0,
         }
+    }
+
+    /// The most there is of what went in before.
+    fn left(&self) -> f64 {
+        self.peak.max(self.smooth).max(self.difference)
     }
 }
 
@@ -124,19 +129,34 @@ impl Decorrelator {
         self.next = (self.next + 1) % KEPT;
         for (ducker, range) in self.duckers.iter_mut().zip(DUCKED.windows(2)) {
             let range = range[0]..range[1];
-            let gain = ducker.gain(energy(&input[range.clone()]));
-            for y in &mut out[range] {
+            let given = energy(&input[range.clone()]);
+            let gain = ducker.gain(given);
+            for y in &mut out[range.clone()] {
                 *y = (gain * y.0, gain * y.1);
             }
-        }
-        // It dies away for ever, in numbers that take longer the smaller they
-        // are.
-        if energy(input) == 0.0 && self.kept.iter().map(|kept| energy(kept)).sum::<f64>() < NOTHING
-        {
-            self.kept = [NONE; LONGEST];
+            // All of it dies away for ever, in numbers that take longer the smaller
+            // they are. A ducker is not done before the filters it lowers are.
+            let mut left = 0.0;
+            for subband in range.filter(|&subband| input[subband] == (0.0, 0.0)) {
+                left += forget(&mut self.kept, subband);
+            }
+            if given == 0.0 && left == 0.0 && ducker.left() < NOTHING {
+                *ducker = Ducker::default();
+            }
         }
         out
     }
+}
+
+/// The energy of what a filter has yet to add in a subband: none if it is next to it,
+/// and then it adds nothing.
+fn forget(kept: &mut [Slot; LONGEST], subband: usize) -> f64 {
+    let left = kept.iter().map(|kept| energy(&kept[subband..][..1])).sum();
+    if left < NOTHING {
+        kept.iter_mut().for_each(|kept| kept[subband] = (0.0, 0.0));
+        return 0.0;
+    }
+    left
 }
 
 fn energy(subbands: &[(f64, f64)]) -> f64 {
@@ -334,18 +354,50 @@ mod tests {
         assert!(DUCKED.windows(2).map(|band| band[1] - band[0]).eq(bands));
     }
 
+    /// Whatever goes on in other subbands, of the same band of a ducker too. No number
+    /// is ever so small that it is slow to reckon with.
     #[test]
     fn silence_is_silence_in_the_end() {
-        let mut decorrelator = Decorrelator::new(2);
-        decorrelator.slot(&noise(&mut Noise::new(1), 1.0));
-        let mut last = NONE;
-        let left = |one: &Decorrelator| one.kept.iter().map(|kept| energy(kept)).sum::<f64>();
-        for _ in 0..4000 {
-            let before = left(&decorrelator);
-            last = decorrelator.slot(&NONE);
-            // Not while there is anything to speak of.
-            assert!(left(&decorrelator) > 0.0 || before < 1e-58, "{before}");
+        for index in 0..3 {
+            for loud in [None, Some(0), Some(40)] {
+                let mut source = Noise::new(1);
+                let mut decorrelator = Decorrelator::new(index);
+                decorrelator.slot(&noise(&mut source, 1.0));
+                let left = |one: &Decorrelator, subband: usize| {
+                    let kept = one.kept.iter().map(|kept| energy(&kept[subband..][..1]));
+                    kept.sum::<f64>()
+                };
+                let mut last = NONE;
+                for slot in 0..4000 {
+                    let mut input = noise(&mut source, 1.0);
+                    for (subband, x) in input.iter_mut().enumerate() {
+                        if loud != Some(subband) {
+                            *x = (0.0, 0.0);
+                        }
+                    }
+                    let before = [5, 60].map(|subband| left(&decorrelator, subband));
+                    last = decorrelator.slot(&input);
+                    // Not while there is anything to speak of.
+                    for (subband, before) in [5, 60].into_iter().zip(before) {
+                        let left = left(&decorrelator, subband);
+                        assert!(left > 0.0 || before < 1e-58, "{before}");
+                    }
+                    if slot % 20 == 0 {
+                        let kept = decorrelator.kept.iter().flatten().flat_map(|x| [x.0, x.1]);
+                        let duckers = decorrelator.duckers.iter();
+                        let duckers =
+                            duckers.flat_map(|one| [one.peak, one.smooth, one.difference]);
+                        assert!(!kept.chain(duckers).any(f64::is_subnormal), "slot {slot}");
+                    }
+                }
+                for subband in (0..SUBBANDS).filter(|&subband| loud != Some(subband)) {
+                    assert!(last[subband] == (0.0, 0.0) && left(&decorrelator, subband) == 0.0);
+                }
+                for (ducker, band) in decorrelator.duckers.iter().zip(DUCKED.windows(2)) {
+                    let silent = !loud.is_some_and(|loud| (band[0]..band[1]).contains(&loud));
+                    assert_eq!(ducker.left() == 0.0, silent, "{index} {loud:?} {band:?}");
+                }
+            }
         }
-        assert!(last == NONE && decorrelator.kept.iter().all(|kept| *kept == NONE));
     }
 }
