@@ -1561,7 +1561,7 @@ mod tests {
                 assert_eq!(lines.iter().any(|&line| line != 0), Some(input) != silent);
                 assert_eq!(lines[..], downmix.tracks[input].block.lines[..]);
             }
-            assert!(reader.get(1).is_err() || length % 8 != 0);
+            assert_eq!(reader.bit_position(), length);
         }
     }
 

@@ -189,7 +189,8 @@ the order of the element.
 **The order of the activity mask** (part 2 §6.3.4.2). A flag for each full-band
 signal in the order of the channel element, not that of the inputs; the syntax
 counts no flag for the LFE. *Ours.* A signal is silent in a frame when none of
-its lines is coded, for want of sound or of bits. Seen: streams whose signals fall
+its lines is coded, for want of sound or of bits, and nothing over the crossover
+has a level. Seen: streams whose signals fall
 silent in turn are accepted, and baka-ac4 gives the end of each sound whole;
 neither says what it read.
 
