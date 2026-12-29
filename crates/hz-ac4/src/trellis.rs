@@ -394,8 +394,30 @@ impl Trellis {
             *end = price;
         }
         swap(&mut self.fitting, &mut self.chosen);
-        self.fill(before, most);
-        while self.squeeze(before, most) {}
+        loop {
+            self.fill(before, most);
+            while self.squeeze(before, most) {}
+            // What is not paid for one after all can be spent on the others.
+            if !self.turn_off() {
+                break;
+            }
+        }
+    }
+
+    /// Turn off the decorrelators that have no row in what is chosen, but those that a
+    /// decoder has on, and want none of them any more. Whether there was one.
+    fn turn_off(&mut self) -> bool {
+        let mut any = false;
+        for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
+            let mut rows = self.chosen.objects.iter();
+            if *on && !self.on[d] && rows.all(|rows| rows.wet[d].is_none()) {
+                *on = false;
+                any = true;
+                let over = self.over.objects.iter_mut();
+                over.for_each(|rows| rows.wet[d] = None);
+            }
+        }
+        any
     }
 
     /// Have the objects want this of the decorrelators, or nothing. Those of which
@@ -454,11 +476,9 @@ impl Trellis {
             }
         }
         for whole in [true, false] {
-            // These turn no decorrelator on, and need no bits for one.
-            match before {
-                Some(held) => self.chosen.enabled.copy_from_slice(&held.enabled),
-                None => self.chosen.enabled.fill(false),
-            }
+            // These turn no decorrelator on, and need no bits for another.
+            let count = self.chosen.enabled.len();
+            self.chosen.enabled.copy_from_slice(&self.on[..count]);
             for (rows, held) in self.chosen.objects.iter_mut().zip(&self.over.objects) {
                 rows.copy(held);
                 if !whole {
@@ -1593,6 +1613,78 @@ mod tests {
         let bits = trellis.choose(&problem, None, Some(&before), 1000);
         assert_eq!(bits, without.code(Some(&before)).least());
         assert_eq!(trellis.chosen, without);
+    }
+
+    /// One that a decoder has on stays on, and is paid for, where nothing is chosen.
+    #[test]
+    fn silence_pays_for_the_decorrelators_that_stay_on() {
+        let mut own = vec![0.0; BANDS * BANDS];
+        own.iter_mut().step_by(BANDS + 1).for_each(|own| *own = 1.0);
+        let problem = Problem {
+            signals: 1,
+            point: Point::RAMP,
+            own: Square::of(BANDS, own),
+            best: vec![vec![0.01; BANDS]],
+        };
+        let mut trellis = Trellis::new(1, 1, 2);
+        trellis.set(&problem);
+        trellis.on[1] = true;
+        trellis.chosen.objects[0].rows[0] = Some(Row {
+            values: [9; BANDS],
+            in_time: false,
+        });
+        trellis.guard(None, usize::MAX);
+        let mut silent = Matrices::silent(1, 1).with_decorrelators(2);
+        silent.enabled[1] = true;
+        assert_eq!(trellis.chosen, silent);
+        let taken = bits(&mut trellis.chosen, &trellis.on, None);
+        assert_eq!(taken.least(), silent.bits(None));
+    }
+
+    /// No bits are left with those that came to no row in the bits there are.
+    #[test]
+    fn what_a_decorrelator_does_not_take_is_spent() {
+        let silent = Matrices::silent(1, 4).with_decorrelators(3);
+        let mut fewer = 0;
+        for seed in 0..60 {
+            let mut source = Noise::new(seed);
+            let mut noise = || -> Vec<f32> {
+                let samples = (0..4 * 2048).map(|_| (0.3 * source.next()) as f32);
+                samples.collect()
+            };
+            let objects = [noise(), noise(), noise(), noise()];
+            let of = |n: usize| objects.iter().map(|object| object[n]).sum();
+            let sum: Vec<f32> = (0..4 * 2048).map(of).collect();
+            let mut estimator = Estimator::new(1, 4, true, None);
+            estimator.push(&[&sum], &[], &objects.each_ref().map(|pcm| &pcm[..]));
+            let (problem, heard) = estimator.problem(&vec![vec![0.0; BANDS]; 4]);
+            let heard = heard.expect("they are kept");
+            let mut trellis = Trellis::new(1, 4, 3);
+            trellis.set(problem);
+            trellis.at(None, LEAST_PRICE);
+            let weights: Vec<_> = trellis.objects.iter().map(|x| x.weight).collect();
+            let mut filling = Filling::new(4, 3);
+            let wanted = filling.wanted(heard, &silent, &trellis.chosen, &weights);
+            trellis.fill_in(Some(wanted));
+            for most in [120, 150, 200] {
+                trellis.chosen.enabled.fill(true);
+                trellis.over.enabled.fill(true);
+                trellis.fitting.enabled.fill(true);
+                trellis.search(None, most);
+                let chosen = &trellis.chosen;
+                assert!(chosen.bits(None) <= most);
+                for d in 0..3 {
+                    let row = chosen.objects.iter().any(|rows| rows.wet[d].is_some());
+                    assert_eq!(chosen.enabled[d], row, "{seed}, {most} bits");
+                    fewer += usize::from(!row);
+                }
+                let now = chosen.clone();
+                trellis.fill(None, most);
+                assert!(!trellis.squeeze(None, most));
+                assert_eq!(trellis.chosen, now, "{seed}, {most} bits");
+            }
+        }
+        assert!(fewer > 20, "{fewer}");
     }
 
     /// What is wanted of a decorrelator can come to no row. It is then not paid for, and
