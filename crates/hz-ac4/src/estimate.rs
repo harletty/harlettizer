@@ -20,7 +20,7 @@ use crate::ajoc::{BAND_STARTS, BANDS, Point, Quantiser, SLOTS};
 use crate::aspx::{Groups, Interval};
 use crate::kernels::{self, COLUMNS, TOGETHER, add_rows, dots, product, times};
 use crate::qmf::{self, Analysis, SUBBANDS, Slot, Synthesis};
-use crate::subbands::{Bank, Subbands};
+use crate::subbands::{Bank, Subbands, taken_as};
 use crate::threads::{each, each_part};
 use crate::wet::Heard;
 use crate::wide::in_avx2;
@@ -457,7 +457,7 @@ impl Input {
     fn take(&mut self, pcm: &[f32], crossover: usize) {
         self.slots.clear();
         for pcm in pcm.as_chunks::<SUBBANDS>().0 {
-            let slot = self.analysis.slot(pcm);
+            let slot = self.analysis.slot(&pcm.map(taken_as));
             let parts = self.synthesis.iter_mut().zip(&mut self.bands);
             for ((synthesis, out), range) in parts.zip(BAND_STARTS.windows(2)) {
                 let range = range[0].min(crossover)..range[1].min(crossover);
@@ -496,7 +496,7 @@ impl Output {
                     self.samples.extend(synthesis.part(slot, 0..crossover));
                 }
             }
-            None => self.samples.extend_from_slice(pcm),
+            None => self.samples.extend(pcm.iter().copied().map(taken_as)),
         }
     }
 }
@@ -524,8 +524,6 @@ struct Room {
 #[derive(Clone, Debug)]
 struct Trial {
     fit: Fit,
-    /// The error before gains are kept to those that can be written.
-    unbound: f64,
     /// The products of the point.
     mixed: Mixed,
     across: Square,
@@ -570,10 +568,11 @@ impl Estimator {
         }
     }
 
-    /// Take what the next frame says of each signal over the crossover.
+    /// Take what the next frame says of each signal over the crossover, before its
+    /// samples. After the last that is said there is nothing over it.
     ///
     /// # Panics
-    /// If there is none.
+    /// If there is none, or if a frame has been made without it.
     pub fn say<'a>(&mut self, intervals: impl Iterator<Item = &'a Interval>) {
         let above = self.above.as_mut().expect("a crossover");
         above.say(intervals);
@@ -621,6 +620,9 @@ impl Estimator {
     /// The rest of [`Self::push`].
     pub fn push_signals(&mut self, signals: &[&[f32]], over: &[&[f32]]) {
         let length = signals[0].len();
+        if length == 0 {
+            return;
+        }
         let crossover = self.crossover();
         each(&mut self.inputs, |index, input| {
             input.take(signals[index], crossover)
@@ -766,7 +768,6 @@ impl Room {
         };
         let trial = Trial {
             fit: fit.clone(),
-            unbound: 0.0,
             mixed,
             across: square.clone(),
             old: square.clone(),
@@ -865,15 +866,14 @@ impl Room {
                 .across
                 .add_across(std::iter::once((slot, reached)));
             trial.fit(after, held, point(start), least.min(before));
-            // With bounds the error is no less, but for the ridge.
-            trial.unbound = trial.fit.error;
-            if trial.unbound < least.min(before) {
+            // With bounds the error is no less.
+            if trial.fit.error < least.min(before) {
                 trial.bound();
             }
         });
         for trial in &mut self.steps {
             let least = least.min(self.best.error);
-            if trial.unbound < least && trial.fit.error < least {
+            if trial.fit.error < least {
                 std::mem::swap(&mut self.best, &mut trial.fit);
             }
         }
@@ -1117,8 +1117,9 @@ impl ErrorOf {
 
 impl Fit {
     /// Keep the gains to those that can be written, and give the error these
-    /// have: a point can be the best for gains no stream has. `ridged` and `row`
-    /// are room.
+    /// have: a point can be the best for gains no stream has. The ridge is in it, as
+    /// in the error of gains that are not kept to anything: these are then of the least
+    /// there is. `ridged` and `row` are room.
     fn bound(&mut self, ridged: &mut Square, row: &mut [f64]) {
         let Problem {
             signals, own, best, ..
@@ -1135,7 +1136,7 @@ impl Fit {
             if !fits(gains) {
                 bound(ridged, &object.wanted, gains);
             }
-            let own: f64 = own.times(gains).zip(&*gains).map(|(a, b)| a * b).sum();
+            let own: f64 = ridged.times(gains).zip(&*gains).map(|(a, b)| a * b).sum();
             let less = 2.0 * product(&object.wanted, gains) - own;
             self.error += object.error.share(less);
         }
@@ -1485,6 +1486,50 @@ mod tests {
         }
     }
 
+    /// A sample that is no number, or one without end, is taken as the encoder takes it, and
+    /// no samples at all are none.
+    #[test]
+    fn any_samples_are_taken() {
+        let frames = 4;
+        let groups = Extension::above(9_000).groups();
+        let level = Envelope::new(true, [6; _]);
+        let one = Interval::new(Framing::even(2), &[level; 2], &[Floor::new([6; _]); 2]);
+        for (over, wet) in [(false, false), (false, true), (true, false), (true, true)] {
+            let gains = |[x, y]: [f32; 2]| {
+                let [signal, mut object] = [noise(1, frames, 0.3), noise(1, frames, 0.3)];
+                (object[1000], object[FRAME + 7]) = (x, y);
+                let mut estimator = Estimator::new(1, 1, wet, over.then_some(&groups));
+                if over {
+                    (0..frames).for_each(|_| estimator.say(std::iter::once(&one)));
+                }
+                for range in [0..0, 0..FRAME, FRAME..FRAME, FRAME..frames * FRAME] {
+                    let above = [&signal[range.clone()]];
+                    let above = if over { &above[..] } else { &[] };
+                    estimator.push(&[&signal[range.clone()]], above, &[&object[range]]);
+                }
+                let (problem, _) = estimator.problem(&[vec![0.0; BANDS]]);
+                let best = problem.best.clone();
+                assert!(estimator.room.best.error.is_finite());
+                best
+            };
+            let with = gains([f32::NAN, f32::NEG_INFINITY]);
+            assert_eq!(with, gains([0.0, -8.0]), "{over} {wet}");
+            assert!(with[0].iter().all(|gain| gain.is_finite()), "{with:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "before its samples")]
+    fn what_a_frame_says_does_not_come_after_it() {
+        let groups = Extension::above(9_000).groups();
+        let level = Envelope::new(true, [6; _]);
+        let one = Interval::new(Framing::even(2), &[level; 2], &[Floor::new([6; _]); 2]);
+        let sound = noise(1, 3, 0.3);
+        let mut estimator = Estimator::new(1, 1, false, Some(&groups));
+        estimator.push(&[&sound], &[&sound], &[&sound]);
+        estimator.say(std::iter::once(&one));
+    }
+
     /// Signals that are the same have no best gains of their own: however loud they are,
     /// they share the work, over a crossover too.
     #[test]
@@ -1601,7 +1646,7 @@ mod tests {
             if past(gains) {
                 bound(&ridged, side, gains);
             }
-            let made: Vec<f64> = own.times(gains).collect();
+            let made: Vec<f64> = ridged.times(gains).collect();
             let error = *silent - 2.0 * product(side, gains) + product(&made, gains);
             error.max(0.0) / *scale
         });
@@ -1616,24 +1661,34 @@ mod tests {
     fn a_fit_is_that_of_the_sums_over_the_slots() {
         let frames = 6;
         let (mut steps, mut bounds) = (0, 0);
-        // Sounds that start and stop, and objects a lot louder than the signals.
-        for (level, loud) in [(0.3, false), (0.05, true)] {
-            let [a, b, c] = [1, 2, 3].map(|n| noise(n, frames, level));
-            let (at, later) = (2 * FRAME + 1300, 3 * FRAME + 500);
-            let [signals, objects] = if loud {
-                let objects = [
-                    mix([&a, &b], [[-8.0, 2.0], [0.0, 7.0]], at),
-                    mix([&a, &b], [[1.0, 0.0], [0.0, 1.0]], later),
-                ];
-                [[a, b], objects]
-            } else {
-                let objects = [
-                    mix([&a, &b], [[1.0, 0.0], [0.0, 0.0]], at),
-                    mix([&b, &c], [[0.0, 0.0], [1.0, 0.1]], at),
-                ];
-                let both = mix([&objects[0], &objects[1]], [[1.0; 2]; 2], 0);
-                [[both, c], objects]
-            };
+        let [a, b, c] = [1, 2, 3].map(|n| noise(n, frames, 0.3));
+        let (at, later) = (2 * FRAME + 1300, 3 * FRAME + 500);
+        // Sounds that start and stop.
+        let objects = [
+            mix([&a, &b], [[1.0, 0.0], [0.0, 0.0]], at),
+            mix([&b, &c], [[0.0, 0.0], [1.0, 0.1]], at),
+        ];
+        let both = mix([&objects[0], &objects[1]], [[1.0; 2]; 2], 0);
+        let first = ([both, c], objects);
+        // Objects a lot louder than the signals.
+        let objects = [
+            mix([&a, &b], [[-8.0, 2.0], [0.0, 7.0]], at),
+            mix([&a, &b], [[1.0, 0.0], [0.0, 1.0]], later),
+        ];
+        let second = ([a, b], objects);
+        // Tones, one of which starts and is louder than it can be made: with a step, that
+        // is, the bounds are what decides.
+        let tone = |hertz: f64, from: usize| -> Vec<f32> {
+            let sample =
+                |n: usize| 0.1 * (n as f64 * hertz / 48000.0 * std::f64::consts::TAU).sin();
+            let sample = |n| if n < from { 0.0 } else { sample(n) as f32 };
+            (0..frames * FRAME).map(sample).collect()
+        };
+        let [a, b] = [tone(1300.0, 0), tone(950.0, 1024)];
+        let objects = [a.clone(), mix([&a, &b], [[0.0, 5.0]; 2], 0)];
+        let both = mix([&a, &b], [[1.0; 2]; 2], 0);
+        let third = ([both, vec![0.0; frames * FRAME]], objects);
+        for (signals, objects) in [first, second, third] {
             let mut estimator = Estimator::new(SIGNALS, 2, false, None);
             let all = 0..frames * FRAME;
             estimator.push(&some(&signals, &all), &[], &some(&objects, &all));

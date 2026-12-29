@@ -69,6 +69,8 @@ pub(crate) struct Above {
     /// What the frames say, from that before the first not made yet on: it is
     /// said a frame before. None before the first.
     said: VecDeque<Option<Vec<Interval>>>,
+    /// Whether a frame has been made that nothing was said of.
+    over: bool,
     spare: Vec<Vec<Interval>>,
     /// The frame last made of each signal.
     made: Vec<Vec<Slot>>,
@@ -124,6 +126,7 @@ impl Above {
             were: none(signals),
             objects: none(objects),
             said: VecDeque::from([None]),
+            over: false,
             spare: Vec::new(),
             made: none(signals),
             mixes: [(); BLOCKS].map(|()| Mix {
@@ -140,8 +143,10 @@ impl Above {
         self.crossover
     }
 
-    /// Take what the next frame says of each signal.
+    /// Take what the next frame says of each signal, which is too late once a frame has
+    /// been made without it: it would be taken for a later one.
     pub fn say<'a>(&mut self, intervals: impl Iterator<Item = &'a Interval>) {
+        assert!(!self.over, "a frame says it before its samples");
         let mut said = self.spare.pop().unwrap_or_default();
         said.clear();
         said.extend(intervals.cloned());
@@ -173,6 +178,7 @@ impl Above {
         if self.signals[0].coded.len() < extender::FRAME + extender::DELAY {
             return false;
         }
+        self.over |= self.said.is_empty();
         let said = self.said.pop_front().flatten();
         each_two(&mut self.signals, &mut self.made, |index, signal, made| {
             let slots = signal.coded[extender::DELAY..][..extender::FRAME].iter();
