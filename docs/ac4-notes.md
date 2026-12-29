@@ -231,3 +231,19 @@ the gains before, which a decoder that starts there has as nothing.
 **Misprints** (part 2 pseudocode 16): a wet row that is not there is stored by the
 index of a signal, `ch`, in a loop over decorrelators, `de`; and `diff_type` has the
 same indices for a wet row as for a dry one. Each row is taken to have its own.
+
+**The end of a matrix ramp** (part 2 pseudocode 17). As printed, a ramp takes
+one step more than its length: `curr_ramp_len <= target_ramp_len`, from 0. It is
+read as landing on the target. *Shared* at first; settled: on streams whose
+objects change signals every third frame, both decoders give what that reading
+does, to 130 dB; against what the printed one does the ratio is 0 dB. With the
+ramp of one slot, the slot a matrix starts in still has the old gains, and the
+next one has the new.
+
+**A step inside a frame** (pseudocode 17): slot `ajoc_start_pos` still has the
+gains of before, and the one `ajoc_ramp_len` later has the new ones, as at the end
+of a ramp over the whole frame. *Ours*, from the reading of the ramp above. Seen.
+
+**The start of a stream.** The first matrix ramps from nothing, so a decoder
+plays the first slot of objects, 64 samples, as silence, and is at full level
+from the second: no overshoot.

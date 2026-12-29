@@ -522,18 +522,25 @@ impl Matrices {
     /// nothing, where the text leaves open whether an absent one holds them.
     ///
     /// # Panics
-    /// If a gain or the point is not one that can be written, if a row is coded
-    /// in time against none, or against one of the other quantiser, or if there
-    /// is one of a decorrelator that is not enabled. Nor can there be other
-    /// decorrelators than in the frame before, or one off that was on: decoders do
-    /// not agree on what those play (docs/ac4-notes.md). Of an independent frame,
-    /// which is not told what was before, that is for the caller to see to.
+    /// If a gain or the point is not one that can be written, if the objects have
+    /// not all as many rows, or the matrices before are of other signals or
+    /// objects, if a row is coded in time against none, or against one of the other
+    /// quantiser, or if there is one of a decorrelator that is not enabled. Nor can
+    /// there be other decorrelators than in the frame before, or one off that was
+    /// on: decoders do not agree on what those play (docs/ac4-notes.md). Of an
+    /// independent frame, which is not told what was before, that is for the caller
+    /// to see to.
     pub(crate) fn write(&self, before: Option<&Self>, out: &mut impl BitSink) {
         let Point { start, length } = self.point;
         assert!(self.point.can_be_written(), "{start}, {length}");
         let decorrelators = self.enabled.len();
         assert!(decorrelators <= MAX_DECORRELATORS, "{decorrelators}");
+        let signals = self.objects.first().map_or(0, |object| object.rows.len());
+        let rows = |of: &Self| of.objects.iter().all(|object| object.rows.len() == signals);
+        assert!(rows(self), "a row for each of {signals} signals");
         if let Some(before) = before {
+            assert!(rows(before), "other signals");
+            assert_eq!(before.objects.len(), self.objects.len(), "other objects");
             assert_eq!(before.enabled.len(), decorrelators, "other decorrelators");
             let mut both = before.enabled.iter().zip(&self.enabled);
             assert!(both.all(|(was, is)| *is || !was), "one that was on is off");
@@ -955,6 +962,22 @@ pub(crate) mod tests {
         assert!(!panics(&wet(-20, true), None));
         assert!(panics(&wet(21, true), None));
         assert!(panics(&wet(1, false), None));
+        // A row too few or too many in an object, of either kind.
+        let whole = Matrices::silent(2, 2).with_decorrelators(1);
+        assert!(!panics(&whole, Some(&whole)));
+        for object in 0..2 {
+            let mut uneven = [(); 4].map(|()| whole.clone());
+            uneven[0].objects[object].rows.pop();
+            uneven[1].objects[object].rows.push(None);
+            uneven[2].objects[object].wet.pop();
+            uneven[3].objects[object].wet.push(None);
+            assert!(uneven.iter().all(|uneven| panics(uneven, None)), "{object}");
+        }
+        // The frame before had other signals or objects.
+        for (signals, objects) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
+            let other = Matrices::silent(signals, objects).with_decorrelators(1);
+            assert!(panics(&whole, Some(&other)), "{signals}, {objects}");
+        }
     }
 
     #[test]
