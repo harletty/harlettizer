@@ -412,11 +412,13 @@ impl Track {
         let layout = &self.block.layout;
         for (index, cell) in layout.cells().iter().enumerate() {
             let band = usize::from(cell.band);
-            let (mut roots, mut largest) = (0.0, 0.0f64);
-            // One scale factor has to do for the block that needs the finest.
-            let mut allowed = f64::INFINITY;
+            let mut largest = 0.0f64;
+            // One scale factor has to do for the block that needs the finest, by what
+            // it hides and what is in it.
+            let mut gain = f64::INFINITY;
             for (block, start, lines, at) in layout.places(index) {
-                allowed = allowed.min(self.allowed[block][band]);
+                let (allowed, count) = (self.allowed[block][band], lines.len());
+                let mut roots = 0.0;
                 let to = at..at + lines.len();
                 let signs = self.signs[to.clone()].chunks_exact_mut(4);
                 let to = self.powers[to].chunks_exact_mut(4).zip(signs);
@@ -440,6 +442,9 @@ impl Track {
                         };
                     }
                 }
+                if roots > 0.0 {
+                    gain = gain.min(6.75 * allowed * count as f64 / roots);
+                }
             }
             self.largest[index] = largest as f32;
             self.tried[index] = [Tried::NONE; 2];
@@ -447,7 +452,6 @@ impl Track {
                 (self.finest[index], self.silent[index]) = (0, 0);
                 continue;
             }
-            let gain = 6.75 * allowed * f64::from(cell.lines) / roots;
             self.wanted[index] = UNIT + 8.0 / 3.0 * gain.log2();
             // The scale factor that makes a line of a power come to a value.
             let making = |value: f64| UNIT + (largest / value).log2() / 0.1875;
@@ -1201,6 +1205,49 @@ mod tests {
             let ratio = noise / f64::from(cell.lines) / allowed;
             assert!((0.3..3.0).contains(&ratio), "{cell:?}: {ratio}");
         }
+    }
+
+    /// Blocks that share a scale factor differ in what they hide and in what is in them,
+    /// as where a sound dies away and the next one starts. None has much more noise than
+    /// it hides, and the one that needs the finest step has about that.
+    #[test]
+    fn no_block_of_a_group_is_over_its_threshold() {
+        let mut tools = Tools::new();
+        let mut track = Track::new(BANDS, LINES);
+        let mut source = Noise::new(11);
+        let bursts: Vec<f32> = (0..600 * LINES)
+            .map(|n| (0.5 * source.next() * (-((n % 3_001) as f64) / 300.0).exp()) as f32)
+            .collect();
+        let mut ratios = Vec::new();
+        for frame in bursts.chunks_exact(LINES) {
+            track.take(frame, 1.0, &mut tools);
+            track.analyse(&mut tools);
+            track.attempt(0, &tools.tables.inverse_gains);
+            track.settle(&tools.tables.inverse_gains);
+            let ordered = ordered(&track);
+            let layout = &track.block.layout;
+            for (index, cell) in layout.cells().iter().enumerate() {
+                let gain = tools.tables.gains[usize::from(track.block.scale_factors[index])];
+                let over = layout.places(index).map(|(block, _, lines, at)| {
+                    let error = |n: usize| {
+                        let q = f64::from(track.block.lines[n]);
+                        (ordered[n] - q.signum() * q.abs().powf(4.0 / 3.0) * gain).powi(2)
+                    };
+                    let noise: f64 = (at..at + lines.len()).map(error).sum();
+                    noise / lines.len() as f64 / track.allowed[block][usize::from(cell.band)]
+                });
+                // Enough lines for a mean to say something, and any of them coded.
+                let over: Vec<f64> = over.collect();
+                let lines = usize::from(cell.lines) / over.len();
+                if over.len() > 1 && lines >= 16 && track.block.peaks[index] > 1 {
+                    ratios.push(over.into_iter().fold(0.0, f64::max));
+                }
+            }
+        }
+        assert!(ratios.len() > 100, "{}", ratios.len());
+        let mean = ratios.iter().sum::<f64>() / ratios.len() as f64;
+        let most = ratios.iter().copied().fold(0.0, f64::max);
+        assert!((0.65..1.0).contains(&mean) && most < 1.6, "{mean}, {most}");
     }
 
     /// A sound over the bands of an LFE is not sent, and has its noise hidden by
