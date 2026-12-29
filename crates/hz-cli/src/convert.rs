@@ -554,6 +554,53 @@ mod tests {
         assert_eq!(last.position[0], 0.0);
     }
 
+    /// A size that changes along a move longer than a payload can say does so still
+    /// once `--curves` cuts it, from a file and from a master set, whether the object
+    /// goes anywhere or not.
+    #[test]
+    fn a_size_that_is_cut_goes_along_still() {
+        let dir = fixtures::scratch("convert", "cut-size");
+        let input = fixtures::master_of_objects(&dir, 16_000, 1);
+        for (name, to) in [("moves", 1.0), ("stands", -1.0)] {
+            let moved = bw64_with(
+                &input,
+                &format!("{name}.wav"),
+                |adm| {
+                    let blocks = &mut adm.channel_formats[1].blocks;
+                    blocks.truncate(3);
+                    let spans = [(0, 1000, -1.0), (1000, 9000, to), (10_000, 6000, to)];
+                    for (block, (start, length, x)) in blocks.iter_mut().zip(spans) {
+                        (block.rtime, block.duration) = (at(start), at(length));
+                        block.position = Some(Position::Cartesian { x, y: 0.0, z: 0.0 });
+                        block.width = Some(if start == 0 { 0.0 } else { 1.0 });
+                        block.jump_position = None;
+                    }
+                },
+                |_, _, sample| sample,
+            );
+            let [whole, set, file] = ["whole.atmos", "cut.atmos", "cut.wav"]
+                .map(|end| dir.join(format!("{name}-{end}")));
+            run(&moved, &whole, 0, false).unwrap();
+            run(&moved, &set, 0, true).unwrap();
+            run(&whole, &file, 0, true).unwrap();
+            for path in [&moved, &whole, &set, &file] {
+                let keyframes = heard(path).1.remove(0);
+                // A file is for a renderer, for which it is the place that is cut.
+                let cut = path == &set || path == &file && to == 1.0;
+                let ramps: Vec<u32> = keyframes.iter().map(|k| k.ramp_samples).collect();
+                assert_eq!(ramps.len() > 3, cut, "{path:?}: {ramps:?}");
+                let way = hz_programme::path::Path::new(&keyframes);
+                for sample in (0..16_000).step_by(50) {
+                    let gone = (sample as f64 - 1000.0).clamp(0.0, 9000.0) / 9000.0;
+                    let state = way.segment(sample, &mut 0).at(sample);
+                    let off = (state.spread - gone).abs()
+                        + (state.position[0] - (gone * (to + 1.0) - 1.0)).abs();
+                    assert!(off < 1e-4, "{path:?} at {sample}: {state:?}");
+                }
+            }
+        }
+    }
+
     /// A block without `jumpPosition` is moved to all through its duration, in
     /// the file and in the master set it is converted to.
     #[test]

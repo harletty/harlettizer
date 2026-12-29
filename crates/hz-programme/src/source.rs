@@ -12,7 +12,8 @@ use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::Chna;
 use hz_io::adm::model::{
-    AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position, TypeDefinition,
+    AudioBlockFormat, AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position,
+    TypeDefinition,
 };
 use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
@@ -429,7 +430,7 @@ pub fn keyframes_of(
             position,
             gain: block.gain.unwrap_or(1.0),
             ramp_samples: placed.ramp,
-            spread: block.width.unwrap_or(0.0).clamp(0.0, 1.0),
+            spread: size_of(block),
             // The description carries importance as 0 to 10; the fold weighs
             // objects by it as a fraction. Absent is one, not zero: an object
             // nobody ranked is an object that matters.
@@ -449,6 +450,11 @@ pub fn keyframes_of(
         });
     }
     out
+}
+
+/// The size of an object in a block, as [`keyframes_of`] has it.
+fn size_of(block: &AudioBlockFormat) -> f64 {
+    block.width.unwrap_or(0.0).clamp(0.0, 1.0)
 }
 
 /// What a description is written for.
@@ -531,6 +537,11 @@ pub fn curve_blocks(
                 block.cartesian = Some(true);
                 block.position = Some(Position::Cartesian { x, y, z });
                 block.gain = Some(keyframe.gain);
+                // Its size on the way there. A block that has that one already is left
+                // to say it as it does, or not at all.
+                if size_of(&block) != keyframe.spread {
+                    block.width = Some(keyframe.spread);
+                }
             }
             // Of all of them, the source's own too: in whole samples from the start
             // they are in the order, and as far apart, as the updates are.
@@ -685,13 +696,13 @@ mod tests {
         assert_eq!(after.len(), 1 + 5 + 1);
         assert!(after.is_sorted_by_key(|k| k.sample_pos));
         assert!(!too_long(&after));
-        // Each part is of the block it was cut from, size and all.
         assert_eq!(after[0].spread, 0.777);
-        assert!(after[1..].iter().all(|k| k.spread == 0.123));
+        assert!(after[5..].iter().all(|k| k.spread == 0.123));
         let after = crate::path::Path::new(&after);
         for t in (0..48_000).step_by(100) {
-            let [a, b] = [&before, &after].map(|p| p.segment(t, &mut 0).at(t).position[0]);
-            assert!((a - b).abs() < 1e-9, "{t}: {a} against {b}");
+            let [a, b] = [&before, &after].map(|p| p.segment(t, &mut 0).at(t));
+            let off = (a.position[0] - b.position[0]).abs() + (a.spread - b.spread).abs();
+            assert!(off < 1e-9, "{t}: {a:?} against {b:?}");
         }
     }
 

@@ -110,6 +110,7 @@ impl Clock {
             cartesian: Some(true),
             position: x.map(|x| Position::Cartesian { x, y: 0.0, z: 0.0 }),
             gain: x.map(gain),
+            width: x.map(size),
             jump_position: ramp.map(|ramp| JumpPosition {
                 flag: true,
                 interpolation_length: self.time(ramp, 0).filter(|_| ramp > 0),
@@ -122,6 +123,11 @@ impl Clock {
 /// The gain goes with the place, so that the one tells of the other.
 fn gain(x: f64) -> f64 {
     0.5 + x / 4.0
+}
+
+/// And so does the size.
+fn size(x: f64) -> f64 {
+    0.5 - x / 2.5
 }
 
 /// The blocks of an object that does all that after `first` samples in one place,
@@ -225,26 +231,32 @@ fn followed(keyframes: &[Keyframe]) -> bool {
     cadence::too_long(keyframes) || cadence::glides(keyframes)
 }
 
-/// Where a mix has the object, and how loud, as each of its blocks ends.
-fn mixed(keyframes: &[Keyframe], frames: u64) -> Vec<(u64, f64, f64)> {
+/// Where a mix has the object, how loud and how large, as each of its blocks ends.
+fn mixed(keyframes: &[Keyframe], frames: u64) -> Vec<(u64, [f64; 3])> {
     let keyframes = cadence::in_blocks(keyframes, SPAN, frames);
     let (mut next, mut state) = (0, path::start(&keyframes));
     let ends = (1..=frames / SPAN).map(|block| block * SPAN);
     ends.map(|end| {
         path::advance(&keyframes, &mut next, &mut state, end - 1);
-        (end, state.position[0], state.gain)
+        (end, [state.position[0], state.gain, state.spread])
     })
     .collect()
 }
 
-fn times(keyframes: &[Keyframe]) -> Vec<(u64, u32, [f64; 3])> {
-    let said = |k: &Keyframe| (k.sample_pos, k.ramp_samples, k.position);
+fn times(keyframes: &[Keyframe]) -> Vec<(u64, u32, [f64; 3], f64)> {
+    let said = |k: &Keyframe| (k.sample_pos, k.ramp_samples, k.position, k.spread);
     keyframes.iter().map(said).collect()
 }
 
+/// Whether it is at `x`, and as loud and as large as it is there.
+fn as_said(has: [f64; 3], x: f64, near: f64) -> bool {
+    let said = [x, gain(x), size(x)];
+    has.iter().zip(said).all(|(a, b)| (a - b).abs() < near)
+}
+
 /// Read as it is, converted, and converted with `--curves`: where the object is,
-/// how loud, and where a mix has it. The programme goes on for `after` samples, or
-/// is over before the last block is where that is less than 0.
+/// how loud and how large, and where a mix has it. The programme goes on for `after`
+/// samples, or is over before the last block is where that is less than 0.
 fn check(clock: Clock, first: u64, all: &[Does], after: i64) {
     let (blocks, moves, end) = described(clock, first, all);
     // The first is said last: a document can have them in any order.
@@ -285,20 +297,18 @@ fn check(clock: Clock, first: u64, all: &[Does], after: i64) {
             let state = way.segment(sample, &mut 0).at(sample);
             let (on, since) = last(sample);
             let x = on.at(since);
-            let there = (state.position[0] - x).abs() < near;
-            let as_loud = (state.gain - gain(x)).abs() < near;
+            let has = [state.position[0], state.gain, state.spread];
             assert!(
-                there && as_loud,
+                as_said(has, x, near),
                 "{clock:?} {all:?} at {sample}: {x}, {state:?}"
             );
         }
-        for (end, x, loud) in mixed(keyframes, frames) {
+        for (end, has) in mixed(keyframes, frames) {
             // The blocks of the mix that end on the way.
             let (on, since) = last(end - 1);
             if on.followed && since + 1 < on.end {
-                let there = (x - on.at(since + 1)).abs() < near;
-                let as_loud = (loud - gain(on.at(since + 1))).abs() < near;
-                assert!(there && as_loud, "{clock:?} {all:?} at {end}: {x}, {loud}");
+                let there = as_said(has, on.at(since + 1), near);
+                assert!(there, "{clock:?} {all:?} at {end}: {has:?}");
             }
         }
     }
