@@ -109,22 +109,17 @@ struct Kept {
     cost: f64,
 }
 
-/// The bits of matrices where `on` are the decorrelators that a decoder has on. What was
-/// wanted of another can have come to no row: then it is not turned on, and takes none.
+/// The bits of matrices with the decorrelators on that have a row in them, and those
+/// that a decoder has `on`: whatever is counted or chosen goes by this alone.
 fn bits(
     matrices: &mut Matrices,
     on: &[bool; MAX_DECORRELATORS],
     before: Option<&Matrices>,
 ) -> Taken {
-    let objects = &matrices.objects;
-    let unused = |d: usize| !on[d] && objects.iter().all(|rows| rows.wet[d].is_none());
-    let enabled = matrices.enabled.iter().enumerate();
-    let less = enabled.filter(|&(d, &on)| on && unused(d)).count() * objects.len();
-    let bits = matrices.code(before);
-    Taken {
-        alone: bits.alone - less,
-        mixed: bits.mixed - less,
+    for (d, enabled) in matrices.enabled.iter_mut().enumerate() {
+        *enabled = on[d] || matrices.objects.iter().any(|rows| rows.wet[d].is_some());
     }
+    matrices.code(before)
 }
 
 impl Trellis {
@@ -229,16 +224,6 @@ impl Trellis {
         if let Some(held) = heard.map(|(_, held)| held).or(before) {
             self.on[..held.enabled.len()].copy_from_slice(&held.enabled);
         }
-        for matrices in [
-            &mut self.chosen,
-            &mut self.fitting,
-            &mut self.over,
-            &mut self.alone,
-            &mut self.best,
-        ] {
-            let count = matrices.enabled.len();
-            matrices.enabled.copy_from_slice(&self.on[..count]);
-        }
         let filling = heard.and_then(|heard| Some((self.filling.take()?, heard)));
         let wanted = match filling {
             Some((mut filling, heard)) => {
@@ -255,10 +240,7 @@ impl Trellis {
                 wanted
             }
         };
-        for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
-            *on = self.on[d] || self.chosen.objects.iter().any(|o| o.wet[d].is_some());
-        }
-        self.chosen.code(before);
+        bits(&mut self.chosen, &self.on, before);
         wanted
     }
 
@@ -344,7 +326,7 @@ impl Trellis {
             }
         }
         let stale = self.error() > STALE * first || self.astray(&reached, heard);
-        if filled && !stale && self.chosen.code(before).least() <= most {
+        if filled && !stale && bits(&mut self.chosen, &self.on, before).least() <= most {
             keep(self);
         }
         swap(&mut self.best, &mut self.chosen);
@@ -394,36 +376,12 @@ impl Trellis {
             *end = price;
         }
         swap(&mut self.fitting, &mut self.chosen);
-        loop {
-            self.fill(before, most);
-            while self.squeeze(before, most) {}
-            // What is not paid for one after all can be spent on the others.
-            if !self.turn_off() {
-                break;
-            }
-        }
+        self.fill(before, most);
+        while self.squeeze(before, most) {}
     }
 
-    /// Turn off the decorrelators that have no row in what is chosen, but those that a
-    /// decoder has on, and want none of them any more. Whether there was one.
-    fn turn_off(&mut self) -> bool {
-        let mut any = false;
-        for (d, on) in self.chosen.enabled.iter_mut().enumerate() {
-            let mut rows = self.chosen.objects.iter();
-            if *on && !self.on[d] && rows.all(|rows| rows.wet[d].is_none()) {
-                *on = false;
-                any = true;
-                let over = self.over.objects.iter_mut();
-                over.for_each(|rows| rows.wet[d] = None);
-            }
-        }
-        any
-    }
-
-    /// Have the objects want this of the decorrelators, or nothing. Those of which
-    /// something is wanted are on, with those that a decoder has on.
+    /// Have the objects want this of the decorrelators, or nothing.
     fn fill_in(&mut self, wanted: Option<&Wanted>) {
-        let mut enabled = self.on;
         for (o, object) in self.objects.iter_mut().enumerate() {
             let wet = &mut object.wet;
             let Some(wanted) = wanted else {
@@ -434,21 +392,7 @@ impl Trellis {
             };
             wet.best.copy_from_slice(&wanted.best[o]);
             wet.worth.copy_from_slice(&wanted.worth[o]);
-            let rows = wet.best.chunks_exact(BANDS);
-            for (on, best) in enabled.iter_mut().zip(rows) {
-                *on |= best.iter().any(|&best| best != 0.0);
-            }
             object.take_wet_rows();
-        }
-        for matrices in [
-            &mut self.chosen,
-            &mut self.fitting,
-            &mut self.over,
-            &mut self.alone,
-            &mut self.best,
-        ] {
-            let on = matrices.enabled.iter_mut().zip(enabled);
-            on.for_each(|(on, enabled)| *on = enabled);
         }
     }
 
@@ -476,16 +420,13 @@ impl Trellis {
             }
         }
         for whole in [true, false] {
-            // These turn no decorrelator on, and need no bits for another.
-            let count = self.chosen.enabled.len();
-            self.chosen.enabled.copy_from_slice(&self.on[..count]);
             for (rows, held) in self.chosen.objects.iter_mut().zip(&self.over.objects) {
                 rows.copy(held);
                 if !whole {
                     rows.clear();
                 }
             }
-            if whole && self.chosen.code(before).least() > most {
+            if whole && bits(&mut self.chosen, &self.on, before).least() > most {
                 continue;
             }
             if !whole {
@@ -583,11 +524,13 @@ impl Trellis {
             self.list(o, before);
         }
         loop {
-            let bits = self.chosen.code(before);
+            let bits = bits(&mut self.chosen, &self.on, before);
+            let flags = self.flags(None);
             let (mut value, mut best) = (LEAST_PRICE, None);
             for (o, moves) in self.moves.iter().enumerate() {
                 for (signal, &(less, taken)) in moves.iter().enumerate() {
-                    let taken = bits.with(self.taken[o], taken).least();
+                    let rows = bits.with(self.taken[o], taken).least();
+                    let taken = rows + self.flags(Some((o, signal))) - flags;
                     let each = less / taken.saturating_sub(bits.least()).max(1) as f64;
                     if taken <= most && each > value {
                         (value, best) = (each, Some((o, signal)));
@@ -598,6 +541,23 @@ impl Trellis {
             self.chosen.objects[o].take(&self.over.objects[o], signal);
             self.list(o, before);
         }
+    }
+
+    /// The bits that say of each object which decorrelators are in it, as chosen or once
+    /// a row of `over` or all are taken in one: [`Self::list`].
+    fn flags(&self, taken: Option<(usize, usize)>) -> usize {
+        let on = |&d: &usize| {
+            let mut objects = self.chosen.objects.iter().enumerate();
+            self.on[d]
+                || objects.any(|(o, rows)| {
+                    let (dry, count) = (rows.rows.len(), rows.count());
+                    let takes = |row| row == dry + d || row == count;
+                    let over = taken.is_some_and(|(to, row)| to == o && takes(row));
+                    let rows = if over { &self.over.objects[o] } else { rows };
+                    rows.wet[d].is_some()
+                })
+        };
+        (0..self.chosen.enabled.len()).filter(on).count() * self.objects.len()
     }
 
     /// For each row of `over` in an object, and for all of them, how much less
@@ -658,7 +618,7 @@ impl Trellis {
     /// worth less a bit. Whether there was one.
     fn squeeze(&mut self, before: Option<&Matrices>, most: usize) -> bool {
         let (chosen, over, room) = (&mut self.chosen, &self.over, &mut self.room);
-        let bits = chosen.code(before);
+        let bits = bits(chosen, &self.on, before);
         // One more in frequency, and in time.
         let left = [
             most.saturating_sub(bits.alone.min(bits.mixed + 1)),
@@ -693,6 +653,12 @@ impl Trellis {
                 let before = before.map(|before| &before.objects[o]);
                 let before = before.filter(|before| before.quantiser == quantiser);
                 for index in all.clone().filter(out) {
+                    // The first of a decorrelator turns it on.
+                    let wet = index.checked_sub(object.signals);
+                    let flags = match wet.is_some_and(|d| !chosen.enabled[d]) {
+                        true => self.objects.len(),
+                        false => 0,
+                    };
                     let steps = object.steps(index, quantiser);
                     let row = object.row_problem(index, &[0; BANDS], quantiser, &room.slopes);
                     // No codeword has less than a bit.
@@ -706,9 +672,10 @@ impl Trellis {
                         .zip(left)
                         .take(1 + usize::from(known.is_some()))
                     {
+                        let left = left.saturating_sub(flags);
                         let found = row.within(&now, steps, known, left, &mut self.paths);
                         let Some(values) = found else { continue };
-                        let taken = steps.row_bits(known.as_ref(), &values);
+                        let taken = steps.row_bits(known.as_ref(), &values) + flags;
                         let each = -row.error(&values) / taken as f64;
                         if each > value {
                             (value, best) = (each, Some((o, index, quantiser, values)));
