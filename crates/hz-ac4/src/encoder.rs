@@ -567,8 +567,6 @@ impl Encoder {
         let mut begun = self.done.pop().unwrap_or_else(new);
         self.waiting += 1;
         self.most_waiting = self.most_waiting.max(self.waiting);
-        // For all that wait to come back, as they do once no other is begun.
-        self.done.reserve(self.most_waiting - self.done.len());
         begun.reserve = reserve;
         begun.independent = independent;
         begun.sequence_counter = self.sequence_counter;
@@ -661,6 +659,12 @@ impl Encoder {
         assert!(!begun.independent || before.is_none());
         begun.matrices(|out| matrices.write(before, out));
         self.finish_into(begun, raw)
+    }
+
+    /// Hold room for so many frames to come back, as those that wait do once no other
+    /// is begun.
+    pub(crate) fn hold(&mut self, frames: usize) {
+        self.done.reserve(frames.saturating_sub(self.done.len()));
     }
 
     /// A frame that has its matrices.
@@ -1036,6 +1040,12 @@ mod tests {
             );
         }
         assert_eq!(encoder.done.len(), 1);
+        // Nor does one that never comes back.
+        let room = encoder.done.capacity();
+        for _ in 0..20 {
+            drop(encoder.begin(&signals, &updates, &updates, 1000).unwrap());
+        }
+        assert_eq!(encoder.done.capacity(), room);
     }
 
     #[test]

@@ -199,6 +199,7 @@ impl Parametric {
             || push_objects(fitter, kept, slots),
         );
         self.waiting.extend(begun);
+        self.encoder.hold(self.waiting.len());
         for (kept, decoded) in self.downmix.iter_mut().zip(self.encoder.decoded()) {
             kept.extend_from_slice(decoded);
         }
