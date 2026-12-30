@@ -292,9 +292,10 @@ another number of decorrelators than before, which asks the same.
 **When metadata meets the sound.** Part 1 table 188 delays the control data by a
 frame and the downmix by 352 samples; MacinDecode delays the downmix by six more
 time slots, 384 samples, whether there is A-SPX or not. So the matrix of frame *f*
-starts to act 1312 samples into the downmix of frame *f*, and what comes before in
-the first frame is never heard as objects. The LFE goes through no matrix, and is
-whole. baka-ac4 delays neither, and starts at 0.
+starts to act 1312 samples into the downmix of frame *f*. Of what comes before in the
+first frame, objects have only the end, as far as the banks spread it over that
+boundary (below). The LFE goes through no matrix, and is whole. baka-ac4 delays
+neither, and starts at 0.
 
 Counted from what the encoder is given, whose transform is two frames late, the
 matrix of frame *f* acts from input sample `2048·(f − 1) − 736` on, as far as its

@@ -89,6 +89,7 @@ impl Fitter {
     /// # Panics
     /// As that, and without a crossover.
     pub fn push_over(&mut self, downmix: &[&[f32]], over: &[&[f32]], objects: &[&[f32]]) {
+        assert!(!over.is_empty(), "what is over a crossover");
         self.estimator.push(downmix, over, objects);
     }
 
@@ -155,12 +156,11 @@ impl Fitter {
     /// # Panics
     /// If they are of another number of signals, objects or decorrelators.
     pub fn hold(&mut self, matrices: Matrices) {
-        let shape = |matrices: &Matrices| {
-            let rows = |object: &ObjectRows| (object.rows.len(), object.wet.len());
-            let objects = matrices.objects.iter().map(rows);
-            (matrices.enabled.len(), objects.collect::<Vec<_>>())
-        };
-        assert_eq!(shape(&matrices), shape(&self.held), "another shape");
+        let rows = |object: &ObjectRows| (object.rows.len(), object.wet.len());
+        let [given, held] =
+            [&matrices, &self.held].map(|matrices| matrices.objects.iter().map(rows));
+        let same = given.eq(held) && matrices.enabled.len() == self.held.enabled.len();
+        assert!(same, "another shape");
         self.held = matrices;
         self.take_gains();
     }
@@ -231,6 +231,11 @@ mod tests {
         [signals, objects]
     }
 
+    /// A frame of each.
+    fn of(all: &[Vec<f32>], frame: usize) -> Vec<&[f32]> {
+        all.iter().map(|x| &x[frame * FRAME..][..FRAME]).collect()
+    }
+
     /// Every frame's matrices and the ratio of each object to its error in what
     /// a decoder makes of them, frame by frame.
     fn fit(
@@ -255,15 +260,7 @@ mod tests {
         let mut fitted = Vec::new();
         let mut all = vec![Vec::new(); outputs];
         for given in 0..frames {
-            let of = |all: &[Vec<f32>], frame: usize| -> Vec<Vec<f32>> {
-                let frame = |x: &Vec<f32>| x[frame * FRAME..][..FRAME].to_vec();
-                all.iter().map(frame).collect()
-            };
-            let [now, then] = [signals, objects].map(|all| of(all, given));
-            let slices = |all: &[Vec<f32>]| -> Vec<&'static [f32]> {
-                all.iter().map(|x| &*x.clone().leak()).collect()
-            };
-            fitter.push(&slices(&now), &slices(&then));
+            fitter.push(&of(signals, given), &of(objects, given));
             while fitter.ready() {
                 let frame = fitted.len();
                 let before = fitter.held().clone();
@@ -275,7 +272,7 @@ mod tests {
                 let taken = matrices.bits(before);
                 assert!(taken <= limit && taken <= fitter.wanted());
                 assert!(taken == fitter.wanted() || fitter.wanted() > limit);
-                let made = upmix.frame(&slices(&of(signals, frame)), &matrices);
+                let made = upmix.frame(&of(signals, frame), &matrices);
                 all.iter_mut().zip(made).for_each(|(all, x)| all.extend(x));
                 let ratios = made.iter().zip(objects).map(|(made, object)| {
                     let (mut energy, mut error) = (1e-12, 1e-12);
@@ -1087,6 +1084,19 @@ mod tests {
         let (quiet, loud) = (given(14), given(24));
         let same = quiet.iter().zip(&loud).take_while(|(a, b)| a == b).count();
         assert_eq!(same, LOUD);
+    }
+
+    /// Nothing over a crossover is refused with one and without, and is not taken.
+    #[test]
+    fn samples_over_a_crossover_need_both() {
+        let samples = noise(1, 3 * FRAME);
+        let groups = Extension::above(9_000).groups();
+        for groups in [None, Some(&groups)] {
+            let mut fitter = Fitter::with_crossover(1, 1, 0, groups);
+            let push = || fitter.push_over(&[&samples], &[], &[&samples]);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(push)).is_err());
+            assert!(!fitter.ready());
+        }
     }
 
     /// Those that were held when the last were given, whatever was held in between; and
