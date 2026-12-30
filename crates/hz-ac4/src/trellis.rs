@@ -1752,7 +1752,7 @@ mod tests {
                 let most = match (seed % 3, before) {
                     // All there is to have, then what the same again takes.
                     (0, None) => header + 4000,
-                    (0, Some(before)) => before.bits(Some(before)).max(header + 20),
+                    (0, Some(_)) => held.clone().code(before).least().max(header + 20),
                     _ => header + [40, 150, 400, 4000][(frame + seed as usize) % 4],
                 };
                 let wet = |object: &ObjectRows| object.wet.iter().any(Option::is_some);
@@ -1817,8 +1817,9 @@ mod tests {
                         }
                     }
                     let stale = trellis.error() > STALE * first || trellis.astray(&reached, heard);
-                    let again = trellis.chosen.clone();
-                    if held.objects.iter().any(wet) && !stale && again.bits(before) <= most {
+                    let mut again = trellis.chosen.clone();
+                    let fits = again.code(before).least() <= most;
+                    if held.objects.iter().any(wet) && !stale && fits {
                         let again = error(&mut trellis, &again);
                         assert!(
                             with <= again * (1.0 + 1e-9),
