@@ -661,6 +661,12 @@ impl Encoder {
         self.finish_into(begun, raw)
     }
 
+    /// Hold room for so many frames to come back, as those that wait do once no other
+    /// is begun.
+    pub(crate) fn hold(&mut self, frames: usize) {
+        self.done.reserve(frames.saturating_sub(self.done.len()));
+    }
+
     /// A frame that has its matrices.
     fn finish_into(&mut self, mut begun: Begun, raw: &mut Vec<u8>) -> bool {
         let Begun {
@@ -1034,6 +1040,12 @@ mod tests {
             );
         }
         assert_eq!(encoder.done.len(), 1);
+        // Nor does one that never comes back.
+        let room = encoder.done.capacity();
+        for _ in 0..20 {
+            drop(encoder.begin(&signals, &updates, &updates, 1000).unwrap());
+        }
+        assert_eq!(encoder.done.capacity(), room);
     }
 
     #[test]

@@ -9,7 +9,7 @@ is written and whose reading it is.
   AC-4 decoder (LEGAL.md §2). That decoder agreeing proves nothing.
 - **Seen**: a decoder whose authors read the text for themselves,
   MacinDecode or baka-ac4, takes it as written. They were run as binaries on
-  the streams of the whole encoder, of which this crate has a part so far.
+  streams of this encoder.
 
 The first rule is to not write what can be read in two ways.
 
