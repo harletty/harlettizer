@@ -1,10 +1,12 @@
 //! `harlettizer ac4`: a master's objects as an AC-4 stream, by A-JOC.
 //!
 //! There is no command yet: here is what it reads of a master, how loud that is
-//! ([`level`]), and where its elements are ([`updates`]).
+//! ([`level`]), where its elements are ([`updates`]), and how its frames get to a
+//! file ([`output`]).
 #![allow(dead_code)]
 
 mod level;
+mod output;
 mod updates;
 
 use crate::stop;

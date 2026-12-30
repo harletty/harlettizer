@@ -51,6 +51,7 @@ hz-io = { path = "crates/hz-io" }
 hz-matroska = { path = "crates/hz-matroska" }
 hz-meta = { path = "crates/hz-meta" }
 hz-mlp = { path = "crates/hz-mlp" }
+hz-mp4 = { path = "crates/hz-mp4" }
 hz-opus = { path = "crates/hz-opus" }
 hz-programme = { path = "crates/hz-programme" }
 hz-render = { path = "crates/hz-render" }

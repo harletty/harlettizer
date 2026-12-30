@@ -271,6 +271,7 @@ dependencies = [
  "hz-matroska",
  "hz-meta",
  "hz-mlp",
+ "hz-mp4",
  "hz-programme",
  "hz-render",
  "libc",
