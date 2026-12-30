@@ -564,7 +564,11 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
         Part::Object { keyframes, .. } => Some(&keyframes[..]),
         _ => None,
     });
-    let gains = Gains::new(updates, source.frames());
+    // A mix alone reads them.
+    let gains = match folding {
+        true => Gains::new(updates, source.frames()),
+        false => Gains::default(),
+    };
     let precision = if config.curves {
         in_step(&mut parts, &source, config.cluster.is_some());
         Precision::Extended
@@ -934,8 +938,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             // own is: a second `Scene` because a weighted one carries filter
             // state and these two are reading different spans, each of them
             // contiguous.
-            // And so do the paths it reads the gains of.
-            let mut ahead_gains = fold.gains.clone();
+            // And so do the paths it reads the gains of, for a clustering: an
+            // overlay looks at nothing ahead.
+            let mut ahead_gains = match &fold.shape {
+                Shape::Clustered(_) => fold.gains.clone(),
+                Shape::Overlaid(_) => Gains::default(),
+            };
             let mut ahead_scene = Scene::weighed(sample_rate, config.mixing.weighing)
                 .map_err(|why| Error::unsupported(input, why.to_string()))?;
 

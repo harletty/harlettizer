@@ -415,18 +415,9 @@ pub fn keyframes_of(
     let mut out = Vec::with_capacity(placed.len());
     for placed in placed {
         let block = placed.block;
-        let position = match placed.position {
-            Position::Cartesian { x, y, z } => [x, y, z],
-            // Sphere onto cube, BS.2127-0 §10.
-            Position::Polar {
-                azimuth,
-                elevation,
-                distance,
-            } => hz_core::coords::polar_to_cartesian(azimuth, elevation, distance),
-        };
         out.push(Keyframe {
             sample_pos: placed.start,
-            position,
+            position: placed.position.on_cube(),
             gain: block.gain.unwrap_or(1.0),
             ramp_samples: placed.ramp,
             spread: block.width.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -763,6 +754,46 @@ mod tests {
         let mut endless = block(0, 0.5, None);
         endless.duration = None;
         assert_eq!(ramps(vec![endless, block(5000, 1.0, None)]), [0, 1000, 0]);
+    }
+
+    /// An object that is where a block puts it takes no time to get there: be the
+    /// block before cut short by it, or the same place written another way.
+    #[test]
+    fn a_block_where_the_object_is_already_moves_nothing() {
+        let ramps = |blocks: [(u64, u64, Position); 3]| -> Vec<(u64, u32)> {
+            let blocks = blocks.map(|(start, length, position)| AudioBlockFormat {
+                rtime: Some(Time::at_sample(start, 48_000)),
+                duration: Some(Time::at_sample(length, 48_000)),
+                position: Some(position),
+                ..AudioBlockFormat::default()
+            });
+            let keyframes = keyframes_of(&channel_format(blocks.to_vec()), None, 48_000);
+            let ramp = |k: &Keyframe| (k.sample_pos, k.ramp_samples);
+            keyframes.iter().map(ramp).collect()
+        };
+        let at = |x| Position::Cartesian { x, y: 0.0, z: 0.0 };
+        let cut = [
+            (0, 1000, at(0.0)),
+            (1000, 900, at(1.0)),
+            (1500, 1000, at(1.0)),
+        ];
+        assert_eq!(ramps(cut), [(0, 0), (1000, 500), (1500, 0)]);
+        let still = [(0, 1500, at(1.0)), (1000, 900, at(1.0)), (1500, 9, at(1.0))];
+        assert_eq!(ramps(still), [(0, 0), (1000, 0), (1500, 0)]);
+        for (elevation, azimuths) in [(90.0, [0.0, 90.0, -30.0]), (0.0, [180.0, -180.0, 180.0])] {
+            let mut start = 0;
+            let same = azimuths.map(|azimuth| {
+                let distance = 1.0;
+                let place = Position::Polar {
+                    azimuth,
+                    elevation,
+                    distance,
+                };
+                start += 1000;
+                (start - 1000, 1000, place)
+            });
+            assert_eq!(ramps(same), [(0, 0), (1000, 0), (2000, 0)]);
+        }
     }
 
     /// The blocks of an object count from its start.

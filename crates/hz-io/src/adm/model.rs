@@ -111,6 +111,21 @@ pub enum Position {
     },
 }
 
+impl Position {
+    /// Where that is in the room: sphere onto cube, BS.2127-0 §10. Overhead it is
+    /// one place whatever the azimuth.
+    pub fn on_cube(self) -> [f64; 3] {
+        match self {
+            Self::Cartesian { x, y, z } => [x, y, z],
+            Self::Polar {
+                azimuth,
+                elevation,
+                distance,
+            } => hz_core::coords::polar_to_cartesian(azimuth, elevation, distance),
+        }
+    }
+}
+
 /// Whether an object jumps to its next position or slides there.
 ///
 /// The flag alone means "jump instantly"; with an interpolation length it
@@ -259,14 +274,18 @@ impl AudioChannelFormat {
             let touches = index
                 .checked_sub(1)
                 .is_some_and(|before| !clock.gap(blocks[before], block));
-            let ramp = block.ramp(position, out.last().filter(|_| touches), clock);
             let start = clock.sample([block.rtime]);
-            if let Some(last) = out.last_mut() {
-                if last.slides() && touches && std::ptr::eq(last.block, blocks[index - 1]) {
-                    // The end of the one and the start of the other are one moment,
-                    // however the two were rounded.
-                    last.ramp = u32::try_from(start - last.start).unwrap_or(u32::MAX);
-                }
+            if let Some(last) = out.last_mut()
+                && last.slides()
+                && touches
+                && std::ptr::eq(last.block, blocks[index - 1])
+            {
+                // The end of the one and the start of the other are one moment,
+                // however the two were rounded.
+                last.ramp = u32::try_from(start - last.start).unwrap_or(u32::MAX);
+            }
+            let ramp = block.ramp(position, out.last().filter(|_| touches), clock);
+            if let Some(last) = out.last() {
                 let arrives = last.arrives();
                 let own = ramp > 0 && block.jumps();
                 if start > arrives || start == arrives && own {
@@ -396,14 +415,10 @@ impl AudioBlockFormat {
             let taken = jump.interpolation_length;
             return length(taken.map_or(0, |taken| taken.to_samples(clock.sample_rate)));
         }
-        let Some(&Placed {
-            block: previous,
-            position: from,
-            ..
-        }) = previous
-        else {
+        let Some(last) = previous else {
             return 0;
         };
+        let previous = last.block;
         let taken = match previous.jump_position.filter(|jump| jump.flag) {
             Some(jump) => jump.interpolation_length,
             None => previous.duration,
@@ -417,12 +432,17 @@ impl AudioBlockFormat {
         let beside = [taken, previous.duration, self.rtime].into_iter().flatten();
         let taken_short = beside.max_by_key(|time| time.cut_short());
         let up = Some(cut_short([previous.rtime, taken_short]));
-        let arrived = clock.sample([previous.rtime, taken])
-            <= clock.sample([self.rtime, up]).saturating_add(1);
+        // Or this block has cut its way short: see [`AudioChannelFormat::placed`].
+        let arrived = last.arrives() <= start
+            || clock.sample([previous.rtime, taken])
+                <= clock.sample([self.rtime, up]).saturating_add(1);
         // An object is no larger than the room: as degrees most widths are more.
         let size = |b: &Self| b.width.unwrap_or(0.0).clamp(0.0, 1.0);
         let state = |b: &Self| (b.gain.unwrap_or(1.0), size(b));
-        if arrived && from == position && state(previous) == state(self) {
+        if arrived
+            && last.position.on_cube() == position.on_cube()
+            && state(previous) == state(self)
+        {
             0
         } else {
             length(clock.sample([self.rtime, self.duration]) - start)
