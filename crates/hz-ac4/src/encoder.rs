@@ -4,7 +4,7 @@
 //! fit what they leave. At a constant rate every frame has the size the caller
 //! asked for, and zeros fill the rest: `fill_bits` inside `audio_size` (TS 103
 //! 190-2 §6.2.2.2). With a reserve that size is the most of their mean
-//! ([`crate::reserve`]), and only what there is no room to save is filled.
+//! ([`Settings::reserve_frames`]), and only what there is no room to save is filled.
 
 use crate::ajoc::{self, Matrices};
 use crate::aspx::{Groups, Interval};
