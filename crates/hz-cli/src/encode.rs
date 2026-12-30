@@ -2714,8 +2714,9 @@ fn watched(overlaid: &Overlaid) -> Vec<usize> {
 /// it did not. `at` is the sample the payload takes effect at, and a source in
 /// a spare element wants what is left of its ramp there: once it has arrived it
 /// slows no kept element down, and it stays on its path when one is what the
-/// payload is for. Unless a kept element asks for longer: they want what a plain
-/// encode of them does ([`ramp_on`]).
+/// payload is for. Unless a kept element asks for longer: they want the ramp of
+/// their last update, over or not. A payload that says what the last one said is not
+/// written, so an update that changes nothing leaves them on their way.
 ///
 /// `at` is `None` when every object is stated at moments they all share, as
 /// [`curve`] states them: the ramp of the last update is then the sources' as
@@ -2738,7 +2739,7 @@ fn overlay_payload(
     let kept = states[..overlaid.elements]
         .iter()
         .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
-        .map(|(_, state)| at.map_or(state.ramp_samples, |at| ramp_on(state, at)));
+        .map(|(_, state)| state.ramp_samples);
     let slotted = overlaid.slots.iter().map(|index| {
         let (_, state) = &states[overlaid.elements + index];
         match at {
@@ -5387,6 +5388,62 @@ mod tests {
             assert_eq!((to, start + ramp), (1.0, 2560));
             assert!((from - (2.0 * (start - 1280) as f64 / 1280.0 - 1.0)).abs() < 1e-9);
         }
+    }
+
+    /// An overlay writes nothing where an element says again what it said, so one on
+    /// its way goes on: also where the last ramp of another, long over, is longer than
+    /// what is left to go.
+    #[test]
+    fn an_overlay_leaves_an_element_on_its_way() {
+        let mut parts = overlay_parts(&[[0.0, 1.0, 0.0]]);
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let kept = [
+            [update(0, -1.0, 0), update(1280, 1.0, 1280)],
+            [update(0, 0.0, 0), update(160, 1.0, 960)],
+            [update(0, 0.0, 0), update(1920, 0.0, 0)],
+        ];
+        for (part, path) in parts[1..].iter_mut().zip(kept) {
+            let Part::Object { keyframes, .. } = part else {
+                panic!("an object")
+            };
+            *keyframes = path.to_vec();
+        }
+        let fold = overlay_fold(&parts, 1, parts.len() - 1);
+        let Shape::Overlaid(overlaid) = &fold.shape else {
+            panic!("an overlay")
+        };
+        let mut live: Vec<Live> = (0..parts.len())
+            .map(|part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            })
+            .collect();
+        let mut written = |at| {
+            assert!(advance(&mut live, &parts, at));
+            let states: Vec<_> = live.iter().map(|e| (e.part_index, e.state)).collect();
+            let mut scratch = ObjectAudioMetadata {
+                lfe: false,
+                blocks: Vec::new(),
+            };
+            let (path, precision) = (std::path::Path::new("a master"), Precision::Standard);
+            overlay_payload(
+                overlaid,
+                path,
+                &parts,
+                &states,
+                precision,
+                Some(at),
+                &mut scratch,
+            )
+            .expect("a payload")
+        };
+        assert!(written(1280) == written(1920));
     }
 
     #[test]
