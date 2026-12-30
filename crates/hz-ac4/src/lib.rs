@@ -43,6 +43,7 @@ pub mod dsi;
 mod estimate;
 pub mod extender;
 pub mod extension;
+mod fitter;
 pub mod frame;
 mod framing;
 mod huffman;
@@ -72,11 +73,18 @@ mod wet;
 mod wide;
 
 pub use downmix::Signals;
+pub use fitter::Fitter;
 pub use mdct::DELAY;
 pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
 
 /// 18 dB over full scale: what a sample is held to.
 pub const INPUT_LIMIT: f32 = 8.0;
+
+/// The matrices given with frame `f` are those a decoder reaches in the frame of
+/// its downmix that starts this many samples after `f`: it mixes a frame later,
+/// and has its downmix 352 samples and six time slots late by then,
+/// docs/ac4-notes.md.
+pub const MATRIX_LEAD: usize = FRAME_LENGTH as usize - 352 - extender::DELAY * qmf::SUBBANDS;
 
 /// Something the shape of stream written here cannot carry, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
