@@ -337,6 +337,9 @@ fn a_parametric_encoder_allocates_nothing_for_a_frame() {
             let allocated = ALLOCATIONS.get() - before;
             assert!(f < 4 || allocated == 0, "{allocated} in frame {f}");
         }
+        let before = ALLOCATIONS.get();
         while encoder.flush(&mut raw).is_some() {}
+        let allocated = ALLOCATIONS.get() - before;
+        assert_eq!(allocated, 0, "in the frames that waited");
     }
 }

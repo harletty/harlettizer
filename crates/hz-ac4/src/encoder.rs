@@ -567,6 +567,8 @@ impl Encoder {
         let mut begun = self.done.pop().unwrap_or_else(new);
         self.waiting += 1;
         self.most_waiting = self.most_waiting.max(self.waiting);
+        // For all that wait to come back, as they do once no other is begun.
+        self.done.reserve(self.most_waiting - self.done.len());
         begun.reserve = reserve;
         begun.independent = independent;
         begun.sequence_counter = self.sequence_counter;
