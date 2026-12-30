@@ -34,7 +34,7 @@ pub const SPAN: u64 = 1280;
 ///
 /// An update whose ramp crosses none is the caller's own, untouched. A ramp
 /// that the next update cuts short stops there, and so does one still going
-/// at `end`, where the programme does.
+/// at `end`, where the programme does, wherever in a `span` that is.
 pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
     let mut sorted = keyframes.to_vec();
     sorted.sort_by_key(|k| k.sample_pos);
@@ -47,7 +47,7 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
         let stops = stops(&sorted, index).min(end);
         // One that never gets going says where the object was before it: it
         // stays.
-        if boundary(start, span) >= arrives || stops <= start {
+        if boundary(start, span).min(end) >= arrives || stops <= start {
             out.push(*keyframe);
             continue;
         }
@@ -57,15 +57,131 @@ pub fn short_ramps(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe>
             let state = arriving(segments, to);
             out.push(Keyframe {
                 sample_pos: at,
-                position: state.position,
-                gain: state.gain,
                 ramp_samples: (to - at) as u32,
-                ..*keyframe
+                ..state.update(keyframe)
             });
             at = to;
         }
     }
     out
+}
+
+/// The same path, with one update more where a ramp ends and nothing follows at
+/// once: that the object is there now, and asks for no time. A payload has one
+/// ramp for all of its objects, and takes the longest that those in force ask.
+///
+/// The keyframes are in order. The programme is over at `end`.
+pub fn settled(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+    let mut out = Vec::with_capacity(keyframes.len());
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        out.push(*keyframe);
+        let arrives = stops(keyframes, index);
+        let next = keyframes.get(index + 1).map_or(end, |k| k.sample_pos);
+        if keyframe.ramp_samples > 0 && arrives < next.min(end) {
+            out.push(Keyframe {
+                sample_pos: arrives,
+                ramp_samples: 0,
+                ..*keyframe
+            });
+        }
+    }
+    out
+}
+
+/// The same path, with one update more where a ramp longer than [`LONGEST`] ends, or
+/// is cut short, if no other as long takes over there: that the object has got that
+/// far, and asks for no time. Once such a ramp is cut in shorter ones no length
+/// tells it from the ramps of a master set, and that does: see [`glides`].
+///
+/// The programme is over at `end`, and what starts from there on is not cut like the
+/// rest. The last ramp before it is so ended too where it goes on in one after it, if
+/// it is a move ([`stepped`]).
+///
+/// The keyframes are in order.
+pub fn ended(keyframes: &[Keyframe], end: u64) -> Vec<Keyframe> {
+    let path = Path::new(keyframes);
+    let heard = keyframes.partition_point(|k| k.sample_pos < end);
+    let moves = stepped(keyframes, end);
+    let mut out = Vec::with_capacity(keyframes.len() + 1);
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        out.push(*keyframe);
+        let next = keyframes.get(index + 1);
+        let stops = stops(keyframes, index);
+        let is_over = if keyframe.ramp_samples > LONGEST {
+            let stops = stops.min(end);
+            let next = next.filter(|k| k.sample_pos == stops);
+            let goes_on = next.is_some_and(|k| {
+                k.ramp_samples == 0 || (k.ramp_samples > LONGEST && index + 1 < heard)
+            });
+            (keyframe.sample_pos < stops && !goes_on).then_some(stops)
+        } else {
+            let goes_on = next.is_some_and(|k| k.ramp_samples > 0) && joined(&keyframes[index..]);
+            (index + 1 == heard && moves && goes_on).then_some(stops)
+        };
+        if let Some(stops) = is_over {
+            let state = arriving(path.segments(), stops);
+            out.push(Keyframe {
+                sample_pos: stops,
+                ramp_samples: 0,
+                ..state.update(keyframe)
+            });
+        }
+    }
+    out
+}
+
+/// Whether the ramp of the first of these updates ends where the next one is.
+fn joined(keyframes: &[Keyframe]) -> bool {
+    let [one, next, ..] = keyframes else {
+        return false;
+    };
+    let ramp = u64::from(one.ramp_samples);
+    ramp > 0 && one.sample_pos.saturating_add(ramp) == next.sample_pos
+}
+
+/// Whether an object goes all the way to where an update has it, and is not sent
+/// there for the update's sake: a ramp ends where the next update has none. A
+/// description's block that moves an object all through itself reads so
+/// ([`hz_io::adm::model::AudioChannelFormat::placed`]), and so does the master set
+/// it is converted to. What a master set says of its own is the ramp to an update's
+/// place, over long before the next, or with the programme if it is the last.
+///
+/// The keyframes are in order.
+pub fn glides(keyframes: &[Keyframe]) -> bool {
+    let mut each = keyframes.windows(2);
+    each.any(|two| joined(two) && two[1].ramp_samples == 0)
+}
+
+/// Whether [`in_blocks`] has an object's path in short ramps, in a programme that is
+/// over at `end`: by the ramps that start before that, as nothing else is heard.
+///
+/// Moves that follow one another without a pause are one, and only the update after the
+/// last says that they are moves. It counts wherever it is, for a programme that is cut
+/// short to be the start of the whole one.
+pub fn stepped(keyframes: &[Keyframe], end: u64) -> bool {
+    let heard = keyframes.partition_point(|k| k.sample_pos < end);
+    let from_last = keyframes[heard.saturating_sub(1)..].windows(2);
+    let after = from_last.take_while(|two| joined(two)).count();
+    let said = if heard > 0 { heard + after } else { 0 };
+    too_long(&keyframes[..heard]) || glides(&keyframes[..said])
+}
+
+/// An object's updates as a mix takes them that has it, all through a block, where
+/// it is as the block ends. One that an update moves all the way to the next
+/// ([`glides`]), or for longer than a payload can say ([`too_long`]), would be there
+/// long before it is: its path is in short ramps, and it asks for no time once
+/// there, or every later jump of another object would take as long as the last of
+/// them. Any other is as the master has it.
+///
+/// Where it is only: how loud it is changes on its samples
+/// ([`crate::path::Gains`]). A block ends at a multiple of `span`, which is [`SPAN`]
+/// for an encoder, or at `end`, where the programme does.
+pub fn in_blocks(keyframes: &[Keyframe], span: u64, end: u64) -> Vec<Keyframe> {
+    if stepped(keyframes, end) {
+        settled(&short_ramps(keyframes, span, end), end)
+    } else {
+        keyframes.to_vec()
+    }
 }
 
 /// The longest ramp a payload of object metadata states outright.
@@ -145,10 +261,8 @@ fn divided(
             let state = arriving(segments, to);
             out.push(Keyframe {
                 sample_pos: at,
-                position: state.position,
-                gain: state.gain,
                 ramp_samples: (to - at) as u32,
-                ..*keyframe
+                ..state.update(keyframe)
             });
         }
     }
@@ -180,10 +294,11 @@ fn arriving(segments: &[Segment], t: u64) -> State {
 /// has it at the next, over the samples in between.
 ///
 /// The moments are those a path bends at, and the multiples of `span` while
-/// anything moves. Where several fall in one unit the first is taken, which
-/// is out by less than a unit — unless an object jumps in it, when the jump
-/// is: everything is then stated at once, as it is at the unit's end, and
-/// moves on from there.
+/// anything moves. Where several fall in one unit the first is taken, which is
+/// out by less than a unit, or by as much as `span` where what bends after it
+/// is the end of a move — unless an object jumps in it, when the jump is:
+/// everything is then stated at once, as it is at the unit's end, and moves on
+/// from there.
 ///
 /// `span` is a multiple of `unit`, and `end` where the programme does. An
 /// object is given an update at the moments it is told something new, and one
@@ -284,12 +399,10 @@ fn restate(
             index,
             Keyframe {
                 sample_pos: moment.at,
-                position: state.position,
-                gain: state.gain,
                 // While anything moves the next moment is within a span and
                 // a unit; further off, nothing does.
                 ramp_samples: if ramp > span + unit { 0 } else { ramp as u32 },
-                ..keyframes[force]
+                ..state.update(&keyframes[force])
             },
         );
     }
@@ -322,7 +435,16 @@ fn moments(
         let segments = path.segments();
         let heard = segments.partition_point(|s| s.start < end);
         for (index, segment) in segments[..heard].iter().enumerate() {
-            let jumps = index > 0 && segments[index - 1].to != segment.from;
+            // A size that changes at once does so by an update of its own, below, but
+            // for one that goes on from there in the same unit.
+            let ends = unit_end(segment.start, unit);
+            let mut within = segments[index..].iter().take_while(|s| s.start < ends);
+            let grows = within.any(|s| s.from.spread != s.to.spread);
+            let jumps = index > 0 && {
+                let (before, after) = (segments[index - 1].to, segment.from);
+                let put = |state: State| (state.position, state.gain);
+                put(before) != put(after) || grows && before.spread != after.spread
+            };
             let moves = segment.end != u64::MAX && segment.from != segment.to;
             // Over within the unit it starts in: a payload has no time to
             // say it moves.
@@ -384,6 +506,39 @@ fn moments(
 
 #[cfg(test)]
 mod tests {
+    /// A ramp that ends where something without one follows. The rampLength of a
+    /// master is over before, or cut short, or the last there is.
+    #[test]
+    fn what_goes_all_the_way_glides() {
+        let object = |updates: &[(u64, u32)]| -> Vec<Keyframe> {
+            let updates = updates.iter();
+            updates
+                .map(|&(sample_pos, ramp_samples)| Keyframe {
+                    sample_pos,
+                    ramp_samples,
+                    ..Keyframe::default()
+                })
+                .collect()
+        };
+        for updates in [
+            &[(0, 0), (1000, 500), (1500, 0)][..],
+            &[(0, 0), (1000, 500), (1500, 500), (2000, 0)],
+        ] {
+            assert!(glides(&object(updates)), "{updates:?}");
+        }
+        for updates in [
+            &[][..],
+            &[(0, 0), (1000, 0)],
+            &[(0, 0), (1000, 500), (1600, 0)],
+            &[(0, 0), (1000, 500), (1500, 500), (2100, 500)],
+            &[(0, 0), (1000, 500), (1400, 0)],
+            &[(0, 0), (8000, 1536)],
+            &[(0, 0), (9000, 1536)],
+        ] {
+            assert!(!glides(&object(updates)), "{updates:?}");
+        }
+    }
+
     use super::*;
 
     const UNIT: u64 = 40;
@@ -394,6 +549,123 @@ mod tests {
             position: [x, 0.0, 0.0],
             ramp_samples,
             ..Keyframe::default()
+        }
+    }
+
+    /// To a millionth.
+    fn said(keyframes: &[Keyframe]) -> Vec<(u64, f64, u32)> {
+        let place = |k: &Keyframe| (k.position[0] * 1e6).round() / 1e6;
+        let said = |k: &Keyframe| (k.sample_pos, place(k), k.ramp_samples);
+        keyframes.iter().map(said).collect()
+    }
+
+    /// What an object is told once the programme is over does not change the mix.
+    #[test]
+    fn a_long_ramp_after_the_end_is_not_heard() {
+        let told = [
+            to(0, 0.0, 0),
+            to(480, 1.0, 1800),
+            to(9_749, 0.0, 3_000),
+            to(12_749, 0.0, 0),
+        ];
+        for told in [&told[..3], &told] {
+            assert_eq!(in_blocks(told, SPAN, 9_450), told);
+            assert_eq!(in_blocks(told, SPAN, 9_749), told);
+            assert_ne!(in_blocks(told, SPAN, 9_750), told);
+        }
+        // Nor is a shorter one that arrives, but one that does at the end or after is.
+        let told = [to(0, 0.0, 0), to(9_000, 1.0, 1_000), to(10_000, 1.0, 0)];
+        let of = [9_000, 9_001, 10_000, 10_001].map(|end| stepped(&told, end));
+        assert_eq!(of, [false, true, true, true]);
+    }
+
+    /// Moves without a pause between them are said to be moves once, after the last: so
+    /// many as are heard are cut in short ramps, wherever that is.
+    #[test]
+    fn moves_are_gone_along_with_wherever_the_programme_is_over() {
+        let slides = |until: u64| (0..until).map(|n| to(n * 1536, (n % 2) as f64, 1536));
+        let whole: Vec<Keyframe> = slides(6).chain([to(6 * 1536, 1.0, 0)]).collect();
+        let at = |told: &[Keyframe], end: u64, t: u64| {
+            let mixed = in_blocks(told, SPAN, end);
+            let (mut next, mut state) = (0, crate::path::start(&mixed));
+            crate::path::advance(&mixed, &mut next, &mut state, t);
+            state.position
+        };
+        for end in (1..=10_000).step_by(127) {
+            assert!(stepped(&whole, end), "{end}");
+            for t in (SPAN - 1..end).step_by(SPAN as usize) {
+                assert_eq!(at(&whole, end, t), at(&whole, 10_000, t), "{end}, {t}");
+            }
+        }
+        assert!(!stepped(&whole, 0) && !stepped(&[], 10));
+        // Not if they never arrive, or another starts later than the last one ends.
+        let paused = [&whole[..3], &[to(4_700, 0.0, 300), to(5_000, 0.0, 0)]].concat();
+        for told in [&whole[..6], &paused] {
+            assert!((1..=4_608).all(|end| !stepped(told, end)));
+        }
+        assert!(stepped(&paused, 4_701));
+    }
+
+    /// A size that changes at once while nothing is on its way does so at once.
+    #[test]
+    fn a_size_alone_changes_at_once() {
+        let sized = |sample_pos: u64, spread: f64| Keyframe {
+            spread,
+            ..to(sample_pos, 0.5, 0)
+        };
+        let grows = [sized(0, 0.0), sized(20_000, 0.5), sized(40_000, 0.2)];
+        let still = [to(0, -1.0, 0)];
+        let sizes = |stated: &[Keyframe]| -> Vec<(u64, f64, u32)> {
+            let changes = stated.chunk_by(|a, b| a.spread == b.spread);
+            let first =
+                changes.map(|same| (same[0].sample_pos, same[0].spread, same[0].ramp_samples));
+            first.collect()
+        };
+        let wanted = [(0, 0.0, 0), (20_000, 0.5, 0), (40_000, 0.2, 0)];
+        let stated = in_step(&[&grows, &still], UNIT, SPAN, 60_000);
+        // The last moment there is has its unit to be there.
+        let last = [wanted[0], wanted[1], (40_000, 0.2, UNIT as u32)];
+        assert_eq!(sizes(&stated[0]), last);
+        // One that goes on from there in the same unit goes on from that size.
+        let on = [sized(0, 0.0), sized(20_000, 0.5)];
+        let on = [
+            &on[..],
+            &[Keyframe {
+                ramp_samples: 1000,
+                ..sized(20_010, 1.0)
+            }],
+        ]
+        .concat();
+        let stated = &in_step(&[&on], UNIT, SPAN, 60_000)[0];
+        assert_eq!((stated[1].sample_pos, stated[1].ramp_samples), (20_000, 0));
+        assert!((0.5..0.55).contains(&stated[1].spread));
+    }
+
+    /// Wherever a move starts and stops, and wherever the programme ends, what is in
+    /// force as a block ends says where the object is there.
+    #[test]
+    fn a_block_ends_where_the_move_has_got() {
+        for span in [1000, 1280, 1920] {
+            for (start, ramp) in [(0, 700), (640, 1280), (640, 3840), (1900, 2100), (1279, 1)] {
+                let slide = [
+                    to(0, -1.0, 0),
+                    to(start, 1.0, ramp),
+                    to(start + u64::from(ramp), 1.0, 0),
+                ];
+                let path = Path::new(&slide);
+                for end in (1..6000).step_by(53) {
+                    let stated = in_blocks(&slide, span, end);
+                    let (mut next, mut state) = (0, stated[0]);
+                    let mut at = 0;
+                    while at < end {
+                        at = boundary(at, span).min(end);
+                        crate::path::advance(&stated, &mut next, &mut state, at - 1);
+                        let there = arriving(path.segments(), at).position[0];
+                        let off = (state.position[0] - there).abs();
+                        assert!(off < 1e-9, "{span}, {start}, {ramp}, {end}: {off} at {at}");
+                    }
+                }
+            }
         }
     }
 
@@ -601,6 +873,27 @@ mod tests {
             assert_eq!((at(20_009), at(20_010)), (-1.0, 1.0), "ramp {ramp}");
             let off = apart(&moving, &stated[0], 45_000);
             assert!(off <= 2.0 / 40_000.0 * UNIT as f64 + 1e-9, "{off}");
+        }
+    }
+
+    /// What gets there right after a moment, with the next one far off, is there at once
+    /// and not over all of the time to the next.
+    #[test]
+    fn an_arrival_is_not_drawn_out() {
+        let step = |at, x: f64, ramp| to(at, x / 31.0, ramp);
+        for (arrives, then) in [
+            (step(2559, 31.0, 40), 8000),
+            (step(2495, 31.0, 100), 8000),
+            (step(2087, 31.0, 512), 8000),
+        ] {
+            let moving = [step(0, -31.0, 0), arrives];
+            let other = [step(0, 0.0, 0), step(then, 10.0, 0)];
+            let stated = in_step(&[&moving, &other], UNIT, SPAN, 20_000);
+            assert_eq!(
+                said(&stated[0]).last(),
+                Some(&(2560, 1.0, 0)),
+                "{arrives:?}"
+            );
         }
     }
 

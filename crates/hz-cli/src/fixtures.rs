@@ -1,6 +1,9 @@
 //! What the tests encode: a small master written for them, and a place
 //! under `target/` to write it and their outputs.
 
+use hz_io::adm::bw64;
+use hz_io::adm::model::AudioFormatExtended;
+use hz_io::container::wav::{RiffKind, Slot, WavReader, WavWriter};
 use std::path::{Path, PathBuf};
 
 /// A master set in `dir`, `samples` long, of a 7.1 bed and two objects
@@ -196,4 +199,41 @@ pub(crate) fn scratch(area: &str, name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The BW64 file `converted` as another, `name`, beside it: its description as
+/// `edit` leaves it, and the sample `n` of a channel as
+/// `sound(n, channel, sample)` has it.
+pub(crate) fn bw64_with(
+    converted: &Path,
+    name: &str,
+    edit: impl Fn(&mut AudioFormatExtended),
+    sound: impl Fn(u64, usize, i32) -> i32,
+) -> PathBuf {
+    let mut reader = WavReader::open(converted).unwrap();
+    let mut description = bw64::read(converted, &reader).unwrap().unwrap();
+    edit(&mut description.parsed.adm);
+    let chunks = bw64::chunks(&description.chna, description.adm());
+    let layout = [
+        Slot::Ds64,
+        Slot::Fmt,
+        Slot::Other(chunks[0].clone()),
+        Slot::Data,
+        Slot::Other(chunks[1].clone()),
+    ];
+    let path = converted.with_file_name(name);
+    let format = *reader.format();
+    let mut writer = WavWriter::create_with_layout(&path, RiffKind::Bw64, format, &layout).unwrap();
+    let channels = format.pcm.channels as usize;
+    let mut samples = vec![0; reader.frames() as usize * channels];
+    assert_eq!(
+        reader.read_frames(&mut samples).unwrap() as u64,
+        reader.frames()
+    );
+    for (index, sample) in samples.iter_mut().enumerate() {
+        *sample = sound((index / channels) as u64, index % channels, *sample);
+    }
+    writer.write_frames(&samples).unwrap();
+    writer.finish().unwrap();
+    path
 }

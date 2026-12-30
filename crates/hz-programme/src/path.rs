@@ -9,18 +9,41 @@
 
 use hz_render::Keyframe;
 
-/// Where an object is and how loud, at one moment.
+/// Where an object is, how loud and how large, at one moment: what an update gives it
+/// time to reach. How it is rendered beyond that ([`hz_render::Mode`]) has nothing
+/// between two values, and changes as an update says so.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct State {
     pub position: [f64; 3],
     pub gain: f64,
+    pub spread: f64,
 }
 
 impl State {
+    /// What an update asks for.
+    pub fn of(keyframe: &Keyframe) -> State {
+        State {
+            position: keyframe.position,
+            gain: keyframe.gain,
+            spread: keyframe.spread,
+        }
+    }
+
+    /// An update that asks for this, and is `like` another in everything else.
+    pub fn update(self, like: &Keyframe) -> Keyframe {
+        Keyframe {
+            position: self.position,
+            gain: self.gain,
+            spread: self.spread,
+            ..*like
+        }
+    }
+
     pub fn lerp(self, to: State, a: f64) -> State {
         State {
             position: [0, 1, 2].map(|i| self.position[i] + (to.position[i] - self.position[i]) * a),
             gain: self.gain + (to.gain - self.gain) * a,
+            spread: self.spread + (to.spread - self.spread) * a,
         }
     }
 }
@@ -70,11 +93,7 @@ impl Path {
     pub fn new(keyframes: &[Keyframe]) -> Self {
         let mut keyframes = keyframes.to_vec();
         keyframes.sort_by_key(|k| k.sample_pos);
-        let first = start(&keyframes);
-        let mut from = State {
-            position: first.position,
-            gain: first.gain,
-        };
+        let mut from = State::of(&start(&keyframes));
         let mut to = from;
         let (mut ramp_start, mut ramp_end) = (0u64, 0u64);
         let mut last = 0u64;
@@ -120,10 +139,7 @@ impl Path {
             let t = keyframe.sample_pos;
             close(&mut segments, from, to, ramp_start, ramp_end, last, t);
             let now = value(from, to, ramp_start, ramp_end, t);
-            let target = State {
-                position: keyframe.position,
-                gain: keyframe.gain,
-            };
+            let target = State::of(keyframe);
             from = if keyframe.ramp_samples == 0 {
                 target
             } else {
@@ -160,10 +176,10 @@ impl Path {
     }
 
     /// The segment holding sample `t`, searched from `hint` onwards: the
-    /// callers walk forwards.
+    /// callers walk forwards, or go back and walk on from there.
     pub fn segment(&self, t: u64, hint: &mut usize) -> &Segment {
         if self.segments[*hint].start > t {
-            *hint = 0;
+            *hint = self.segments.partition_point(|s| s.end <= t);
         }
         while self.segments[*hint].end <= t {
             *hint += 1;
@@ -179,6 +195,83 @@ impl Path {
     /// The gain at sample `t`.
     pub fn gain(&self, t: u64, hint: &mut usize) -> f64 {
         self.segment(t, hint).at(t).gain
+    }
+}
+
+/// The gains of the objects of a programme that do not keep the one they start
+/// with, a sample at a time. A mix takes one gain a block, and an object is seldom
+/// silenced, or as loud as it gets, where a block ends: these have theirs on their
+/// samples instead, whether they move or not.
+#[derive(Debug, Clone, Default)]
+pub struct Gains(Vec<Option<(Path, usize)>>);
+
+/// A part of a block over which a gain goes in a straight line, from `from` at
+/// sample `first` of the block to `to`, `frames` samples later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    pub first: usize,
+    pub frames: usize,
+    pub from: f64,
+    pub to: f64,
+}
+
+impl Fade {
+    /// The gain at sample `n` of the block, one of this part's.
+    pub fn at(&self, n: usize) -> f64 {
+        self.from + (self.to - self.from) * (n - self.first) as f64 / self.frames as f64
+    }
+}
+
+impl Gains {
+    /// By the number of each object, from its updates as the master has them:
+    /// before they are restated for whoever writes them. `None` for what is no
+    /// object. The programme is over at `end`: what is said of a gain after it is
+    /// not heard.
+    pub fn new<'a>(objects: impl IntoIterator<Item = Option<&'a [Keyframe]>>, end: u64) -> Self {
+        let changing = |keyframes| {
+            let path = Path::new(keyframes);
+            let first = path.segments[0].from.gain;
+            let changes = |s: &Segment| s.from.gain != first || s.to.gain != first;
+            let mut heard = path.segments.iter().take_while(|s| s.start < end);
+            heard.any(changes).then_some((path, 0))
+        };
+        Self(objects.into_iter().map(|o| changing(o?)).collect())
+    }
+
+    /// The gain of object `index` over the `frames` samples from `at`, in the
+    /// straight lines it goes in: what [`Gains::of`] says of each, to write down.
+    pub fn fades(
+        &self,
+        index: usize,
+        at: u64,
+        frames: usize,
+    ) -> Option<impl Iterator<Item = Fade> + '_> {
+        let (path, _) = self.0.get(index)?.as_ref()?;
+        let end = at + frames as u64;
+        let first = path.segments.partition_point(|s| s.end <= at);
+        let within = path.segments[first..].iter();
+        let within = within.take_while(move |s| s.start < end);
+        let fade = move |s: &Segment| {
+            let (start, stop) = (s.start.max(at), s.end.min(end));
+            Fade {
+                first: (start - at) as usize,
+                frames: (stop - start) as usize,
+                from: s.at(start).gain,
+                to: s.at(stop).gain,
+            }
+        };
+        Some(within.map(fade))
+    }
+
+    /// Whether no object has its gain here.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    /// The gain of object `index` so many samples after `at`.
+    pub fn of(&mut self, index: usize, at: u64) -> Option<impl FnMut(usize) -> f64 + '_> {
+        let (path, hint) = self.0.get_mut(index)?.as_mut()?;
+        Some(move |n| path.gain(at + n as u64, hint))
     }
 }
 
@@ -274,6 +367,38 @@ mod tests {
         assert_eq!(x_at(&path, 1_000_000), 0.5);
         let gain = |t| path.segment(t, &mut 0).at(t).gain;
         assert!((gain(250) - 0.75).abs() < 1e-12);
+    }
+
+    /// Only what changes is on the samples, and what is written down of it is what
+    /// is on them.
+    #[test]
+    fn the_gains_that_change_are_on_the_samples() {
+        let fading = [
+            keyframe(0, 0.0, 0.0, 0),
+            keyframe(1000, 0.0, 1.0, 0),
+            keyframe(3000, 0.0, 0.25, 700),
+        ];
+        let still = [keyframe(0, 0.0, 0.5, 0), keyframe(1000, 1.0, 0.5, 700)];
+        let mut gains = Gains::new([None, Some(&still[..]), Some(&fading[..])], 5120);
+        assert!(gains.of(0, 0).is_none() && gains.of(1, 0).is_none());
+        assert!(gains.fades(1, 0, 1280).is_none());
+        let path = Path::new(&fading);
+        for at in (0..5120).step_by(1280) {
+            let fades: Vec<Fade> = gains.fades(2, at, 1280).unwrap().collect();
+            assert_eq!(fades.iter().map(|f| f.frames).sum::<usize>(), 1280);
+            let mut gain = gains.of(2, at).unwrap();
+            for n in 0..1280 {
+                let written = fades.iter().rfind(|f| f.first <= n).unwrap().at(n);
+                let wanted = path.gain(at + n as u64, &mut 0);
+                assert_eq!(gain(n), wanted);
+                assert!((written - wanted).abs() < 1e-12, "{at} + {n}");
+            }
+        }
+        // Nothing of it is heard before the programme is over.
+        assert!(Gains::new([Some(&fading[..])], 1000).is_empty());
+        assert!(!Gains::new([Some(&fading[..])], 1001).is_empty());
+        assert_eq!(gains.of(2, 0).unwrap()(999), 0.0);
+        assert_eq!(gains.of(2, 0).unwrap()(1000), 1.0);
     }
 
     /// Before its first update an object is where and as loud as that update

@@ -444,7 +444,7 @@ pub(crate) fn objects_of(config: &Path) -> Result<(u32, Vec<Vec<Keyframe>>)> {
     let objects = source::tracks(config, &described, channels)?
         .iter()
         .filter(|track| track.format.type_definition == hz_io::adm::model::TypeDefinition::Objects)
-        .map(|track| source::keyframes_of(track.format, rate))
+        .map(|track| source::keyframes_of(track.format, track.start, rate))
         .collect();
     Ok((rate, objects))
 }

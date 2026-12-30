@@ -44,7 +44,11 @@ One sample was still wrong until December 2026. A block's end is its last
 sample, and the harness read one more, which is the next block's first: an
 update there counted a block early. The blocks it weighs ahead had the objects
 as they stood in the block being placed, and not as each of them leaves them.
-`xtask bench` had the first of the two the other way, a block late. All follow
+`xtask bench` had the first of the two the other way, a block late. And both had
+an object that moves or fades for longer than a block where it arrives, and as
+loud: they take it from what the encoder prepares it with
+([`hz_programme::cadence::in_blocks`](../crates/hz-programme/src/cadence.rs),
+[`hz_programme::path::Gains`](../crates/hz-programme/src/path.rs)). All follow
 the encoder now, and over the synthesised scenes of this notebook, at twelve
 elements of the bitstream and 1280 samples a block, the mean the harness reports
 is the encoder's to the last digit that one prints (`bed712_40` with its bed

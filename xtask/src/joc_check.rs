@@ -247,7 +247,9 @@ fn master_render(options: &Options) -> Result<Vec<f64>> {
                     }
                 }
             }
-            Part::Object { channel, keyframes } => following.object(channel, &keyframes),
+            Part::Object {
+                channel, keyframes, ..
+            } => following.object(channel, &keyframes),
         }
     }
     let total = source.frames() as usize;
@@ -345,7 +347,9 @@ fn elements(options: &Options) -> Result<Vec<Vec<f64>>> {
         match part {
             Part::Lfe { .. } => {}
             Part::Bed { channel, .. } => channels.push((channel, None)),
-            Part::Object { channel, keyframes } => {
+            Part::Object {
+                channel, keyframes, ..
+            } => {
                 channels.push((channel, Some(Trajectory::new(&keyframes))));
             }
         }

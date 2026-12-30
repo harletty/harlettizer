@@ -7,8 +7,9 @@ still, crosses a step in 32 ms, and stands still again. `hz_programme::curve`
 looks for the movement that was rounded and draws it instead.
 
 It is an option, `--curves`, of `encode`, `ac3`, `iamf` and `convert`, and it
-is **off unless asked for**: without it every one of them writes the master's
-own updates, one for one. `cargo xtask curves` measures it.
+is **off unless asked for**: without it no path is redrawn, and every one of them
+writes the master's own updates, one for one, but for what a payload has no way to
+say: see [`docs/adm.md`](adm.md). `cargo xtask curves` measures it.
 
 ## What the material looks like
 
@@ -73,9 +74,10 @@ all of them at the same moments. Either way its path is the same.
 | `ac3 --eac3 --joc` | A payload a syncframe, where each object is at its end, as without the option |
 
 So give `--curves` again to `encode` a file or a set that was converted with
-it. Without the option each payload `encode` writes has the longest ramp asked
-for, 2047 samples at most, and an object that was to take longer arrives early
-and waits, a staircase again. Of a source in a spare element what counts is what
+it. Without the option each payload `encode` writes has the longest ramp any object
+asks for, 2047 samples at most, and each object its own updates at moments of its
+own: one with a short ramp takes as long as the longest, and is late. A move that
+is longer than that is in steps either way. Of a source in a spare element what counts is what
 is left of its ramp: [Spare elements](encode.md#spare-elements).
 
 An object with a block that gives no position is left as it is by `convert`,

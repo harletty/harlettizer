@@ -217,7 +217,8 @@ elements. A bed other than the LFE is carried, so an original decoded with
 
 - **The elements' metadata is the master's**, element for element and unit for
   unit — position, gain, size, snap, zones, at the sample the master moved
-  them: the payload rides the unit that holds the move and says how far into
+  them, but for a move that lasts longer than a payload can say or all the way
+  to the next update, which is in steps ([`docs/adm.md`](adm.md)): the payload rides the unit that holds the move and says how far into
   it the move falls, which is what a reference stream does and what a decoder
   dates the metadata from. `the_elements_state_exactly_what_the_master_said_of_them`
   pins the fields, `an_element_is_restated_at_the_unit_the_master_moved_it_in`
@@ -249,7 +250,8 @@ The summary says how much came through untouched:
 
 `--overlay-report <path>` writes the account behind those figures, block by
 block: which master channel each element's own audio is, which elements were
-copied and which mixed, and the weights and gains each block mixed with. It is
+copied and which mixed, and the weights and gains each block mixed with, those of
+a source that fades in the straight lines they go in within the block. It is
 what `cargo xtask overlay-check` replays against the decoded stream — the
 checker does not derive the weights itself, since a checker that re-derived
 the fit would be checking the fit against itself — and it is the only place
@@ -274,8 +276,8 @@ dropped. The **mix** is still decided per block — that is what the weights ram
 over — and it does not need to agree with the metadata, because an overlay's
 metadata is a copy and not a result.
 
-[`--curves`](curves.md) is the exception: the positions are then the redrawn
-path's, the kept elements' among them.
+Besides the exception above there is [`--curves`](curves.md): the positions are then
+the redrawn path's, the kept elements' among them.
 
 ### What it costs
 

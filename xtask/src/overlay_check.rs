@@ -46,6 +46,9 @@
 use hz_core::{Error, Result};
 use hz_io::container::caf::CafReader;
 use hz_io::master::{Config, EventStream, MasterSet};
+use hz_programme::path::Fade;
+use hz_programme::source::Source;
+use hz_programme::{Part, cadence, parts_of};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -270,6 +273,9 @@ pub struct BlockReport {
     pub weights: Vec<(usize, usize, f64, f64)>,
     /// The source's own gain, applied before the weight.
     pub gains: BTreeMap<usize, f64>,
+    /// And what its samples are multiplied by before that, where its gain does
+    /// not stay the same: in the straight lines it goes in over the block.
+    pub fades: BTreeMap<usize, Vec<Fade>>,
 }
 
 fn read_report(path: &Path) -> Result<Account> {
@@ -335,6 +341,21 @@ fn read_report(path: &Path) -> Result<Account> {
                     .ok_or_else(|| Error::malformed(path, "a gain before any block"))?
                     .gains
                     .insert(source, gain);
+            }
+            ["f", source, first, frames, from, to] => {
+                let source = number(source)? as usize;
+                let fade = Fade {
+                    first: number(first)? as usize,
+                    frames: number(frames)? as usize,
+                    from: number(from)?,
+                    to: number(to)?,
+                };
+                out.last_mut()
+                    .ok_or_else(|| Error::malformed(path, "a gain before any block"))?
+                    .fades
+                    .entry(source)
+                    .or_default()
+                    .push(fade);
             }
             [] => {}
             _ => return Err(Error::malformed(path, format!("cannot read `{line}`"))),
@@ -522,9 +543,18 @@ pub fn compare(
                         } else {
                             first_source + row - 1
                         };
+                        let fades = row.checked_sub(1).and_then(|row| block.fades.get(&row));
+                        let gain = |frame: usize| {
+                            let on = |fades: &Vec<Fade>| {
+                                let on = fades.iter().rfind(|fade| fade.first <= frame);
+                                on.map_or(1.0, |fade| fade.at(frame))
+                            };
+                            fades.map_or(1.0, on)
+                        };
                         signal.clear();
                         signal.extend((0..frames).map(|frame| {
-                            (f64::from(input.at(start + frame, channel)) / FULL_SCALE) as f32
+                            let sample = f64::from(input.at(start + frame, channel)) / FULL_SCALE;
+                            (sample * gain(frame)) as f32
                         }));
                         // The element carries itself at unity and never ramps;
                         // a source carries its own gain.
@@ -609,14 +639,22 @@ fn weight_of(block: &BlockReport, source: usize, element: usize) -> (f64, f64) {
 /// differs, which is true and means nothing. What is worth asking of a bed is
 /// that the stream put it **at its speaker's place and left it there**, which
 /// is what is checked instead.
+///
+/// Nor does an object that moves for longer than a payload can say, or all the way
+/// to its next update: the stream has its move in steps
+/// ([`hz_programme::cadence::in_blocks`]), and it is counted apart.
 fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<String> {
     let theirs = MasterSet::open(master)?;
     let ours = MasterSet::open(decoded)?;
     let (theirs_events, ours_events) = (theirs.read_events(0)?, ours.read_events(0)?);
     let theirs_by_channel = ids_by_channel(&theirs.config);
     let ours_by_channel = ids_by_channel(&ours.config);
-    let beds = bed_places(&theirs.config);
-    let lfe = lfe_channel(&theirs.config);
+    // What each channel is, and where a bed's speaker is, as the encoder has it.
+    let source = Source::open(master, None)?;
+    let end = source.frames();
+    let parts = parts_of(master, &source)?;
+    let parts: BTreeMap<usize, Part> = parts.into_iter().map(|p| (p.channel(), p)).collect();
+    let mut stepped = 0usize;
 
     let (mut objects, mut beds_seen) = (0usize, 0usize);
     let mut differing = Vec::new();
@@ -632,11 +670,11 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
         ) else {
             continue;
         };
-        match beds.get(&channel) {
+        match parts.get(&channel) {
             // A bed: it has to be at its speaker, and stay there.
-            Some(place) => {
+            Some(Part::Bed { position, .. }) => {
                 beds_seen += 1;
-                let coded = hz_meta::oamd::Position::from_master(*place);
+                let coded = hz_meta::oamd::Position::from_master(*position);
                 let stayed = ours_events
                     .events
                     .iter()
@@ -650,18 +688,20 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
                     adrift.push(element);
                 }
             }
+            Some(Part::Object { keyframes, .. }) if cadence::stepped(keyframes, end) => {
+                stepped += 1;
+            }
             // An object: move for move.
-            None => {
-                // The low frequency channel has no position and is not
-                // compared as one; it is a bed with nowhere to be.
-                if Some(channel) == lfe {
-                    continue;
-                }
+            Some(Part::Object { .. }) => {
                 objects += 1;
-                if places_of(&theirs_events, *theirs_id) != places_of(&ours_events, *ours_id) {
+                let theirs = places_of(&theirs_events, *theirs_id, end);
+                if theirs != places_of(&ours_events, *ours_id, end) {
                     differing.push(element);
                 }
             }
+            // The low frequency channel has no position and is not compared as
+            // one; it is a bed with nowhere to be.
+            Some(Part::Lfe { .. }) | None => {}
         }
     }
     let mut out = String::new();
@@ -677,6 +717,12 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
             differing.len()
         )
     });
+    if stepped > 0 {
+        out.push_str(&format!(
+            "\n              and {stepped} move for so long that the stream has them in steps, \
+             which are not compared"
+        ));
+    }
     if beds_seen > 0 {
         out.push('\n');
         out.push_str(&if adrift.is_empty() {
@@ -692,38 +738,6 @@ fn compare_metadata(master: &Path, decoded: &Path, account: &Account) -> Result<
         });
     }
     Ok(out)
-}
-
-/// Which channel of the master is the low frequency one, which has no place.
-fn lfe_channel(config: &Config) -> Option<usize> {
-    let mut channel = 0usize;
-    let presentation = config.presentations.first()?;
-    for bed in &presentation.bed_instances {
-        for one in &bed.channels {
-            if hz_core::speakers::is_lfe_label(&one.channel) {
-                return Some(channel);
-            }
-            channel += 1;
-        }
-    }
-    None
-}
-
-/// Where each bed channel of the master sits, by channel index.
-fn bed_places(config: &Config) -> BTreeMap<usize, [f64; 3]> {
-    let mut out = BTreeMap::new();
-    let mut channel = 0usize;
-    if let Some(presentation) = config.presentations.first() {
-        for bed in &presentation.bed_instances {
-            for one in &bed.channels {
-                if let Some(place) = hz_render::fold::bed_position(&one.channel) {
-                    out.insert(channel, place);
-                }
-                channel += 1;
-            }
-        }
-    }
-    out
 }
 
 /// Each channel's object id, in the order the channels appear.
@@ -763,11 +777,13 @@ fn ids_by_channel(config: &Config) -> BTreeMap<usize, u32> {
 /// put them, and keyframes sharing a block being dropped. Both are here, on
 /// the wire's own grid, which is the resolution at which two positions are
 /// the same position to any decoder.
-fn places_of(events: &EventStream, id: u32) -> Vec<(u64, hz_meta::oamd::Position)> {
+///
+/// What a master says from `end` on, where its sound is over, is not in the stream.
+fn places_of(events: &EventStream, id: u32, end: u64) -> Vec<(u64, hz_meta::oamd::Position)> {
     events
         .events
         .iter()
-        .filter(|event| event.id == Some(id))
+        .filter(|event| event.id == Some(id) && event.sample_pos.unwrap_or(0) < end)
         .filter_map(|event| {
             let pos = event.pos.as_ref()?;
             let [x, y, z] = pos.as_slice() else {
@@ -921,6 +937,7 @@ mod tests {
                 copy_from: vec![Some(1), Some(0)],
                 weights: Vec::new(),
                 gains: BTreeMap::new(),
+                fades: BTreeMap::new(),
             }],
         };
         let input: Vec<i32> = vec![10, 20, 11, 21, 12, 22, 13, 23];
@@ -955,6 +972,7 @@ mod tests {
                 copy_from: vec![None, Some(1)],
                 weights: vec![(0, 0, 0.5, 0.5)],
                 gains: BTreeMap::from([(0, 1.0)]),
+                fades: BTreeMap::new(),
             }],
         };
         let mut input: Vec<i32> = Vec::new();
@@ -980,6 +998,148 @@ mod tests {
         assert_eq!(caught.failures, 1, "a wrong weight went unnoticed");
     }
 
+    /// A source that fades has its gain on its samples, which the account says in
+    /// the lines it goes in: the sum is of those, and one at a gain that stayed the
+    /// same all through the block is caught.
+    #[test]
+    fn a_fade_is_checked_as_it_goes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-fixtures/xtask");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fade.txt");
+        // Silent for two samples, at once at 0.5, and up from there.
+        let said = "element 0 0\nblock 0 0 6 0\nmix 0\ng 0 1.0\nf 0 0 2 0.0 0.0\n\
+                    f 0 2 4 0.5 1.0\nw 0 0 1.0 1.0\n";
+        std::fs::write(&path, said).unwrap();
+        let account = read_report(&path).unwrap();
+        let input = [100, 1000].repeat(6);
+        let faded = [100, 100, 600, 725, 850, 975];
+        for (output, failures) in [(faded, 0), ([1100; 6], 1), ([600; 6], 1)] {
+            let report = compare(&account, &signals(&input, 2), &signals(&output, 1), 1, 24);
+            assert_eq!(report.unwrap().failures, failures, "{output:?}");
+        }
+    }
+
+    const FRAMES: usize = 1000;
+
+    /// Write a master set of a bed and one object, and [`FRAMES`] of silence.
+    fn master(name: &str, bed: &[&str], events: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/test-fixtures/xtask");
+        let dir = dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("t.atmos");
+        let mut said =
+            "version: 0.5.1\npresentations:\n  - type: home\n    simplified: false\n    \
+                        metadata: t.atmos.metadata\n    audio: t.atmos.audio\n    offset: 0.0\n"
+                .to_string();
+        said.push_str(match bed {
+            [] => "    bedInstances: []\n",
+            _ => "    bedInstances:\n      - channels:\n",
+        });
+        for (id, label) in bed.iter().enumerate() {
+            said.push_str(&format!(
+                "          - channel: \"{label}\"\n            ID: {id}\n"
+            ));
+        }
+        said.push_str("    objects:\n      - ID: 10\n");
+        if bed.is_empty() {
+            (11..14).for_each(|id| said.push_str(&format!("      - ID: {id}\n")));
+        }
+        std::fs::write(&config, said).unwrap();
+        let text = format!("sampleRate: 48000\nevents: {events}\n");
+        std::fs::write(dir.join("t.atmos.metadata"), text).unwrap();
+        let channels = bed.len().max(3) as u32 + 1;
+        let mut caf = b"caff\0\x01\0\0desc".to_vec();
+        caf.extend(32u64.to_be_bytes());
+        caf.extend(48_000f64.to_be_bytes());
+        caf.extend(b"lpcm");
+        for field in [0, 3 * channels, 1, channels, 24] {
+            caf.extend(field.to_be_bytes());
+        }
+        caf.extend(b"data");
+        let bytes = 4 + 3 * channels as usize * FRAMES;
+        caf.extend((bytes as u64).to_be_bytes());
+        caf.extend(vec![0; bytes]);
+        std::fs::write(dir.join("t.atmos.audio"), caf).unwrap();
+        config
+    }
+
+    /// An object is compared for as long as there is sound, whether it moves after that
+    /// or not, and whichever of the two says so.
+    #[test]
+    fn what_is_said_after_the_end_is_not_compared() {
+        let place = |id: usize, at: usize, x: f64, ramp: usize| {
+            format!(
+                "\n  - ID: {id}\n    samplePos: {at}\n    pos: [{x}, 0.0, 0.0]\n    \
+                 gain: 0\n    rampLength: {ramp}"
+            )
+        };
+        let account = Account {
+            channels: vec![Some(1), Some(0), Some(2), Some(3)],
+            blocks: Vec::new(),
+        };
+        let heard = |id| [place(id, 0, 0.0, 0), place(id, 640, 1.0, 180)].concat();
+        let after = |id, at| [place(id, at, 0.0, 300), place(id, at + 300, 0.0, 0)].concat();
+        let bed = ["L", "LFE", "R"];
+        for (at, same) in [(FRAMES, true), (FRAMES + 49, true), (FRAMES - 1, false)] {
+            let long = master("after", &bed, &[heard(10), after(10, at)].concat());
+            let short = master("after-out", &[], &heard(13));
+            let found = compare_metadata(&long, &short, &account).unwrap();
+            assert_eq!(
+                found.contains("1 moving elements are where"),
+                same,
+                "{at}: {found}"
+            );
+            let short = master("before", &bed, &heard(10));
+            let long = master("before-out", &[], &[heard(13), after(13, at)].concat());
+            let found = compare_metadata(&short, &long, &account).unwrap();
+            assert_eq!(
+                found.contains("1 moving elements are where"),
+                same,
+                "{at}: {found}"
+            );
+        }
+    }
+
+    /// A bed channel is one whichever way its speaker is spelled, as the encoder
+    /// reads it: it is held against its speaker's place, and the object after it
+    /// against its own updates.
+    #[test]
+    fn a_bed_is_known_by_any_spelling_of_its_speakers() {
+        let place = |id: usize, at: u64, pos: [f64; 3]| {
+            format!("\n  - ID: {id}\n    samplePos: {at}\n    pos: {pos:?}\n    gain: 0")
+        };
+        let [front, side] = ["L", "Lss"].map(|name| hz_render::fold::bed_position(name).unwrap());
+        // Elements: the low frequency channel, a front, a surround, the object.
+        let account = Account {
+            channels: vec![Some(1), Some(0), Some(2), Some(3)],
+            blocks: Vec::new(),
+        };
+        let spellings = ["Lss", "M+110", "RC_Lss", "urn:itu:bs:2051:0:speaker:M+090"];
+        for (index, spelling) in spellings.into_iter().enumerate() {
+            let moves = [place(10, 0, [1.0, 1.0, 0.0]), place(10, 640, [0.0; 3])];
+            let theirs = master(
+                &format!("spelled-{index}"),
+                &["L", "LFE", spelling],
+                &moves.concat(),
+            );
+            for (surround, said) in [(side, "2 bed elements sit"), (front, "1 bed elements left")] {
+                let ours = [
+                    place(11, 0, front),
+                    place(12, 0, surround),
+                    place(13, 0, [1.0, 1.0, 0.0]),
+                    place(13, 640, [0.0; 3]),
+                ];
+                let ours = master(&format!("spelled-{index}-out"), &[], &ours.concat());
+                let found = compare_metadata(&theirs, &ours, &account).unwrap();
+                assert!(
+                    found.contains("1 moving elements are where"),
+                    "{spelling}: {found}"
+                );
+                assert!(found.contains(said), "{spelling}: {found}");
+            }
+        }
+    }
+
     /// An element mixed on every block is never copied, so no `copy` line
     /// names its channel. The previous checker recovered the mapping from
     /// copies, skipped such an element without a word, and called the result
@@ -996,6 +1156,7 @@ mod tests {
             copy_from: vec![None, Some(1)],
             weights: vec![(0, 0, 0.5, 0.5)],
             gains: BTreeMap::from([(0, 1.0)]),
+            fades: BTreeMap::new(),
         };
         let mut input: Vec<i32> = Vec::new();
         for _ in 0..4 {

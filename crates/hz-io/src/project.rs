@@ -752,7 +752,17 @@ pub fn to_master(
                     group_name: None,
                     id,
                 });
-                events.extend(object_events(id, channel_format, sample_rate, &mut notes));
+                // Its blocks count from there. A track that objects share at
+                // different times is refused where its audio is opened.
+                let object = adm.objects_of_track(uid).next();
+                let from = object.and_then(|object| object.start);
+                events.extend(object_events(
+                    id,
+                    channel_format,
+                    from,
+                    sample_rate,
+                    &mut notes,
+                ));
             }
             other => {
                 return Err(Error::unsupported(
@@ -813,24 +823,34 @@ pub fn to_master(
     })
 }
 
+/// The blocks of one object as the updates of a master, `from` where its
+/// `audioObject` starts.
 fn object_events(
     id: u32,
     channel_format: &AudioChannelFormat,
+    from: Option<Time>,
     sample_rate: u32,
     notes: &mut Vec<String>,
 ) -> Vec<Event> {
     let mut out = Vec::with_capacity(channel_format.blocks.len());
     let mut polar_reported = false;
-    let mut unplaced = 0;
 
-    for block in &channel_format.blocks {
-        let position = match block.position {
-            Some(Position::Cartesian { x, y, z }) => vec![Num(x), Num(y), Num(z)],
-            Some(Position::Polar {
+    let blocks = channel_format.placed(from, sample_rate);
+    // The encoders pass over these too. An event without a position would keep
+    // the one before it, and undo its gain.
+    // One can be there twice: as it starts to move the object, and once it has.
+    let mut kept: Vec<_> = blocks.iter().map(|placed| placed.block).collect();
+    kept.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    let unplaced = channel_format.blocks.len() - kept.len();
+    for placed in blocks {
+        let block = placed.block;
+        let position = match placed.position {
+            Position::Cartesian { x, y, z } => vec![Num(x), Num(y), Num(z)],
+            Position::Polar {
                 azimuth,
                 elevation,
                 distance,
-            }) => {
+            } => {
                 // Sphere onto cube, BS.2127-0 §10. Not the spherical
                 // conversion it looks like — the two coordinate systems
                 // describe rooms of different shapes — which is why it is a
@@ -846,34 +866,20 @@ fn object_events(
                 let [x, y, z] = hz_core::coords::polar_to_cartesian(azimuth, elevation, distance);
                 vec![Num(x), Num(y), Num(z)]
             }
-            // The encoders pass over it, and the block before stays in force.
-            // An event without a position would keep that one's and undo its
-            // gain.
-            None => {
-                unplaced += 1;
-                continue;
-            }
         };
 
         out.push(Event {
             id: Some(id),
-            sample_pos: Some(block.rtime.map(|t| t.to_samples(sample_rate)).unwrap_or(0)),
+            sample_pos: Some(placed.start),
             active: Some(true),
             pos: Some(position),
             // All of these on every event, what a block leaves out as what it
-            // is without it: a block starts afresh, and an event that leaves
-            // one out keeps the one before it in force.
+            // is without it, a jump as 0: a block starts afresh, and an event
+            // that leaves one out keeps the one before it in force.
             size: Some(Real(block.width.unwrap_or(0.0))),
             importance: Some(Real(f64::from(block.importance.unwrap_or(10)) / 10.0)),
             gain: Some(Num(linear_to_decibels(block.gain.unwrap_or(1.0)))),
-            ramp_length: Some(
-                block
-                    .jump_position
-                    .and_then(|jump| jump.interpolation_length)
-                    .map_or(0, |length| {
-                        u32::try_from(length.to_samples(sample_rate)).unwrap_or(u32::MAX)
-                    }),
-            ),
+            ramp_length: Some(placed.ramp),
             ..Event::default()
         });
     }
@@ -1216,7 +1222,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let events = object_events(10, &channel_format, 48_000, &mut Vec::new());
+        let events = object_events(10, &channel_format, None, 48_000, &mut Vec::new());
         assert_eq!(events[0].ramp_length, Some(u32::MAX));
     }
 
@@ -1274,13 +1280,14 @@ mod tests {
             let lengths = [0, 1].map(|i| blocks[i].jump_position.unwrap().interpolation_length);
             assert_eq!(
                 lengths.map(|l| l.map_or(0, |l| l.to_samples(48_000))),
-                [700, 0]
+                [700, 4800]
             );
         }
     }
 
     /// The encoders pass over a block that does not say where the object is. Made
     /// an event of, it would have the object back at full level where it was.
+    /// Before the first that does, it says how loud the object is by then.
     #[test]
     fn a_block_without_a_position_undoes_nothing() {
         let block = |start: u64, x: Option<f64>, gain| AudioBlockFormat {
@@ -1314,9 +1321,27 @@ mod tests {
         ]);
         assert_eq!(
             events,
-            [(4800, true, silent), (14_400, true, Some(Num(0.0)))]
+            [
+                (0, true, Some(Num(linear_to_decibels(0.5)))),
+                (4800, true, silent),
+                // As it was, at the end of a block that fades it out, and in.
+                (9600, true, silent),
+                (14_400, true, Some(Num(0.0))),
+                (19_200, true, Some(Num(0.0)))
+            ]
         );
         assert!(said);
+        let (events, said) = events_of(vec![
+            block(0, None, Some(0.0)),
+            block(4800, None, None),
+            block(9600, Some(0.5), None),
+        ]);
+        let full = Some(Num(0.0));
+        assert_eq!(
+            events,
+            [(0, true, silent), (4800, true, full), (9600, true, full)]
+        );
+        assert!(!said);
         let (events, said) = events_of(vec![block(0, Some(0.5), None)]);
         assert_eq!((events.len(), said), (1, false));
         let (events, said) = events_of(vec![block(0, None, None)]);
@@ -1339,6 +1364,55 @@ mod tests {
             let recovered = to_master(path(), &projected.chna, &projected.adm, 48_000, 3);
             assert_eq!(recovered.is_ok(), fine, "{gain:?}");
         }
+    }
+
+    /// A still object cut in blocks that say no jump is not moved through
+    /// them, here as in the keyframes.
+    #[test]
+    fn a_still_object_cut_in_blocks_is_given_no_ramp() {
+        let block = |start: u64, duration: u64, x: f64| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            duration: Some(Time::at_sample(duration, 48_000)),
+            position: Some(Position::Cartesian { x, y: 0.0, z: 0.0 }),
+            ..AudioBlockFormat::default()
+        };
+        let said = |blocks: Vec<AudioBlockFormat>, from: u64| -> Vec<_> {
+            let from = Time::at_sample(from, 48_000);
+            let channel_format = AudioChannelFormat {
+                id: "AC_00031001".into(),
+                name: "one object".into(),
+                type_definition: TypeDefinition::Objects,
+                frequency: Default::default(),
+                blocks,
+            };
+            let events = object_events(10, &channel_format, Some(from), 48_000, &mut Vec::new());
+            let events = events.iter();
+            events
+                .map(|e| (e.sample_pos.unwrap(), e.ramp_length.unwrap()))
+                .collect()
+        };
+        let moved = || {
+            vec![
+                block(0, 4800, 0.5),
+                block(4800, 4800, 0.5),
+                block(9600, 4800, -0.5),
+            ]
+        };
+        assert_eq!(
+            said(moved(), 0),
+            [(0, 0), (4800, 0), (9600, 4800), (14_400, 0)]
+        );
+        assert_eq!(
+            said(moved(), 700),
+            [(700, 0), (5500, 0), (10_300, 4800), (15_100, 0)]
+        );
+        // Blocks of 1001/30000 s: their times round to 1602 and 3203, and the
+        // third still starts where the second ends.
+        let film = [0, 1602, 3203].map(|start| block(start, 1602, 0.5));
+        assert!(said(film.to_vec(), 0).iter().all(|&(_, ramp)| ramp == 0));
+        // A time past the last sample there is a number for is no panic.
+        let late = vec![block(0, 4800, 0.5), block(u64::MAX, 4800, 0.5)];
+        assert_eq!(said(late, 9)[1].0, u64::MAX);
     }
 
     /// The ramp is state like the rest. A master states `rampLength` once

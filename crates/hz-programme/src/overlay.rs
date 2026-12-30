@@ -16,6 +16,7 @@
 //! for what it guarantees and why it refuses.
 
 use crate::part::Part;
+use crate::path::{Fade, Gains};
 use hz_cluster::Clustering;
 use hz_cluster::mix::Limiter;
 use hz_cluster::scene::Scene;
@@ -622,6 +623,9 @@ pub struct Overlaid {
     /// see [`Overlaid::span`]. Filled by the caller and refilled every block.
     pub kept: Vec<Option<Kept>>,
     pub voices: Vec<Voice>,
+    /// How loud each source is over the block, where that is on its samples
+    /// already and its gain is one: for the account, see [`Overlaid::faded`].
+    fades: Vec<Vec<Fade>>,
 }
 
 impl Overlaid {
@@ -726,7 +730,23 @@ impl Overlaid {
             by_element: Vec::new(),
             kept: Vec::new(),
             voices: Vec::new(),
+            fades: Vec::new(),
         })
+    }
+
+    /// What the account says of the sources' gains over the `frames` samples from
+    /// `at`, from what puts them on their samples: `gains`, by the number of each
+    /// among the master's elements and sources. For before each block's
+    /// [`Overlaid::span`].
+    pub fn faded(&mut self, gains: &Gains, at: u64, frames: usize) {
+        if self.report.is_some() {
+            self.fades.resize_with(self.sources, Vec::new);
+            for (source, fades) in self.fades.iter_mut().enumerate() {
+                fades.clear();
+                let index = self.elements + source;
+                fades.extend(gains.fades(index, at, frames).into_iter().flatten());
+            }
+        }
     }
 
     /// Keep the master's elements and pan its last few objects onto them, for
@@ -1359,6 +1379,13 @@ impl Overlaid {
     ///                                     the block from `from` to `to`
     /// g <source> <gain>                   the source's own gain, applied before
     ///                                     the weight, as `hz_cluster::mix` does
+    /// f <source> <first> <frames> <from> <to>
+    ///                                     and what its samples had been
+    ///                                     multiplied by before that, where its
+    ///                                     gain does not stay the same: a straight
+    ///                                     line over this many samples of the
+    ///                                     block from its sample `first`, `to`
+    ///                                     being the gain of the sample after them
     /// ```
     #[allow(clippy::too_many_arguments)]
     fn write_report(
@@ -1382,6 +1409,7 @@ impl Overlaid {
             sources,
             slotted,
             channels,
+            fades,
             ..
         } = self;
         let Some(out) = report.as_mut() else {
@@ -1407,6 +1435,15 @@ impl Overlaid {
             }
             let row = carried + index;
             writeln!(out, "g {index} {:.17e}", gains[row])?;
+            for fade in fades.get(index).into_iter().flatten() {
+                let Fade {
+                    first,
+                    frames,
+                    from,
+                    to,
+                } = fade;
+                writeln!(out, "f {index} {first} {frames} {from:.17e} {to:.17e}")?;
+            }
             for (element, &to) in mix[row].iter().enumerate().take(elements) {
                 let was = from
                     .get(row)

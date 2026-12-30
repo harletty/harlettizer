@@ -513,7 +513,9 @@ pub(crate) fn run_on(config: Config, threads: bool) -> Result<()> {
                     placed += 1;
                 }
             }
-            Part::Object { channel, keyframes } => {
+            Part::Object {
+                channel, keyframes, ..
+            } => {
                 if restate {
                     let short = short_ramps(&keyframes, SPAN, source.frames());
                     following.object(channel, &short);

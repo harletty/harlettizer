@@ -51,7 +51,7 @@ use hz_programme::fold::Placer;
 use hz_programme::mix::{Mixer, Mixing};
 use hz_programme::overlay::{self, Overlaid};
 use hz_programme::part::Redrawn;
-use hz_programme::path;
+use hz_programme::path::{self, Gains};
 use hz_programme::progress::Progress;
 use hz_programme::quantise::{Levels, Quantiser};
 use hz_programme::source::Source;
@@ -272,6 +272,11 @@ struct Fold {
     /// blocks, and what the fold has cost so far over every presentation the
     /// stream will be played through — see [`Mixer`].
     mixer: Mixer,
+    /// The gains of the objects that have theirs on their samples: those that do
+    /// not keep one.
+    gains: Gains,
+    /// The sample the next block starts at.
+    at: u64,
     /// What a mixed sample is rounded to — see [`hz_programme::mix::FOLD_BITS`]
     /// — in the codec's twenty-four bit domain.
     quantiser: Quantiser,
@@ -382,6 +387,8 @@ fn energies_of(
     block: &[i32],
     source_channels: usize,
     frames: usize,
+    at: u64,
+    gains: &mut Gains,
     live: &[Live],
     parts: &[Part],
     pin_beds: bool,
@@ -397,17 +404,19 @@ fn energies_of(
         else {
             continue;
         };
+        let mut gain = gains.of(entry.part_index, at);
         scene.push(
             &SceneSource {
                 position: entry.state.position,
-                gain: entry.state.gain,
+                gain: gain.as_ref().map_or(entry.state.gain, |_| 1.0),
                 size: entry.state.spread,
                 importance: entry.state.importance,
                 pinned: bed.filter(|_| pin_beds),
                 mode: entry.state.mode,
             },
             (0..frames).map(|sample| {
-                f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE
+                let gain = gain.as_mut().map_or(1.0, |gain| gain(sample));
+                f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE * gain
             }),
         );
     }
@@ -446,6 +455,8 @@ fn blank_fold(config: &Config, sample_rate: f64, width: usize) -> Result<Fold> {
             width,
         )
         .map_err(fail)?,
+        gains: Gains::default(),
+        at: 0,
         quantiser: Quantiser::new(FULL_SCALE, fold_step(mixing.fold_depth)),
         levels: Levels::default(),
         last_payload: Vec::new(),
@@ -544,10 +555,25 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
     // it down, an overlay because the sources ride after the elements.
     let folding = config.cluster.is_some() || config.overlay.is_some();
     let mut parts = parts_of(&config.input, &source, folding)?;
+    if config.curves {
+        curve(&mut parts, source.sample_rate());
+    }
+    // How loud each object of a mix is, before its updates are restated for a
+    // payload.
+    let updates = parts.iter().map(|part| match part {
+        Part::Object { keyframes, .. } => Some(&keyframes[..]),
+        _ => None,
+    });
+    // A mix alone reads them.
+    let gains = match folding {
+        true => Gains::new(updates, source.frames()),
+        false => Gains::default(),
+    };
     let precision = if config.curves {
-        curve(&mut parts, &source, config.cluster.is_some());
+        in_step(&mut parts, &source, config.cluster.is_some());
         Precision::Extended
     } else {
+        in_blocks(&mut parts, source.frames());
         Precision::Standard
     };
     if let (Some(sources), true, false) = (config.overlay, config.overlaying.spare, config.curves) {
@@ -736,6 +762,9 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             None => None,
         },
     };
+    if let Some(fold) = &mut folded {
+        fold.gains = gains;
+    }
     let elements = match &folded {
         Some(fold) => match &fold.shape {
             Shape::Clustered(clustered) => clustered.clustered + usize::from(lfe_channel.is_some()),
@@ -909,6 +938,12 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
             // own is: a second `Scene` because a weighted one carries filter
             // state and these two are reading different spans, each of them
             // contiguous.
+            // And so do the paths it reads the gains of, for a clustering: an
+            // overlay looks at nothing ahead.
+            let mut ahead_gains = match &fold.shape {
+                Shape::Clustered(_) => fold.gains.clone(),
+                Shape::Overlaid(_) => Gains::default(),
+            };
             let mut ahead_scene = Scene::weighed(sample_rate, config.mixing.weighing)
                 .map_err(|why| Error::unsupported(input, why.to_string()))?;
 
@@ -1165,17 +1200,19 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                                         live.iter().map(|entry| (entry.part_index, entry.state)),
                                     );
                                 }
-                                at += frames as u64;
                                 energies_of(
                                     &mut ahead_scene,
                                     &block,
                                     source_channels,
                                     frames,
+                                    at,
+                                    &mut ahead_gains,
                                     live,
                                     parts,
                                     pin_beds,
                                     &mut ahead,
                                 );
+                                at += frames as u64;
                                 let states = std::mem::take(&mut per_unit);
                                 // `per_unit` is refilled from the span that
                                 // leaves the queue below, so this is a swap
@@ -1472,19 +1509,20 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                             }
                         }
                         if moved || since_payload >= REFRESH {
-                            let bytes = match programme(live, parts, precision).write() {
-                                Ok(bytes) => bytes,
-                                Err(why) => {
-                                    let why = Error::unsupported(input, format!("metadata: {why}"));
-                                    return stop(run, Stopped::Metadata(why), hand);
-                                }
-                            };
                             let sample_offset = sample_offset_of(
                                 live.iter().map(|entry| (entry.part_index, &entry.state)),
                                 parts,
                                 *read,
                                 frame,
                             );
+                            let at = *read + u64::from(sample_offset);
+                            let bytes = match programme(live, parts, precision, at).write() {
+                                Ok(bytes) => bytes,
+                                Err(why) => {
+                                    let why = Error::unsupported(input, format!("metadata: {why}"));
+                                    return stop(run, Stopped::Metadata(why), hand);
+                                }
+                            };
                             ready.payload = Some(Stated {
                                 bytes,
                                 sample_offset,
@@ -1897,7 +1935,9 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
                     ),
                 ));
             }
-            hz_programme::Part::Object { channel, keyframes } => Part::Object {
+            hz_programme::Part::Object {
+                channel, keyframes, ..
+            } => Part::Object {
                 source_channel: channel,
                 keyframes,
                 bed: None,
@@ -1927,8 +1967,33 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
     Ok(parts)
 }
 
-/// Every object's path redrawn as the movement behind it — see
-/// [`hz_programme::curve`] — and then stated as the encode can use it.
+/// Every object as a block takes it: see [`cadence::in_blocks`].
+fn in_blocks(parts: &mut [Part], frames: u64) {
+    for part in parts {
+        if let Part::Object { keyframes, .. } = part {
+            *keyframes = cadence::in_blocks(keyframes, cadence::SPAN, frames);
+        }
+    }
+}
+
+/// Every object's path redrawn as the movement behind it: see
+/// [`hz_programme::curve`].
+fn curve(parts: &mut [Part], sample_rate: u32) {
+    let mut redrawn = Redrawn::default();
+    for part in parts {
+        if let Part::Object {
+            keyframes,
+            bed: None,
+            ..
+        } = part
+        {
+            redrawn.curve(keyframes, sample_rate);
+        }
+    }
+    eprintln!("note: {redrawn}");
+}
+
+/// The paths [`curve`] drew, stated as the encode can use them.
 ///
 /// A clustering reads where its objects are at the end of each block, and
 /// states nothing of theirs: they go in ramps that end there. Everything else
@@ -1938,24 +2003,19 @@ fn parts_of(path: &std::path::Path, source: &Source, folding: bool) -> Result<Ve
 /// Whether or not anything was redrawn: a path that was redrawn before it got
 /// here is in lines as long, or in short ones that fall at a different moment
 /// for each object, and it needs both as much.
-fn curve(parts: &mut [Part], source: &Source, clustering: bool) {
+fn in_step(parts: &mut [Part], source: &Source, clustering: bool) {
     let (sample_rate, frames) = (source.sample_rate(), source.frames());
-    let mut redrawn = Redrawn::default();
-    for part in parts.iter_mut() {
-        if let Part::Object {
-            keyframes,
-            bed: None,
-            ..
-        } = part
-        {
-            redrawn.curve(keyframes, sample_rate);
-            if clustering {
+    if clustering {
+        for part in parts {
+            if let Part::Object {
+                keyframes,
+                bed: None,
+                ..
+            } = part
+            {
                 *keyframes = cadence::short_ramps(keyframes, cadence::SPAN, frames);
             }
         }
-    }
-    eprintln!("note: {redrawn}");
-    if clustering {
         return;
     }
     let paths: Vec<&[Keyframe]> = parts
@@ -2294,7 +2354,7 @@ fn emit(
 /// went.
 ///
 /// The scene is the live objects at the *end* of the block: where the master
-/// has put each one, how loud it is over the whole block, and how wide. The
+/// has put each one, how loud it is, at each sample if that changes, and how wide. The
 /// clustering decides which elements carry it; [`hz_cluster::mix`] makes their
 /// audio, ramping the weights across the block from what the previous one
 /// ended at so that a weight changing is a crossfade and not a step — over the
@@ -2328,6 +2388,12 @@ fn fold_span(
     // The scene, and each object's signal for this block. The buffers are the
     // fold's own and are refilled, not reallocated.
     let pin_beds = matches!(&fold.shape, Shape::Clustered(clustered) if clustered.pin_beds);
+    // The elements an overlay keeps, whose gain is in their metadata: weighed as
+    // loud as they are, and mixed without it.
+    let kept = match &fold.shape {
+        Shape::Clustered(_) => 0,
+        Shape::Overlaid(overlaid) => overlaid.elements,
+    };
     fold.mixer.scene.start();
     fold.mixer.gains.clear();
     fold.mixer.signals.resize_with(states.len(), Vec::new);
@@ -2344,10 +2410,15 @@ fn fold_span(
         let signal = &mut fold.mixer.signals[object];
         signal.clear();
         signal.reserve(frames);
-        for sample in 0..frames {
-            let value = f64::from(block[sample * source_channels + source_channel]) / FULL_SCALE;
-            signal.push(value as f32);
-        }
+        let samples = block[*source_channel..].iter().step_by(source_channels);
+        let samples = samples.take(frames).map(|s| f64::from(*s) / FULL_SCALE);
+        let mut gain = fold.gains.of(*part_index, fold.at);
+        signal.extend(samples.clone().enumerate().map(|(sample, value)| {
+            let gain = gain.as_mut().map_or(1.0, |gain| gain(sample));
+            (value * gain) as f32
+        }));
+        let faded = gain.is_some();
+        let level = if faded { 1.0 } else { state.gain };
         // The energy is not computed here: it is what the clustering is
         // steered by, and two places computing it is two answers. Averaged
         // over a block rather than over forty samples, which is the difference
@@ -2356,7 +2427,7 @@ fn fold_span(
         fold.mixer.scene.push(
             &SceneSource {
                 position: state.position,
-                gain: state.gain,
+                gain: level,
                 size: state.spread,
                 importance: state.importance,
                 pinned: bed.filter(|_| pin_beds),
@@ -2364,9 +2435,14 @@ fn fold_span(
             },
             signal.iter().map(|sample| f64::from(*sample)),
         );
-        fold.mixer.gains.push(state.gain);
+        if faded && *part_index < kept {
+            signal.clear();
+            signal.extend(samples.map(|value| value as f32));
+        }
+        fold.mixer.gains.push(level);
         object += 1;
     }
+    fold.at += frames as u64;
     fold.mixer.signals.truncate(object);
     // Weighed against each other, now that every object is in — which is a
     // step only the perceptual rule has anything to do in.
@@ -2422,6 +2498,8 @@ fn overlay_span(
     let Fold {
         shape,
         mixer,
+        gains,
+        at,
         quantiser,
         levels,
         ..
@@ -2450,6 +2528,7 @@ fn overlay_span(
             .iter()
             .map(|(_, state)| overlay::Voice::of(state, stated_gain(state.gain))),
     );
+    overlaid.faded(gains, *at - frames as u64, frames);
     mixer
         .overlay(
             overlaid,
@@ -2636,7 +2715,8 @@ fn watched(overlaid: &Overlaid) -> Vec<usize> {
 /// a spare element wants what is left of its ramp there: once it has arrived it
 /// slows no kept element down, and it stays on its path when one is what the
 /// payload is for. Unless a kept element asks for longer: they want the ramp of
-/// their last update, over or not, as in a plain encode of them.
+/// their last update, over or not. A payload that says what the last one said is not
+/// written, so an update that changes nothing leaves them on their way.
 ///
 /// `at` is `None` when every object is stated at moments they all share, as
 /// [`curve`] states them: the ramp of the last update is then the sources' as
@@ -2735,6 +2815,15 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
 fn ramp_left(state: &Keyframe, at: u64) -> u32 {
     let gone = at.saturating_sub(state.sample_pos);
     u64::from(state.ramp_samples.min(cadence::LONGEST)).saturating_sub(gone) as u32
+}
+
+/// What an element wants of a payload at sample `at`: what is left of its ramp, for
+/// one that is on its way to go on as it was. One that is over still counts whole.
+fn ramp_on(state: &Keyframe, at: u64) -> u32 {
+    match ramp_left(state, at) {
+        0 => state.ramp_samples,
+        left => left,
+    }
 }
 
 /// The ramp of a payload whose elements ask for these.
@@ -3037,7 +3126,8 @@ const fn fold_step(bits: u32) -> f64 {
     (1u32 << (24 - bits)) as f64
 }
 
-fn programme(live: &[Live], parts: &[Part], precision: Precision) -> ObjectAudioMetadata {
+/// What every element says at sample `at`.
+fn programme(live: &[Live], parts: &[Part], precision: Precision, at: u64) -> ObjectAudioMetadata {
     let lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     let objects = live
         .iter()
@@ -3050,7 +3140,7 @@ fn programme(live: &[Live], parts: &[Part], precision: Precision) -> ObjectAudio
             // An access unit is forty samples and the offset counts
             // thirty-twos, so the only offset inside one is the first.
             offset: 0,
-            ramp: ramp_of(live, parts),
+            ramp: ramp_of(live, parts, at),
             objects,
         }],
     }
@@ -3125,17 +3215,22 @@ pub(crate) fn size_of(spread: f64) -> Size {
     Size::Uniform((spread * 31.0).round().clamp(1.0, 31.0) as u8)
 }
 
-/// How long this block takes to arrive.
-fn ramp_of(live: &[Live], parts: &[Part]) -> Ramp {
+/// How long this block takes to arrive, from sample `at`.
+fn ramp_of(live: &[Live], parts: &[Part], at: u64) -> Ramp {
     let objects = live
         .iter()
         .filter(|entry| matches!(parts[entry.part_index], Part::Object { .. }));
-    ramp_over(objects.map(|entry| entry.state.ramp_samples))
+    ramp_over(objects.map(|entry| ramp_on(&entry.state, at)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hz_io::adm::Time;
+    use hz_io::adm::model::{
+        AudioBlockFormat, AudioChannelFormat, Frequency, Position, TypeDefinition,
+    };
+    use hz_programme::source::keyframes_of;
 
     /// A 7.1 bed and one source after it, as a master being re-voiced brings
     /// them: the low frequency channel first because the payload's flag says
@@ -3199,6 +3294,8 @@ mod tests {
                 floor: hz_cluster::floor::Floor::relative_only(),
                 ..Mixer::new(48_000.0, Weighing::Flat, -31.0, false, width).expect("a mixer")
             },
+            gains: Gains::default(),
+            at: 0,
             // Every bit the mix made: a test about what the arithmetic does
             // should not be reading the fold's rounding noise.
             quantiser: Quantiser::new(FULL_SCALE, fold_step(24)),
@@ -3638,7 +3735,7 @@ mod tests {
                 },
             })
             .collect();
-        let plain = programme(&live, kept, Precision::Standard)
+        let plain = programme(&live, kept, Precision::Standard, 0)
             .write()
             .expect("metadata");
         assert_eq!(written, plain, "the payload is not the master's own");
@@ -3681,6 +3778,53 @@ mod tests {
             written.push(out);
         }
         (written, block, fold)
+    }
+
+    /// An element that an overlay keeps is weighed as loud as it is at each sample,
+    /// and written without its gain, which its metadata has.
+    #[test]
+    fn a_kept_element_is_weighed_as_it_fades() {
+        let mut parts = overlay_parts(&[[0.0, 1.0, 0.0]]);
+        let update = |sample_pos, gain| Keyframe {
+            sample_pos,
+            position: [0.0, 1.0, 0.0],
+            gain,
+            ..Keyframe::default()
+        };
+        let (kept, elements, channels, frames) = (3, parts.len() - 1, parts.len(), 1280);
+        parts[kept] = Part::Object {
+            source_channel: kept,
+            keyframes: vec![update(0, 1.0), update(960, 0.0)],
+            bed: None,
+        };
+        let block = vec![1 << 20; channels * frames];
+        let mut states = states_of(&parts);
+        states[kept].1 = update(960, 0.0);
+        let mut fold = overlay_fold(&parts, 1, elements);
+        let updates = parts.iter().map(|part| match part {
+            Part::Object { keyframes, .. } => Some(&keyframes[..]),
+            _ => None,
+        });
+        fold.gains = Gains::new(updates, frames as u64);
+        let mut out = vec![0i32; frames * elements];
+        fold_span(
+            &mut fold,
+            std::path::Path::new("a master"),
+            &states,
+            &parts,
+            &block,
+            channels,
+            frames,
+            Some(0),
+            elements,
+            &mut out,
+        )
+        .expect("the span folds");
+        // The low frequency channel is no object of the scene.
+        let objects = fold.mixer.scene.objects();
+        let (faded, whole) = (objects[kept - 1].energy, objects[kept - 2].energy);
+        assert!((faded / whole - 0.75).abs() < 1e-6, "{faded} {whole}");
+        assert!(fold.mixer.signals[kept - 1] == fold.mixer.signals[kept - 2]);
     }
 
     /// **An element's own audio is never ramped.** A copied element has no row
@@ -5122,12 +5266,184 @@ mod tests {
                 },
             ]
         };
-        assert_eq!(ramp_of(&live([0, 0]), &parts), Ramp::None);
-        assert_eq!(ramp_of(&live([0, 1536]), &parts), Ramp::Samples(1536));
-        assert_eq!(ramp_of(&live([512, 1536]), &parts), Ramp::Samples(1536));
+        assert_eq!(ramp_of(&live([0, 0]), &parts, 0), Ramp::None);
+        assert_eq!(ramp_of(&live([0, 1536]), &parts, 0), Ramp::Samples(1536));
+        assert_eq!(ramp_of(&live([512, 1536]), &parts, 0), Ramp::Samples(1536));
         // The field is eleven bits; a longer ramp is stated as the longest it
         // can say rather than wrapping to a jump.
-        assert_eq!(ramp_of(&live([9000, 0]), &parts), Ramp::Samples(2047));
+        assert_eq!(ramp_of(&live([9000, 0]), &parts, 0), Ramp::Samples(2047));
+    }
+
+    /// An object that has slid to its place asks for no time: what another does
+    /// later is not slowed down by it. While it moves, it does.
+    #[test]
+    fn a_slide_that_is_over_slows_no_later_jump() {
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let object = |keyframes| Part::Object {
+            source_channel: 0,
+            keyframes,
+            bed: None,
+        };
+        let mut parts = vec![
+            object(vec![update(0, -1.0, 0), update(4800, 1.0, 2560)]),
+            object(vec![update(0, 0.0, 0), update(20_000, 1.0, 0)]),
+        ];
+        in_blocks(&mut parts, 48_000);
+        let mut live: Vec<Live> = (0..parts.len())
+            .map(|part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            })
+            .collect();
+        let mut ramp_at = |at| {
+            advance(&mut live, &parts, at);
+            let since = live
+                .iter()
+                .map(|entry| entry.state.sample_pos)
+                .max()
+                .unwrap();
+            (ramp_of(&live, &parts, since), live[0].state.position[0])
+        };
+        assert_eq!(ramp_at(4799), (Ramp::None, -1.0));
+        let (ramp, x) = ramp_at(5119);
+        assert_eq!(ramp, Ramp::Samples(320));
+        assert!((x - (-1.0 + 2.0 * 320.0 / 2560.0)).abs() < 1e-12);
+        assert_eq!(ramp_at(7359).0, Ramp::Samples(960));
+        assert_eq!(ramp_at(7360), (Ramp::None, 1.0));
+        assert_eq!(ramp_at(20_000), (Ramp::None, 1.0));
+    }
+
+    /// What is written while an object is on its way does not send it off anew: it
+    /// is there when it was to be. Another says the place it has again, or is put
+    /// there first, by the start its object states, or jumps.
+    #[test]
+    fn a_payload_on_the_way_leaves_an_object_on_it() {
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let object = |keyframes| Part::Object {
+            source_channel: 0,
+            keyframes,
+            bed: None,
+        };
+        let block = AudioBlockFormat {
+            position: Some(Position::Cartesian {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let format = AudioChannelFormat {
+            id: String::new(),
+            name: String::new(),
+            type_definition: TypeDefinition::Objects,
+            frequency: Frequency::default(),
+            blocks: vec![block],
+        };
+        let late = keyframes_of(&format, Some(Time::at_sample(1920, 48_000)), 48_000);
+        assert_eq!(late[0].sample_pos, 1920);
+        let again = vec![update(0, 0.0, 0), update(1920, 0.0, 0)];
+        let jump = vec![update(0, 0.0, 0), update(1925, 1.0, 0)];
+        for other in [late, again, jump] {
+            let mut parts = vec![
+                object(vec![update(0, -1.0, 0), update(1280, 1.0, 1280)]),
+                object(other),
+            ];
+            in_blocks(&mut parts, 48_000);
+            let live = |part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            };
+            let mut live = [0, 1].map(live);
+            // Where it is said to go, and from where, when and for how long.
+            let (mut from, mut to, mut start, mut ramp) = (-1.0, -1.0, 0, 0);
+            let mut written = 0;
+            for unit in (0..4000).step_by(40) {
+                if !advance(&mut live, &parts, unit + 39) {
+                    continue;
+                }
+                let states = live.iter().map(|entry| (entry.part_index, &entry.state));
+                let at = unit + u64::from(sample_offset_of(states, &parts, unit, 40));
+                let way = ((at - start) as f64 / f64::max(ramp as f64, 1.0)).min(1.0);
+                from += (to - from) * way;
+                (to, start) = (live[0].state.position[0], at);
+                ramp = match ramp_of(&live, &parts, at) {
+                    Ramp::Samples(samples) => u64::from(samples),
+                    _ => 0,
+                };
+                written += 1;
+            }
+            assert_eq!(written, 3);
+            assert_eq!((to, start + ramp), (1.0, 2560));
+            assert!((from - (2.0 * (start - 1280) as f64 / 1280.0 - 1.0)).abs() < 1e-9);
+        }
+    }
+
+    /// An overlay writes nothing where an element says again what it said, so one on
+    /// its way goes on: also where the last ramp of another, long over, is longer than
+    /// what is left to go.
+    #[test]
+    fn an_overlay_leaves_an_element_on_its_way() {
+        let mut parts = overlay_parts(&[[0.0, 1.0, 0.0]]);
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let kept = [
+            [update(0, -1.0, 0), update(1280, 1.0, 1280)],
+            [update(0, 0.0, 0), update(160, 1.0, 960)],
+            [update(0, 0.0, 0), update(1920, 0.0, 0)],
+        ];
+        for (part, path) in parts[1..].iter_mut().zip(kept) {
+            let Part::Object { keyframes, .. } = part else {
+                panic!("an object")
+            };
+            *keyframes = path.to_vec();
+        }
+        let fold = overlay_fold(&parts, 1, parts.len() - 1);
+        let Shape::Overlaid(overlaid) = &fold.shape else {
+            panic!("an overlay")
+        };
+        let mut live: Vec<Live> = (0..parts.len())
+            .map(|part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            })
+            .collect();
+        let mut written = |at| {
+            assert!(advance(&mut live, &parts, at));
+            let states: Vec<_> = live.iter().map(|e| (e.part_index, e.state)).collect();
+            let mut scratch = ObjectAudioMetadata {
+                lfe: false,
+                blocks: Vec::new(),
+            };
+            let (path, precision) = (std::path::Path::new("a master"), Precision::Standard);
+            overlay_payload(
+                overlaid,
+                path,
+                &parts,
+                &states,
+                precision,
+                Some(at),
+                &mut scratch,
+            )
+            .expect("a payload")
+        };
+        assert!(written(1280) == written(1920));
     }
 
     #[test]
@@ -5148,7 +5464,7 @@ mod tests {
                 state: Keyframe::default(),
             })
             .collect();
-        let programme = programme(&live, &parts, Precision::Standard);
+        let programme = programme(&live, &parts, Precision::Standard, 0);
         assert!(programme.lfe, "the first element is the low frequency one");
         assert!(
             programme.blocks[0].objects[0].render.is_none(),
