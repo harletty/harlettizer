@@ -284,10 +284,9 @@ fn read_object(
     let mut packs = Vec::new();
     let mut uids = Vec::new();
     let importance = attrs.0.get("importance");
-    let mut overall: Vec<_> = importance
-        .map(|of| format!("importance {of}"))
-        .into_iter()
-        .collect();
+    let importance =
+        importance.and_then(|rank| of_the_whole("importance", &Attrs::default(), rank));
+    let mut overall: Vec<_> = importance.into_iter().collect();
     read_children(
         path,
         reader,
@@ -295,7 +294,7 @@ fn read_object(
         &["audioPackFormatIDRef", "audioTrackUIDRef"],
         |name, attrs, text| match name {
             "gain" | "mute" | "positionOffset" => {
-                overall.push(format!("{name} {:?} {text}", attrs.0));
+                overall.extend(of_the_whole(name, attrs, text));
                 Child::NotModelled
             }
             "audioPackFormatIDRef" => {
@@ -309,6 +308,7 @@ fn read_object(
             _ => Child::NotModelled,
         },
     )?;
+    overall.sort();
     Ok(AudioObject {
         id: attrs.get("audioObjectID"),
         name: attrs.get("audioObjectName"),
@@ -318,6 +318,30 @@ fn read_object(
         track_uid_refs: uids,
         overall,
     })
+}
+
+/// What an `audioObject` states of the whole of itself, the same for the same value
+/// however it is written, or as it is written where that is no value. Nothing where
+/// it is what holds where nothing is stated.
+fn of_the_whole(name: &str, attrs: &Attrs, text: &str) -> Option<String> {
+    let mut bad = None;
+    let (unit, axis) = (attrs.get("gainUnit"), attrs.get("coordinate"));
+    let value = match (name, unit.as_str()) {
+        ("mute", _) => flag(name, text, &mut bad).map(|mute| f64::from(u8::from(mute))),
+        ("gain", "dB") => decibels(name, text, &mut bad),
+        (_, "" | "linear") => finite(name, text, &mut bad),
+        _ => None,
+    };
+    let usual = match name {
+        "gain" => 1.0,
+        "importance" => 10.0,
+        _ => 0.0,
+    };
+    match value.filter(|_| bad.is_none()) {
+        Some(value) if value == usual => None,
+        Some(value) => Some(format!("{name} {axis} {value}")),
+        None => Some(format!("{name} {axis} {unit} {text}")),
+    }
 }
 
 fn read_pack_format(
@@ -2185,7 +2209,7 @@ mod tests {
         assert_eq!(parsed.adm.objects.len(), 1);
         assert_eq!(
             parsed.adm.objects[0].overall,
-            ["importance 5", "gain {} 0.5"]
+            ["gain  0.5", "importance  5"]
         );
         assert_eq!(parsed.ignored.elements.get("gain"), Some(&1));
         assert_eq!(parsed.ignored.elements.get("audioMatrixThing"), Some(&1));

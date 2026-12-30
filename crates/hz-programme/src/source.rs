@@ -51,12 +51,14 @@ impl Described {
                 objects.push(None);
             }
             for object in objects {
-                let span = span_of(Some(format), object, self.sample_rate, frames);
+                let span = span_of(object, self.sample_rate, frames);
                 let mut keyframes = Vec::new();
                 if format.type_definition == TypeDefinition::Objects {
                     let start = object.and_then(|object| object.start);
                     keyframes = unclamped(format, start, self.sample_rate);
-                    keyframes.retain(|keyframe| keyframe.sample_pos < span.end);
+                    // Before its first it is as that one has it, wherever that is.
+                    let within = keyframes.partition_point(|k| k.sample_pos < span.end);
+                    keyframes.truncate(within.max(1));
                 }
                 elements.push(Element {
                     uid: &entry.uid,
@@ -87,7 +89,10 @@ impl Described {
             }
             let elements = self.elements(path, number, frames)?;
             let mut heard = elements.iter().filter(|element| !element.is_silent());
-            let kept = heard.next().unwrap_or(&elements[0]);
+            let kept = heard.next().unwrap_or_else(|| {
+                let mut written = elements.iter().filter(|element| is_made(element.format));
+                written.next().unwrap_or(&elements[0])
+            });
             if let Some(other) = heard.find(|other| !other.says_what(kept)) {
                 return Err(Error::unsupported(
                     path,
@@ -125,7 +130,7 @@ struct Element<'a> {
     object: Option<&'a AudioObject>,
     format: &'a AudioChannelFormat,
     span: Span,
-    /// Of an object, where it is and how loud while it sounds.
+    /// Of an object, where it is and how loud while it sounds, its first place always.
     keyframes: Vec<Keyframe>,
 }
 
@@ -168,11 +173,13 @@ impl Element<'_> {
     }
 }
 
-/// [`keyframes_of`], with the width as the block has it: `convert` writes that one.
+/// [`keyframes_of`], with the width and the importance as the block has them:
+/// `convert` writes those.
 fn unclamped(format: &AudioChannelFormat, start: Option<Time>, rate: u32) -> Vec<Keyframe> {
     let mut keyframes = keyframes_of(format, start, rate);
     for (keyframe, placed) in keyframes.iter_mut().zip(format.placed(start, rate)) {
         keyframe.spread = placed.block.width.unwrap_or(0.0);
+        keyframe.importance = f64::from(placed.block.importance.unwrap_or(10)) / 10.0;
     }
     keyframes
 }
@@ -390,8 +397,11 @@ impl Sounds {
                 continue;
             };
             let format = described.adm.channel_format_for_track(&entry.uid);
+            if !format.is_some_and(is_made) {
+                continue;
+            }
             let object = described.adm.objects_of_track(&entry.uid).next();
-            let span = span_of(format, object, described.sample_rate, frames);
+            let span = span_of(object, described.sample_rate, frames);
             if span.start > 0 || span.end < frames {
                 spans.push((usize::from(number - 1), span));
             }
@@ -427,18 +437,19 @@ fn may_be_to_the_end(object: &AudioObject, duration: Time, frames: u64, rate: u3
     u128::from(frames) * 1_000_000_000 < (said + lost) * u128::from(rate)
 }
 
+/// Whether an element is made of it: of an object and of a speaker feed, and of
+/// nothing else.
+fn is_made(format: &AudioChannelFormat) -> bool {
+    matches!(
+        format.type_definition,
+        TypeDefinition::Objects | TypeDefinition::DirectSpeakers
+    )
+}
+
 /// When what is on a track of a file of `frames` sounds: as long as the
-/// `audioObject` it belongs to, or always where there is none, or where nothing
-/// is made of its type.
-fn span_of(
-    format: Option<&AudioChannelFormat>,
-    object: Option<&AudioObject>,
-    rate: u32,
-    frames: u64,
-) -> Span {
-    let made = [TypeDefinition::Objects, TypeDefinition::DirectSpeakers];
-    let made = format.is_some_and(|format| made.contains(&format.type_definition));
-    let Some(object) = object.filter(|_| made) else {
+/// `audioObject` it belongs to, or always where there is none.
+fn span_of(object: Option<&AudioObject>, rate: u32, frames: u64) -> Span {
+    let Some(object) = object else {
         return Span {
             start: 0,
             end: frames,
@@ -1026,12 +1037,7 @@ mod tests {
                 duration: Some(duration),
                 ..AudioObject::default()
             };
-            span_of(
-                Some(&channel_format(vec![])),
-                Some(&object),
-                sample_rate,
-                frames,
-            )
+            span_of(Some(&object), sample_rate, frames)
         };
         let late = |start, rate, frames, duration| span_of_one(Some(start), rate, frames, duration);
         let span_from = |start, rate, frames, duration| {

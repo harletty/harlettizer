@@ -584,7 +584,7 @@ mod tests {
         type Edit = fn(&mut AudioObject, &mut AudioChannelFormat);
         let dir = fixtures::scratch("convert", "shared-track");
         let input = fixtures::master_of_objects(&dir, FRAMES as usize, 2);
-        let edits: [(&str, Edit); 8] = [
+        let edits: [(&str, Edit); 9] = [
             ("place", |_, format| {
                 let position = Position::Cartesian {
                     x: 0.5,
@@ -598,6 +598,10 @@ mod tests {
             ("width", |_, format| format.blocks[4].width = Some(0.5)),
             ("importance", |_, format| {
                 format.blocks[4].importance = Some(5)
+            }),
+            // `convert` writes the one and the other.
+            ("importance past the most", |_, format| {
+                format.blocks[4].importance = Some(11)
             }),
             ("a block less", |_, format| drop(format.blocks.remove(4))),
             ("start", |object, _| object.start = at(4000)),
@@ -638,6 +642,12 @@ mod tests {
         refused(&with("", "<mute>1</mute>"));
         let offset = |axis| format!("<positionOffset coordinate=\"{axis}\">0.5</positionOffset>");
         refused(&with(&offset("X"), &offset("Y")));
+        // The same, written otherwise.
+        let both = |a, b| offset(a) + &offset(b);
+        as_alone(&with(&both("X", "Y"), &both("Y", "X")), &alone);
+        let long = "<gain gainUnit=\"linear\">0.250</gain><mute>0</mute>";
+        as_alone(&with(quiet, long), &alone);
+        as_alone(&with("", "<gain>1.0</gain>"), &alone);
     }
 
     /// One after the other: each is heard, and there is one element for both.
@@ -692,6 +702,38 @@ mod tests {
                 as_alone(&shared, &input.with_file_name("converted.wav"));
             }
         }
+        // Of a type that nothing is made of.
+        let none = shared(&input, 1, |[_, (object, format)]| {
+            object.start = at(FRAMES);
+            format.type_definition = TypeDefinition::HigherOrderAmbisonics;
+        });
+        as_alone(&none, &input.with_file_name("converted.wav"));
+        // Nothing is heard: the one that can be written is there, whichever is first.
+        for other in [0, 1] {
+            let none = shared(&input, 1, |mut both| {
+                let (object, format) = &mut both[other];
+                object.start = at(FRAMES);
+                format.type_definition = TypeDefinition::HigherOrderAmbisonics;
+                for block in &mut both[1 - other].1.blocks {
+                    block.gain = Some(0.0);
+                }
+            });
+            assert_eq!(heard(&none).1.len(), 2);
+        }
+        // Placed after its end only, it is there until then.
+        let of = |silent: usize| {
+            let shared = shared(&input, 1, |mut both| {
+                for block in &mut both[silent].1.blocks {
+                    block.gain = Some(0.0);
+                }
+                let (object, format) = &mut both[1 - silent];
+                object.duration = at(4800);
+                format.blocks.truncate(1);
+                (format.blocks[0].rtime, format.blocks[0].gain) = (at(8000), Some(0.5));
+            });
+            heard(&shared)
+        };
+        assert!(of(0) == of(1) && of(0).1[0][0].gain == 0.5);
         // Heard for one block only, it is heard.
         refused(&shared(&input, 1, |[_, (_, format)]| {
             for block in &mut format.blocks[1..] {
