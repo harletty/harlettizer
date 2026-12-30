@@ -225,6 +225,8 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         adm: description.parsed.adm,
         sample_rate,
     };
+    // Before its feeds are told apart by them.
+    described.adm.check_speaker_gains(input)?;
     let sounds = Sounds::of(input, &mut described, source.pcm.channels, reader.frames())?;
     if curves {
         let starts = starts(input, &mut described, source.pcm.channels as usize)?;
@@ -326,10 +328,10 @@ mod tests {
     use crate::fixtures;
     use hz_io::adm::chna::{AudioId, Chna};
     use hz_io::adm::model::{
-        AudioChannelFormat, AudioObject, JumpPosition, Position, TypeDefinition,
+        AudioBlockFormat, AudioChannelFormat, AudioObject, JumpPosition, Position, TypeDefinition,
     };
     use hz_io::adm::xml;
-    use hz_programme::source::Source;
+    use hz_programme::source::{Source, gains_of};
     use hz_programme::{Part, parts_of};
     use hz_render::Keyframe;
 
@@ -871,6 +873,75 @@ mod tests {
         refused(&shared(&input, 1, |[_, (_, format)]| {
             format.blocks[0].speaker_label = Some("M+000".into());
         }));
+    }
+
+    /// Two feeds of one speaker, for a writer that puts their gains on the samples.
+    #[test]
+    fn two_speakers_on_a_track_are_the_same_at_one_gain_only() {
+        let dir = fixtures::scratch("convert", "shared-speaker-gains");
+        let input = fixtures::master_with(&dir, FRAMES as usize, 1);
+        for (gains, taken) in [([0.5, 0.5], true), ([0.5, 1.0], false), ([1.0, 0.5], false)] {
+            let shared = shared(&input, 1, |both| {
+                for ((_, format), gain) in both.into_iter().zip(gains) {
+                    format.blocks[0].gain = Some(gain);
+                }
+            });
+            let read = Source::open_with_feed_gains(&shared, None);
+            assert_eq!(read.is_ok(), taken, "{gains:?}");
+            // For what puts no gain on them, it is the gain that is refused.
+            let set = shared.with_file_name("shared.atmos");
+            let said = run(&shared, &set, 0, false).unwrap_err().to_string();
+            assert!(said.contains("which cannot be carried"), "{said}");
+        }
+    }
+
+    /// It is what is heard of the gains that counts, not how they are written.
+    #[test]
+    fn two_speakers_on_a_track_are_told_apart_by_what_is_heard() {
+        let dir = fixtures::scratch("convert", "shared-speaker-heard");
+        let input = fixtures::master_with(&dir, FRAMES as usize, 1);
+        type Gains = &'static [(u64, f64)];
+        // The gains of the one and of the other, which both end at 4000, and that of
+        // the one that is left.
+        let cases: [(Gains, Gains, Option<Gains>); 7] = [
+            (&[(0, 0.5)], &[(0, 0.5), (2000, 0.5)], Some(&[(0, 0.5)])),
+            (&[(0, 0.5)], &[(0, 0.5), (4800, 0.25)], Some(&[(0, 0.5)])),
+            (&[(0, 1.0)], &[(0, 1.0), (4800, 0.25)], Some(&[])),
+            (&[(0, 0.5)], &[(0, 0.5), (2000, 0.25)], None),
+            // Silent all through, which the other is not.
+            (&[(0, 1.0)], &[(0, 0.0)], Some(&[])),
+            (&[(0, 0.5)], &[(0, 0.0), (4800, 1.0)], Some(&[(0, 0.5)])),
+            (&[(0, 0.5)], &[(0, 0.0), (2000, 1.0)], None),
+        ];
+        for (one, other, left) in cases {
+            for turned in [false, true] {
+                let shared = shared(&input, 1, |both| {
+                    let gains = if turned { [other, one] } else { [one, other] };
+                    for ((object, format), gains) in both.into_iter().zip(gains) {
+                        object.duration = at(4000);
+                        let block = format.blocks[0].clone();
+                        let blocks = gains.iter().map(|&(from, gain)| AudioBlockFormat {
+                            rtime: at(from),
+                            gain: Some(gain),
+                            ..block.clone()
+                        });
+                        format.blocks = blocks.collect();
+                    }
+                });
+                let read = Source::open_with_feed_gains(&shared, None);
+                let Some(left) = left else {
+                    assert!(read.is_err(), "{one:?} {other:?}");
+                    continue;
+                };
+                let source = read.unwrap();
+                let tracks = tracks(&shared, source.adm(), source.channels()).unwrap();
+                let mut gains = gains_of(&tracks[1], 48_000);
+                gains.retain(|&(from, _)| from < 4000);
+                gains.dedup_by_key(|(_, gain)| *gain);
+                gains.retain(|&(_, gain)| gain != 1.0);
+                assert_eq!(gains, left, "{one:?} {other:?} {turned}");
+            }
+        }
     }
 
     /// Objects that share a description of their moves, and start at other parts of

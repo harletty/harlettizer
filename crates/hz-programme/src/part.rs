@@ -369,6 +369,51 @@ mod tests {
         }
     }
 
+    /// A gain on a speaker feed is refused, but for a writer that says it puts it
+    /// on the samples itself, which has what to put there.
+    #[test]
+    fn a_speaker_feed_with_a_gain_is_for_who_puts_it_on_the_samples() {
+        let path = bw64_edited("feed-gain", |block| {
+            if block.speaker_label.as_deref() == Some("M+000") {
+                block.gain = Some(0.5);
+            }
+        });
+        let said = Source::open(&path, None).err().unwrap().to_string();
+        assert!(said.contains("a gain of 0.5"), "{said}");
+        let source = Source::open_with_feed_gains(&path, None).unwrap();
+        let tracks = tracks(&path, source.adm(), source.channels()).unwrap();
+        for track in &tracks {
+            let gains = crate::source::gains_of(track, 48_000);
+            match track.speaker_label() {
+                "M+000" => assert_eq!(gains, [(0, 0.5)]),
+                label => assert!(gains.is_empty(), "{label}"),
+            }
+        }
+    }
+
+    /// Opened again, an input is read from its first frame, and an object sounds
+    /// when it did; one that has changed its length meanwhile is refused.
+    #[test]
+    fn an_input_is_the_same_when_it_is_opened_again() {
+        let path = bw64_edited("again", |_| ());
+        let mut source = Source::open(&path, None).unwrap();
+        let mut samples = vec![0; 100 * source.channels()];
+        assert_eq!(source.fill(&mut samples, 100).unwrap(), 100);
+        assert_eq!(source.sounds(3), 0..480);
+        let mut again = source.again().unwrap();
+        let mut whole = vec![0; 1000 * again.channels()];
+        assert_eq!(again.fill(&mut whole, 1000).unwrap(), 480);
+        assert_eq!(source.fill(&mut whole, 1000).unwrap(), 380);
+        assert_eq!(again.files(), source.files());
+
+        let format = WavFormat::plain(PcmFormat::wav(48_000.0, source.channels() as u32, 24));
+        let mut writer = WavWriter::create(&path, RiffKind::Riff, format).unwrap();
+        writer.write_frames(&samples).unwrap();
+        writer.finish().unwrap();
+        let said = source.again().err().unwrap().to_string();
+        assert!(said.contains("has changed"), "{said}");
+    }
+
     /// The URN form of each label is the same bed.
     #[test]
     fn a_bed_labelled_by_urn_is_the_bed_its_common_labels_describe() {

@@ -122,17 +122,31 @@ pub struct Classed {
     keyframes: Vec<Keyframe>,
     next: usize,
     current: Keyframe,
+    /// Whether the scene is told its size and its importance.
+    weighed: bool,
 }
 
 impl Member {
-    /// An object whose class the fold keeps, from its updates.
+    /// An object whose class the fold keeps, from its updates. It is folded as
+    /// a point that matters as much as any other: see [`Member::weighed`].
     pub fn classed(keyframes: Vec<Keyframe>) -> Self {
+        Self::of(keyframes, false)
+    }
+
+    /// As [`Member::classed`], and folded as wide as its updates say it is and
+    /// for what they say it is worth.
+    pub fn weighed(keyframes: Vec<Keyframe>) -> Self {
+        Self::of(keyframes, true)
+    }
+
+    fn of(keyframes: Vec<Keyframe>, weighed: bool) -> Self {
         Self::Classed(Box::new(Classed {
             path: Path::new(&keyframes),
             hint: 0,
             current: path::start(&keyframes),
             keyframes,
             next: 0,
+            weighed,
         }))
     }
 }
@@ -152,35 +166,25 @@ pub struct Block<T> {
     /// long as the fold looks ahead.
     pub carry: T,
     signals: Vec<Vec<f32>>,
-    /// Where each member is, where it is pinned when it is, and how it
-    /// renders.
-    places: Vec<([f64; 3], Option<[f64; 3]>, Mode)>,
+    /// What the scene is told of each member beside its samples, which have
+    /// its gain on them.
+    told: Vec<SceneSource>,
     /// The scene the look-ahead weighed it as, which is the scene it is
     /// folded on — see [`Folder::fold`].
     weighed: Vec<Object>,
 }
 
 impl<T> Block<T> {
-    /// Member `index` of this block, as a scene takes it.
-    fn source(&self, index: usize) -> SceneSource {
-        let (position, pinned, mode) = self.places[index];
-        SceneSource {
-            position,
-            pinned,
-            mode: if pinned.is_some() {
-                hz_cluster::class::BED
-            } else {
-                mode
-            },
-            ..SceneSource::default()
-        }
+    /// Each member's samples, its gain on them.
+    pub fn signals(&self) -> &[Vec<f32>] {
+        &self.signals
     }
 
     /// Every member of the block into `scene`, started and finished.
     fn weigh(&self, scene: &mut Scene) {
         scene.start();
-        for (index, signal) in self.signals.iter().enumerate() {
-            scene.push(&self.source(index), signal.iter().map(|&x| f64::from(x)));
+        for (told, signal) in self.told.iter().zip(&self.signals) {
+            scene.push(told, signal.iter().map(|&x| f64::from(x)));
         }
         scene.finish();
     }
@@ -211,28 +215,39 @@ impl Reader {
         let Block {
             carry,
             signals,
-            places,
+            told,
             ..
         } = block;
         signals.resize_with(self.members.len(), Vec::new);
-        places.clear();
+        told.clear();
         // Before the programme an object is where it starts; its samples
         // there are the writer's to make silent.
         let clock = |t: i64| t.max(0) as u64;
         for (signal, (channel, member)) in signals.iter_mut().zip(&mut self.members) {
             signal.clear();
             let channel = *channel;
-            places.push(match member {
+            told.push(match member {
                 Member::Bed { position, pinned } => {
                     signal.extend((0..frames).map(|n| sample(carry, n, channel) as f32));
-                    (*position, pinned.then_some(*position), Mode::default())
+                    SceneSource {
+                        position: *position,
+                        pinned: pinned.then_some(*position),
+                        mode: match pinned {
+                            true => hz_cluster::class::BED,
+                            false => Mode::default(),
+                        },
+                        ..SceneSource::default()
+                    }
                 }
                 Member::Moving(path, hint) => {
                     let end = clock(at + frames as i64 - 1);
                     let position = gained(signal, path, hint, at, frames, end, |n| {
                         sample(carry, n, channel)
                     });
-                    (position, None, Mode::default())
+                    SceneSource {
+                        position,
+                        ..SceneSource::default()
+                    }
                 }
                 Member::Classed(classed) => {
                     let end = clock(at + frames as i64 - 1);
@@ -242,12 +257,21 @@ impl Reader {
                         keyframes,
                         next,
                         current,
+                        weighed,
                     } = &mut **classed;
                     let position = gained(signal, path, hint, at, frames, end, |n| {
                         sample(carry, n, channel)
                     });
                     crate::path::advance(keyframes, next, current, end);
-                    (position, None, current.mode)
+                    let mut told = SceneSource {
+                        position,
+                        mode: current.mode,
+                        ..SceneSource::default()
+                    };
+                    if *weighed {
+                        (told.size, told.importance) = (current.spread, current.importance);
+                    }
+                    told
                 }
             });
         }
@@ -329,6 +353,33 @@ impl<T: Default> Folder<T> {
     /// it: the writer fills the carry, then hands it to [`Folder::read`].
     pub fn block(&mut self) -> Block<T> {
         self.spare.pop().unwrap_or_default()
+    }
+
+    /// A block that another reads: `signals`, one a member, their gains on
+    /// them, and what the scene is told of each: where it is at the block's
+    /// end, how wide, and what it is worth. Each is folded as it is told here,
+    /// whatever its [`Member`] says. The signals are changed for those of a
+    /// block that is done with; [`Block::signals`] has them. [`Block::at`] is
+    /// left as it is.
+    ///
+    /// It is how elements that were folded once are folded again: there is no
+    /// path to follow, only where the first fold has them.
+    ///
+    /// # Panics
+    /// If there are not a signal and what to tell for each member.
+    pub fn give(&mut self, mut block: Block<T>, signals: &mut Vec<Vec<f32>>, told: &[SceneSource]) {
+        assert_eq!(signals.len(), self.members);
+        assert_eq!(told.len(), self.members);
+        block.frames = signals.first().map_or(0, Vec::len);
+        std::mem::swap(&mut block.signals, signals);
+        block.told.clear();
+        block.told.extend_from_slice(told);
+        let reader = self.reader.as_mut();
+        let ahead = &mut reader.expect("the fold's reader, not taken apart").ahead;
+        block.weigh(ahead);
+        block.weighed.clear();
+        block.weighed.extend_from_slice(ahead.objects());
+        self.take(block);
     }
 
     /// Read `block`, `frames` samples from the master's sample `at`:
@@ -790,6 +841,41 @@ mod tests {
         }
     }
 
+    /// The scene that a block is placed on and that the look-ahead records the
+    /// energies of are one, and it has the size and the importance in force at the
+    /// block's end, of a member that is weighed by them.
+    #[test]
+    fn a_weighed_member_has_its_size_and_importance_in_the_scene() {
+        const FRAMES: usize = 512;
+        let keyframes = vec![
+            Keyframe {
+                spread: 0.25,
+                importance: 0.5,
+                ..keyframe(0, 0.0, 1.0, 0)
+            },
+            Keyframe {
+                spread: 1.0,
+                importance: 0.1,
+                ..keyframe(FRAMES as u64 + 100, 0.0, 1.0, 0)
+            },
+        ];
+        let members = vec![
+            (0, Member::weighed(keyframes.clone())),
+            (0, Member::classed(keyframes)),
+            (0, Member::classed(vec![keyframe(0, 1.0, 1.0, 0)])),
+        ];
+        let mut folder: Folder<()> = Folder::new(members, 3, 48_000.0, &Mixing::default()).unwrap();
+        for (k, (size, importance)) in [(0.25, 0.5), (1.0, 0.1)].into_iter().enumerate() {
+            let block = folder.block();
+            folder.read(block, (k * FRAMES) as i64, FRAMES, |_, _, _| 0.5);
+            let scene = &folder.read.back().unwrap().weighed;
+            let said: Vec<_> = scene.iter().map(|o| (o.size, o.energy)).collect();
+            assert_eq!(said, [(size, 0.25 * importance), (0.0, 0.25), (0.0, 0.25)]);
+            let energies: Vec<f64> = scene.iter().map(|o| o.energy).collect();
+            assert_eq!(folder.energies, energies);
+        }
+    }
+
     /// A block comes out once the blocks its window reaches ahead are in,
     /// and in the order they went in, each with what was carried beside it;
     /// at the end the rest come out for what there is.
@@ -840,5 +926,82 @@ mod tests {
             folder.recycle(block);
         }
         assert_eq!(folded, (0..ahead + 3).collect::<Vec<_>>());
+    }
+
+    /// Signals and positions that come from elsewhere are folded as those the
+    /// reader makes of moving objects, and come back as they were.
+    #[test]
+    fn a_block_that_is_given_is_folded_as_one_that_is_read() {
+        const FRAMES: usize = 512;
+        const MEMBERS: usize = 5;
+        let keyframes = |member: usize| -> Vec<Keyframe> {
+            let x = member as f64 / 2.0 - 1.0;
+            vec![keyframe(0, x, 1.0, 0), keyframe(900, -x, 1.0, 6000)]
+        };
+        let moving = |m| (m, Member::Moving(Path::new(&keyframes(m)), 0));
+        let mut read: Folder<usize> = Folder::new(
+            (0..MEMBERS).map(moving).collect(),
+            3,
+            48_000.0,
+            &Mixing::default(),
+        )
+        .unwrap();
+        let anywhere = |m| {
+            let position = [0.0; 3];
+            let pinned = false;
+            (m, Member::Bed { position, pinned })
+        };
+        let mut given: Folder<usize> = Folder::new(
+            (0..MEMBERS).map(anywhere).collect(),
+            3,
+            48_000.0,
+            &Mixing::default(),
+        )
+        .unwrap();
+        let sample = |k: usize, n: usize, m: usize| {
+            let n = k * FRAMES + n;
+            ((n * (31 + 7 * m)) % 1009) as f64 / 2018.0 - 0.25
+        };
+        let mut signals = Vec::new();
+        let mut folded = 0;
+        for k in 0..20 {
+            let mut block = read.block();
+            block.carry = k;
+            let at = (k * FRAMES) as i64;
+            read.read(block, at, FRAMES, |_, n, m| sample(k, n, m));
+            signals.clear();
+            signals
+                .extend((0..MEMBERS).map(|m| -> Vec<f32> {
+                    (0..FRAMES).map(|n| sample(k, n, m) as f32).collect()
+                }));
+            let end = ((k + 1) * FRAMES - 1) as u64;
+            let told: Vec<SceneSource> = (0..MEMBERS)
+                .map(|m| SceneSource {
+                    position: Path::new(&keyframes(m))
+                        .segment(end, &mut 0)
+                        .at(end)
+                        .position,
+                    ..SceneSource::default()
+                })
+                .collect();
+            let mut block = given.block();
+            block.carry = k;
+            given.give(block, &mut signals, &told);
+            while read.ready() {
+                let a = read.fold(1.0).unwrap().expect("a block");
+                let b = given.fold(1.0).unwrap().expect("a block");
+                assert_eq!((a.carry, b.carry), (folded, folded));
+                assert_eq!(signal_bits(a.signals()), signal_bits(b.signals()));
+                assert_eq!(
+                    signal_bits(&read.mixer.mixed),
+                    signal_bits(&given.mixer.mixed)
+                );
+                assert_eq!(read.positions(), given.positions());
+                read.recycle(a);
+                given.recycle(b);
+                folded += 1;
+            }
+        }
+        assert!(folded > 5);
     }
 }
