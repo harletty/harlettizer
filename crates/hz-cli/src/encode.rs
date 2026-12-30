@@ -1509,19 +1509,20 @@ fn run_on(config: Config, threads: bool, _session: &mut Session) -> Result<()> {
                             }
                         }
                         if moved || since_payload >= REFRESH {
-                            let bytes = match programme(live, parts, precision).write() {
-                                Ok(bytes) => bytes,
-                                Err(why) => {
-                                    let why = Error::unsupported(input, format!("metadata: {why}"));
-                                    return stop(run, Stopped::Metadata(why), hand);
-                                }
-                            };
                             let sample_offset = sample_offset_of(
                                 live.iter().map(|entry| (entry.part_index, &entry.state)),
                                 parts,
                                 *read,
                                 frame,
                             );
+                            let at = *read + u64::from(sample_offset);
+                            let bytes = match programme(live, parts, precision, at).write() {
+                                Ok(bytes) => bytes,
+                                Err(why) => {
+                                    let why = Error::unsupported(input, format!("metadata: {why}"));
+                                    return stop(run, Stopped::Metadata(why), hand);
+                                }
+                            };
                             ready.payload = Some(Stated {
                                 bytes,
                                 sample_offset,
@@ -2713,8 +2714,8 @@ fn watched(overlaid: &Overlaid) -> Vec<usize> {
 /// it did not. `at` is the sample the payload takes effect at, and a source in
 /// a spare element wants what is left of its ramp there: once it has arrived it
 /// slows no kept element down, and it stays on its path when one is what the
-/// payload is for. Unless a kept element asks for longer: they want the ramp of
-/// their last update, over or not, as in a plain encode of them.
+/// payload is for. Unless a kept element asks for longer: they want what a plain
+/// encode of them does ([`ramp_on`]).
 ///
 /// `at` is `None` when every object is stated at moments they all share, as
 /// [`curve`] states them: the ramp of the last update is then the sources' as
@@ -2737,7 +2738,7 @@ fn overlay_payload(
     let kept = states[..overlaid.elements]
         .iter()
         .filter(|(part_index, _)| matches!(parts[*part_index], Part::Object { .. }))
-        .map(|(_, state)| state.ramp_samples);
+        .map(|(_, state)| at.map_or(state.ramp_samples, |at| ramp_on(state, at)));
     let slotted = overlaid.slots.iter().map(|index| {
         let (_, state) = &states[overlaid.elements + index];
         match at {
@@ -2813,6 +2814,15 @@ fn drop_still_ramps(part: &mut Part, precision: Precision) {
 fn ramp_left(state: &Keyframe, at: u64) -> u32 {
     let gone = at.saturating_sub(state.sample_pos);
     u64::from(state.ramp_samples.min(cadence::LONGEST)).saturating_sub(gone) as u32
+}
+
+/// What an element wants of a payload at sample `at`: what is left of its ramp, for
+/// one that is on its way to go on as it was. One that is over still counts whole.
+fn ramp_on(state: &Keyframe, at: u64) -> u32 {
+    match ramp_left(state, at) {
+        0 => state.ramp_samples,
+        left => left,
+    }
 }
 
 /// The ramp of a payload whose elements ask for these.
@@ -3115,7 +3125,8 @@ const fn fold_step(bits: u32) -> f64 {
     (1u32 << (24 - bits)) as f64
 }
 
-fn programme(live: &[Live], parts: &[Part], precision: Precision) -> ObjectAudioMetadata {
+/// What every element says at sample `at`.
+fn programme(live: &[Live], parts: &[Part], precision: Precision, at: u64) -> ObjectAudioMetadata {
     let lfe = matches!(parts.first(), Some(Part::Lfe { .. }));
     let objects = live
         .iter()
@@ -3128,7 +3139,7 @@ fn programme(live: &[Live], parts: &[Part], precision: Precision) -> ObjectAudio
             // An access unit is forty samples and the offset counts
             // thirty-twos, so the only offset inside one is the first.
             offset: 0,
-            ramp: ramp_of(live, parts),
+            ramp: ramp_of(live, parts, at),
             objects,
         }],
     }
@@ -3203,17 +3214,22 @@ pub(crate) fn size_of(spread: f64) -> Size {
     Size::Uniform((spread * 31.0).round().clamp(1.0, 31.0) as u8)
 }
 
-/// How long this block takes to arrive.
-fn ramp_of(live: &[Live], parts: &[Part]) -> Ramp {
+/// How long this block takes to arrive, from sample `at`.
+fn ramp_of(live: &[Live], parts: &[Part], at: u64) -> Ramp {
     let objects = live
         .iter()
         .filter(|entry| matches!(parts[entry.part_index], Part::Object { .. }));
-    ramp_over(objects.map(|entry| entry.state.ramp_samples))
+    ramp_over(objects.map(|entry| ramp_on(&entry.state, at)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hz_io::adm::Time;
+    use hz_io::adm::model::{
+        AudioBlockFormat, AudioChannelFormat, Frequency, Position, TypeDefinition,
+    };
+    use hz_programme::source::keyframes_of;
 
     /// A 7.1 bed and one source after it, as a master being re-voiced brings
     /// them: the low frequency channel first because the payload's flag says
@@ -3718,7 +3734,7 @@ mod tests {
                 },
             })
             .collect();
-        let plain = programme(&live, kept, Precision::Standard)
+        let plain = programme(&live, kept, Precision::Standard, 0)
             .write()
             .expect("metadata");
         assert_eq!(written, plain, "the payload is not the master's own");
@@ -5249,12 +5265,12 @@ mod tests {
                 },
             ]
         };
-        assert_eq!(ramp_of(&live([0, 0]), &parts), Ramp::None);
-        assert_eq!(ramp_of(&live([0, 1536]), &parts), Ramp::Samples(1536));
-        assert_eq!(ramp_of(&live([512, 1536]), &parts), Ramp::Samples(1536));
+        assert_eq!(ramp_of(&live([0, 0]), &parts, 0), Ramp::None);
+        assert_eq!(ramp_of(&live([0, 1536]), &parts, 0), Ramp::Samples(1536));
+        assert_eq!(ramp_of(&live([512, 1536]), &parts, 0), Ramp::Samples(1536));
         // The field is eleven bits; a longer ramp is stated as the longest it
         // can say rather than wrapping to a jump.
-        assert_eq!(ramp_of(&live([9000, 0]), &parts), Ramp::Samples(2047));
+        assert_eq!(ramp_of(&live([9000, 0]), &parts, 0), Ramp::Samples(2047));
     }
 
     /// An object that has slid to its place asks for no time: what another does
@@ -5286,7 +5302,12 @@ mod tests {
             .collect();
         let mut ramp_at = |at| {
             advance(&mut live, &parts, at);
-            (ramp_of(&live, &parts), live[0].state.position[0])
+            let since = live
+                .iter()
+                .map(|entry| entry.state.sample_pos)
+                .max()
+                .unwrap();
+            (ramp_of(&live, &parts, since), live[0].state.position[0])
         };
         assert_eq!(ramp_at(4799), (Ramp::None, -1.0));
         let (ramp, x) = ramp_at(5119);
@@ -5295,6 +5316,77 @@ mod tests {
         assert_eq!(ramp_at(7359).0, Ramp::Samples(960));
         assert_eq!(ramp_at(7360), (Ramp::None, 1.0));
         assert_eq!(ramp_at(20_000), (Ramp::None, 1.0));
+    }
+
+    /// What is written while an object is on its way does not send it off anew: it
+    /// is there when it was to be. Another says the place it has again, or is put
+    /// there first, by the start its object states, or jumps.
+    #[test]
+    fn a_payload_on_the_way_leaves_an_object_on_it() {
+        let update = |sample_pos, x, ramp_samples| Keyframe {
+            sample_pos,
+            position: [x, 0.0, 0.0],
+            ramp_samples,
+            ..Keyframe::default()
+        };
+        let object = |keyframes| Part::Object {
+            source_channel: 0,
+            keyframes,
+            bed: None,
+        };
+        let block = AudioBlockFormat {
+            position: Some(Position::Cartesian {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            }),
+            ..AudioBlockFormat::default()
+        };
+        let format = AudioChannelFormat {
+            id: String::new(),
+            name: String::new(),
+            type_definition: TypeDefinition::Objects,
+            frequency: Frequency::default(),
+            blocks: vec![block],
+        };
+        let late = keyframes_of(&format, Some(Time::at_sample(1920, 48_000)), 48_000);
+        assert_eq!(late[0].sample_pos, 1920);
+        let again = vec![update(0, 0.0, 0), update(1920, 0.0, 0)];
+        let jump = vec![update(0, 0.0, 0), update(1925, 1.0, 0)];
+        for other in [late, again, jump] {
+            let mut parts = vec![
+                object(vec![update(0, -1.0, 0), update(1280, 1.0, 1280)]),
+                object(other),
+            ];
+            in_blocks(&mut parts, 48_000);
+            let live = |part_index| Live {
+                part_index,
+                next: 0,
+                state: Keyframe::default(),
+            };
+            let mut live = [0, 1].map(live);
+            // Where it is said to go, and from where, when and for how long.
+            let (mut from, mut to, mut start, mut ramp) = (-1.0, -1.0, 0, 0);
+            let mut written = 0;
+            for unit in (0..4000).step_by(40) {
+                if !advance(&mut live, &parts, unit + 39) {
+                    continue;
+                }
+                let states = live.iter().map(|entry| (entry.part_index, &entry.state));
+                let at = unit + u64::from(sample_offset_of(states, &parts, unit, 40));
+                let way = ((at - start) as f64 / f64::max(ramp as f64, 1.0)).min(1.0);
+                from += (to - from) * way;
+                (to, start) = (live[0].state.position[0], at);
+                ramp = match ramp_of(&live, &parts, at) {
+                    Ramp::Samples(samples) => u64::from(samples),
+                    _ => 0,
+                };
+                written += 1;
+            }
+            assert_eq!(written, 3);
+            assert_eq!((to, start + ramp), (1.0, 2560));
+            assert!((from - (2.0 * (start - 1280) as f64 / 1280.0 - 1.0)).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -5315,7 +5407,7 @@ mod tests {
                 state: Keyframe::default(),
             })
             .collect();
-        let programme = programme(&live, &parts, Precision::Standard);
+        let programme = programme(&live, &parts, Precision::Standard, 0);
         assert!(programme.lfe, "the first element is the low frequency one");
         assert!(
             programme.blocks[0].objects[0].render.is_none(),
