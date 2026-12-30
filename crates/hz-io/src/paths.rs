@@ -36,6 +36,19 @@ pub fn aliases(input: &Path, out: &Path) -> Result<bool> {
     })
 }
 
+/// Whether `path` still leads to `file`, opened some time before: not so once
+/// the one has been renamed, removed or replaced.
+#[cfg(unix)]
+pub(crate) fn still_names(path: &Path, file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let identity = |meta: std::fs::Metadata| (meta.dev(), meta.ino());
+    match std::fs::metadata(path) {
+        Ok(there) => Ok(identity(there) == identity(file.metadata()?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether two existing paths are one file, asked without opening either:
 /// an output may be a FIFO a reader is waiting on, which another open would
 /// block on, or a file its owner may write and not read.
