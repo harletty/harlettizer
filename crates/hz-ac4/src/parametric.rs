@@ -23,7 +23,7 @@ const REMEMBERED: usize = 8;
 /// The audio given with a frame comes out as [`Encoder`] says. The frame itself
 /// comes two later: its gains are heard in it and in the next one, and are
 /// fitted to what a decoder has of the downmix in both.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Parametric {
     encoder: Encoder,
     fitter: Fitter,
@@ -702,8 +702,7 @@ mod tests {
     #[test]
     fn a_refused_frame_changes_nothing() {
         let [signals, objects] = sound();
-        let mut kept = Parametric::new(settings(), 1500).unwrap();
-        let mut tried = kept.clone();
+        let [mut kept, mut tried] = [(); 2].map(|()| Parametric::new(settings(), 1500).unwrap());
         let (two, three) = (updates(2), updates(3));
         for frame in 0..5 {
             let full_band = part(&signals, frame);
