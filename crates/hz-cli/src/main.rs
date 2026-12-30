@@ -458,10 +458,13 @@ enum Command {
 
     /// Write a programme's objects as AC-4, by advanced joint object coding.
     ///
-    /// Takes a master set or an ADM BW64 file at 48 kHz, of up to nine objects
-    /// and bed channels, each coded as a signal of its own. Their positions are in
-    /// the object metadata, and the LFE is beside them. Writes an MP4, or a raw
-    /// stream of sync frames when `--out` ends in `.ac4`. See `docs/ac4.md`.
+    /// Takes a master set or an ADM BW64 file at 48 kHz. Unless asked
+    /// otherwise, up to nine objects and bed channels are each coded as a signal
+    /// of its own, and more than that, or more than fifteen folded into so many,
+    /// are made from nine signals, or from seven at low rates. At a rate that does
+    /// not hold them all they are folded into nine. Their positions are in the
+    /// object metadata, and the LFE is beside them. Writes an MP4, or a raw stream
+    /// of sync frames when `--out` ends in `.ac4`. See `docs/ac4.md`.
     Ac4 {
         /// A master set's `.atmos` config, or an ADM BW64 file.
         input: PathBuf,
@@ -484,6 +487,27 @@ enum Command {
         /// for the LFE, which is 1536 for nine and the LFE.
         #[arg(long, value_name = "KBPS")]
         bitrate: Option<u32>,
+
+        /// The most objects the stream has, 1 to 15: a master with more is
+        /// folded into them, into 3 at least. Up to 9 are a signal each without
+        /// `--signals`. Unless asked, 15, and 9 where `--bitrate` is too low
+        /// for all there would be.
+        #[arg(long, value_name = "N")]
+        objects: Option<usize>,
+
+        /// The most signals the audio is coded in, 5 to 9. With fewer signals
+        /// than objects, the objects are folded into them, and the stream has
+        /// the gains that rebuild each object from them. Unless asked, 9, and 7
+        /// where there are more objects than 9 and `--bitrate` is under 640.
+        #[arg(long, value_name = "N")]
+        signals: Option<usize>,
+
+        /// Where objects are rebuilt from fewer signals: how many decorrelators
+        /// give them back the energy above 2 kHz that gains alone cannot, 0 to 3. It is noise
+        /// that is as loud as what is missing, and less of it where little hides it,
+        /// as before an attack. A stream that has a signal for each object has none.
+        #[arg(long, value_name = "N", default_value_t = ac4::DEFAULT_DECORRELATORS)]
+        decorrelators: usize,
 
         /// Code the signals as spectrum up to about this many hertz only, 6750
         /// to 21000, and have the decoder make what is above from what is below
@@ -1145,6 +1169,9 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
             frames,
             mono_prefix,
             bitrate,
+            objects,
+            signals,
+            decorrelators,
             crossover,
             dialnorm,
             drc,
@@ -1159,6 +1186,9 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
                     frames,
                     mono_prefix,
                     bit_rate: bitrate,
+                    objects,
+                    signals,
+                    decorrelators,
                     crossover,
                     dialnorm,
                     profile,

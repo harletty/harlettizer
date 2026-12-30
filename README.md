@@ -93,9 +93,10 @@ sequence back to the master's own channels, bit for bit.
   objects, or, from a master, to the 5.1 core a decoder plays of ours. A
   master with more than fifteen elements is refused until its objects can be
   clustered.
-- **AC-4** — up to nine objects and bed channels of a master beside its LFE, by
-  advanced joint object coding, in an MP4 or as a raw stream. A master with more is
-  refused. No device that decodes AC-4 has been tried.
+- **AC-4** — up to fifteen objects beside the LFE, by advanced joint object coding,
+  in an MP4 or as a raw stream: rebuilt from five to nine signals, for which 448
+  kbit/s is the least advised, or each a signal of its own. A master with more is
+  folded into them. No device that decodes AC-4 has been tried.
 - **Not there yet** — For IAMF: no AAC, no
   v1.1 bed beside the v2.0 objects for older decoders, no scalable layers, and
   no browser has been tried; [docs/iamf.md](docs/iamf.md#not-done) has the

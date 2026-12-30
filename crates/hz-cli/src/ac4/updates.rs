@@ -17,6 +17,7 @@ use hz_ac4::oamd::{Level, MAX_RAMP, MAX_UPDATES, Object, Update, Zones};
 use hz_ac4::{FRAME_LENGTH, METADATA_LEAD};
 use hz_programme::path::{self, Path, Segment, State};
 use hz_render::{Keyframe, Mode};
+use std::collections::VecDeque;
 
 const FRAME: u64 = FRAME_LENGTH as u64;
 
@@ -678,6 +679,57 @@ fn remainder(samples: &[u32]) -> u32 {
         .expect("a remainder")
 }
 
+/// The updates of a fold's elements, whose blocks are a frame long: each goes
+/// in a straight line through a block, to where the fold has it at the end.
+pub struct Blocks {
+    /// How far the metadata is ahead of the blocks, in samples.
+    lead: u32,
+    /// The objects of the frames whose sound a decoder's metadata is not at yet:
+    /// it is that many whole frames ahead of what goes in.
+    waiting: VecDeque<Vec<Object>>,
+    said: Vec<Object>,
+    frames: u64,
+}
+
+impl Blocks {
+    /// A block's first sample is `lead` after the first that the metadata given
+    /// with it is about: [`METADATA_LEAD`] if it is the block of the frame.
+    pub fn new(lead: u32) -> Self {
+        Self {
+            lead,
+            waiting: VecDeque::new(),
+            said: Vec::new(),
+            frames: 0,
+        }
+    }
+
+    /// The updates of the next frame: `objects` as they are at its block's end.
+    pub fn frame(&mut self, objects: Vec<Object>, independent: bool, lfe: bool) -> Vec<Update> {
+        let ahead = u64::from(self.lead / FRAME_LENGTH);
+        // The first block's elements start where they are.
+        let (at, ramp) = match self.frames <= ahead {
+            true => (0, 0),
+            false => (self.lead % FRAME_LENGTH, FRAME_LENGTH),
+        };
+        if self.frames == 0 {
+            self.waiting.extend((0..ahead).map(|_| objects.clone()));
+        }
+        self.waiting.push_back(objects);
+        let objects = self.waiting.pop_front().expect("one just put in");
+        self.frames += 1;
+        if !independent && self.said == objects {
+            return Vec::new();
+        }
+        self.said.clone_from(&objects);
+        vec![Update {
+            at,
+            ramp,
+            lfe: lfe.then(Level::default),
+            objects,
+        }]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,5 +1346,35 @@ mod tests {
         let still = vec![vec![keyframe(0, 0, 0.5), keyframe(9000, 512, 0.5)]];
         let (updates, _) = updates(&still, 49);
         assert_eq!(updates.len(), 3);
+    }
+
+    #[test]
+    fn a_folds_blocks_go_across_the_samples_they_were_read_from() {
+        let there = |x| vec![object([x, 0.0, 0.0], Mode::default(), 0.0, 1.0)];
+        let mut blocks = Blocks::new(METADATA_LEAD);
+        let first = blocks.frame(there(0.0), true, false);
+        assert_eq!((first[0].at, first[0].ramp), (0, 0));
+        // The second block's place, in the frame it is heard in: from sample
+        // 2048 of the master to the block's end.
+        assert!(blocks.frame(there(1.0), false, false).is_empty());
+        let second = blocks.frame(there(1.0), false, false);
+        let at = 2 * FRAME_LENGTH + second[0].at - METADATA_LEAD;
+        assert_eq!((at, second[0].ramp), (FRAME_LENGTH, FRAME_LENGTH));
+        assert_eq!(second[0].objects, there(1.0));
+        assert!(blocks.frame(there(1.0), false, false).is_empty());
+        assert_eq!(blocks.frame(there(1.0), true, false).len(), 1);
+    }
+
+    /// Blocks on the metadata's own clock are in the frame they are given with.
+    #[test]
+    fn a_block_the_metadata_is_not_ahead_of_does_not_wait() {
+        let there = |x| vec![object([x, 0.0, 0.0], Mode::default(), 0.0, 1.0)];
+        let mut blocks = Blocks::new(0);
+        for (block, ramp) in [(0, 0), (1, FRAME_LENGTH), (2, FRAME_LENGTH)] {
+            let place = there(f64::from(block) / 2.0);
+            let said = blocks.frame(place.clone(), block == 0, false);
+            assert_eq!((said[0].at, said[0].ramp), (0, ramp));
+            assert_eq!(said[0].objects, place);
+        }
     }
 }
