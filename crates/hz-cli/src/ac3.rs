@@ -550,8 +550,21 @@ impl Rendered {
     }
 }
 
+/// One sample of each channel, by the matrix's source order for each of them, and
+/// over full scale where it is.
+#[inline]
+pub(crate) fn fold_sample<const N: usize>(mixed: &[f64], fold: &[[f64; 8]; 8]) -> [f64; N] {
+    let mut channels = [std::iter::empty::<f64>().sum::<f64>(); N];
+    for (&x, row) in mixed.iter().zip(fold) {
+        for (y, &gain) in channels.iter_mut().zip(row) {
+            *y += x * gain;
+        }
+    }
+    channels
+}
+
 /// The channels share each input sample but have independent sums
-/// and peaks. Keep the matrix's source order for each of them.
+/// and peaks.
 fn fold_block<const N: usize>(
     mixed: &[f64],
     fold: &[[f64; 8]; 8],
@@ -561,12 +574,7 @@ fn fold_block<const N: usize>(
     let mut peaks = [0.0; N];
     let mut clips = [0u64; N];
     for (mixed, out) in mixed.chunks_exact(8).zip(output.chunks_exact_mut(N)) {
-        let mut channels = [std::iter::empty::<f64>().sum::<f64>(); N];
-        for (&x, row) in mixed.iter().zip(fold) {
-            for (y, &gain) in channels.iter_mut().zip(row) {
-                *y += x * gain;
-            }
-        }
+        let channels: [f64; N] = fold_sample(mixed, fold);
         for i in 0..N {
             let v = channels[i];
             let mag = v.abs();
