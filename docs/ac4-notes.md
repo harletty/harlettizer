@@ -24,6 +24,7 @@ The first rule is to not write what can be read in two ways.
 | `b_derive_timing_from_dmx` | the timing of each track |
 | `sequence_counter` above 1020 | 1 follows 1020 (part 1 §4.3.3.2.2) |
 | Presentation identifiers above 31 | refused: they need the last byte of the `dac4` presentation |
+| The escape of `audio_size_value` | refused: a frame over 32767 bytes of audio, 6 Mbit/s |
 | Noise fill, `b_snf_data_exists` 1 | nothing: a band without lines is silent |
 | `aspx_limiter` 0, `aspx_tsg_ptr` other than none, `aspx_balance` 1, `aspx_preflat` 1, interleaved coding and companding | 1, none, 0, 0, none ([below](#above-a-crossover)) |
 | A group of several blocks behind a shorter block | that first block has scale factors of its own ([above](#transform)) |
@@ -88,6 +89,19 @@ to keep in mind.
 without the byte, `pres_bytes` is the same under either meaning. *Shared.* Seen:
 MacinDecode finds the box consistent with the table of contents. Every MP4 made
 by others that was looked at has the byte. The bit rate is given as unknown.
+
+**A frame of one size** is one of constant rate, `wait_frames` 0 (part 1
+§4.3.3.2.4). What is left after the audio is `fill_bits` inside `audio_size`;
+where a longer size field would not fit, one byte more is `fill_area`. *Ours.*
+Seen.
+
+**Frames of any size** are of an average rate. `wait_frames` is 1 and as many
+frames as the mean rate takes to bring what has been saved up to there: then no
+later frame is late, over a channel of that rate (table 81 counts from 1).
+`br_code` is always 0, so that a reader has the rate from the sizes alone. A
+decoder's buffer is taken to hold six frames of the mean size (part 1 §6.2.4),
+with the frame it is about to decode in it. *Ours.* Seen: both accept such streams;
+neither keeps the time of a channel.
 
 ## Transform
 
@@ -301,3 +315,13 @@ Counted from what the encoder is given, whose transform is two frames late, the
 matrix of frame *f* acts from input sample `2048·(f − 1) − 736` on, as far as its
 slots go; the banks spread that over the 577 samples before it. In baka-ac4 it acts
 from `2048·(f − 2)`.
+
+**When a sound comes out.** MacinDecode plays input sample `n` at `n + 5409`: the
+4096 of the transform, 352 and 384 as above, and the 577 of the filter banks.
+
+**The time of an update** is one of three readings. Part 2 §5.9.2 counts it from
+"the first PCM sample of the actual codec frame" and does not say on which side of
+the filter banks that is. An update at sample 0 of frame *f* would then be about
+input sample `2048·(f − 1) − 1313`, −1025 or −736. The encoder writes for the middle
+one (`METADATA_LEAD`), which is at most 6 ms from the others. *Shared*, and no other
+decoder gives a time to hold it to.

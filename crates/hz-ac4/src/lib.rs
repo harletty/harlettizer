@@ -1,7 +1,8 @@
 //! AC-4 encoding with advanced joint object coding (A-JOC).
 //!
-//! **Under construction**, piece by piece: PLAN.md phase 6. No stream can be
-//! written yet.
+//! **Under construction**, piece by piece: PLAN.md phase 6. What there is writes
+//! whole streams, at a constant or a mean rate, of a coded downmix and of objects
+//! that are each one of its signals ([`encoder::Encoder`]).
 //!
 //! # Scope
 //!
@@ -27,7 +28,7 @@
 //!   a stream whose terms do not allow it.
 
 #![deny(unsafe_code)]
-// Until the encoder that calls all of it is here.
+// Until the encoder that fits matrices is here, and calls the rest.
 #![allow(dead_code)]
 
 mod above;
@@ -40,6 +41,7 @@ mod channels;
 mod decorrelate;
 mod downmix;
 pub mod dsi;
+pub mod encoder;
 mod estimate;
 pub mod extender;
 pub mod extension;
@@ -79,6 +81,16 @@ pub use shape::{FRAME_LENGTH, MAX_DOWNMIX, MAX_OBJECTS, SAMPLE_RATE, Shape};
 
 /// 18 dB over full scale: what a sample is held to.
 pub const INPUT_LIMIT: f32 = 8.0;
+
+/// What a decoder plays at sample `n` went in [`OUTPUT_DELAY`] samples before:
+/// [`DELAY`], then the decoder's own, docs/ac4-notes.md.
+pub const OUTPUT_DELAY: usize = DELAY + 352 + 384 + 577;
+
+/// An update at sample `at` of the metadata given with frame `f` takes hold of
+/// the sound that went in as sample `f`·[`FRAME_LENGTH`] + `at` − this: the
+/// metadata of a frame is about sound from 1025 samples before the start of the
+/// frame before it. A reading, docs/ac4-notes.md.
+pub const METADATA_LEAD: u32 = 1025 + FRAME_LENGTH;
 
 /// The matrices given with frame `f` are those a decoder reaches in the frame of
 /// its downmix that starts this many samples after `f`: it mixes a frame later,
