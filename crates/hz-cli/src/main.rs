@@ -456,6 +456,67 @@ enum Command {
         progress: bool,
     },
 
+    /// Write a programme's objects as AC-4, by advanced joint object coding.
+    ///
+    /// Takes a master set or an ADM BW64 file at 48 kHz, of up to nine objects
+    /// and bed channels, each coded as a signal of its own. Their positions are in
+    /// the object metadata, and the LFE is beside them. Writes an MP4, or a raw
+    /// stream of sync frames when `--out` ends in `.ac4`. See `docs/ac4.md`.
+    Ac4 {
+        /// A master set's `.atmos` config, or an ADM BW64 file.
+        input: PathBuf,
+
+        /// Write the stream here: an `.mp4`, or an `.ac4`. A file that is there
+        /// is replaced on Unix, and refused elsewhere.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Stop after this many frames of audio.
+        #[arg(long)]
+        frames: Option<u64>,
+
+        /// Read the master's audio from one mono WAV per waveform; see
+        /// `encode --mono-prefix`.
+        #[arg(long, value_name = "PREFIX")]
+        mono_prefix: Option<PathBuf>,
+
+        /// Kilobits a second; unless asked, 168 for each signal coded and 24
+        /// for the LFE, which is 1536 for nine and the LFE.
+        #[arg(long, value_name = "KBPS")]
+        bitrate: Option<u32>,
+
+        /// Code the signals as spectrum up to about this many hertz only, 6750
+        /// to 21000, and have the decoder make what is above from what is below
+        /// (A-SPX); 0 to code all of it. Unless asked, it goes by the rate, and
+        /// there is none at the lowest rates, which cannot hold one.
+        #[arg(long, value_name = "HZ")]
+        crossover: Option<u32>,
+
+        /// The dialogue level the stream states, −31.75 to 0, by which a decoder
+        /// sets how loud it plays. Unless asked, it is measured, on 5.1: that
+        /// of the voices, or of all of it where there are next to none.
+        #[arg(long, value_name = "DB", allow_hyphen_values = true)]
+        dialnorm: Option<f64>,
+
+        /// The curves a decoder is told to go by where it narrows the dynamic range,
+        /// as a television or a telephone does: film-standard, film-light,
+        /// music-standard, music-light or speech; or off, to say none. They take a
+        /// few bytes from the sound, which is not narrowed itself.
+        #[arg(long, value_name = "CURVES", default_value = "film-light")]
+        drc: String,
+
+        /// Encode on this many threads, beside one that reads the programme and one
+        /// that measures its level where none is given; with 1 it does all three.
+        /// Unless asked, as many as the machine has, up to 4, and at most 64. The
+        /// stream is the same on any number.
+        #[arg(long, value_name = "N")]
+        threads: Option<usize>,
+
+        /// Report progress on standard error.
+        #[arg(long)]
+        progress: bool,
+    },
+
     /// Render a programme to 5.1, 7.1 or 7.1.4 and write it as DTS-HD Master
     /// Audio — for 7.1.4, with the DTS:X extension's standard profile.
     ///
@@ -1078,6 +1139,33 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
                 })
             })
         }
+        Command::Ac4 {
+            input,
+            out,
+            frames,
+            mono_prefix,
+            bitrate,
+            crossover,
+            dialnorm,
+            drc,
+            threads,
+            progress,
+        } => ac4::profile_named(&drc)
+            .map_err(|why| hz_core::Error::unsupported(&input, why))
+            .and_then(|profile| {
+                ac4::run(ac4::Config {
+                    input,
+                    out,
+                    frames,
+                    mono_prefix,
+                    bit_rate: bitrate,
+                    crossover,
+                    dialnorm,
+                    profile,
+                    threads,
+                    progress,
+                })
+            }),
         Command::Dts {
             acceleration,
             input,
@@ -1228,7 +1316,10 @@ fn execute(cli: Cli, session: &mut encode::Session) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("harlettizer: {e}");
-            ExitCode::FAILURE
+            match stop::asked() {
+                true => ExitCode::from(stop::STATUS),
+                false => ExitCode::FAILURE,
+            }
         }
     }
 }

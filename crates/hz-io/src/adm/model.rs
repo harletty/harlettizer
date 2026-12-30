@@ -543,9 +543,9 @@ impl AudioFormatExtended {
         self.track_uids.iter().find(|t| t.uid == uid)
     }
 
-    /// Refuse a speaker feed that is not as loud as its samples are: nothing
-    /// that reads a description has a gain to put on one, and what the
-    /// description has turned down or off would come out whole.
+    /// Refuse a speaker feed that is not as loud as its samples are, for what
+    /// puts no gain on one: what the description has turned down or off would
+    /// come out whole.
     pub fn check_speaker_gains(&self, path: &Path) -> Result<()> {
         for format in &self.channel_formats {
             let gains = format.blocks.iter().filter_map(|block| block.gain);

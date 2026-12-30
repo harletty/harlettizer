@@ -142,8 +142,9 @@ Refused too is a file whose samples stop before the size it states, except by
 file is cut short.
 
 A `gain` other than 1 on a `DirectSpeakers` block is refused by `convert` and the
-encoders: none of them puts a gain on a speaker feed, and one that the
-description turns down would come out whole. So is one that names no speaker.
+encoders but `ac4`, which puts it on the samples: the others put no gain on a
+speaker feed, and one that the description turns down would come out whole. A block
+that names no speaker is refused by all.
 
 A block starts afresh, and says nothing of a value it leaves out. A master's
 events carry on from one another, so `convert` states all of them on each.

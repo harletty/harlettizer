@@ -1,6 +1,5 @@
 //! A command that is asked to stop, by Ctrl-C or as a service manager does, and
 //! clears up what it had begun.
-#![allow(dead_code)]
 
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use signal_hook::flag;
