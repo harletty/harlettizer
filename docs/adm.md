@@ -181,6 +181,13 @@ ear-utils regenerate out_adm.wav regen.wav     # reads and rebuilds ours
 ear-render -s 0+5+0 out_adm.wav rendered.wav   # renders ours
 ```
 
+## The channels of a master set made from a file
+
+`convert` writes the bed first and then the objects, wherever their tracks are in
+the file, and the audio in that order. A track of no element is left out of both,
+and said. The objects are numbered from 10, or from past the highest ID of the bed
+where it has speakers with IDs from 10 up: from 12 after a 7.1.2 bed.
+
 ## When an object sounds, and how it moves
 
 The blocks of an `audioObject` count from its `start` (BS.2076-2 § 5.4.1,

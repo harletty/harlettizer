@@ -3,9 +3,10 @@
 //! The audio is carried sample for sample. A master's component is 24-bit
 //! big-endian and a BW64's is little-endian, which is a byte order and not a
 //! conversion: every sample that goes in comes out, and nothing is scaled,
-//! dithered or rounded on the way. Only what a track of an ADM file holds while
-//! its `audioObject` does not sound is left out, as every reader of the file
-//! leaves it out: a master set has no other way to say when an object starts.
+//! dithered or rounded on the way. Only a track of an ADM file that no element is
+//! on is left out, and what a track holds while its `audioObject` does not sound,
+//! as every reader of the file leaves it out: a master set has no other way to say
+//! when an object starts.
 
 use hz_core::{Error, Result};
 use hz_io::adm::Time;
@@ -271,10 +272,11 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
 
     let mut writer = CafWriter::create(
         &audio_path,
-        PcmFormat::master(source.pcm.sample_rate, source.pcm.channels),
+        PcmFormat::master(source.pcm.sample_rate, recovered.tracks.len() as u32),
     )?;
     let channels = source.pcm.channels as usize;
     let mut block = vec![0i32; BLOCK_FRAMES * channels];
+    let mut written = Vec::with_capacity(block.len());
     let mut at = 0;
     loop {
         let frames = reader.read_frames(&mut block)?;
@@ -283,7 +285,12 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         }
         sounds.silence(&mut block[..frames * channels], channels, at);
         at += frames as u64;
-        writer.write_frames(&block[..frames * channels])?;
+        written.clear();
+        for frame in block[..frames * channels].chunks_exact(channels) {
+            let tracks = recovered.tracks.iter();
+            written.extend(tracks.map(|&track| frame[usize::from(track) - 1]));
+        }
+        writer.write_frames(&written)?;
     }
     writer.finish()?;
 
@@ -291,7 +298,7 @@ fn adm_to_master(input: &Path, config_path: &Path, curves: bool) -> Result<()> {
         "{} -> {} ({} channels, {} frames, {} objects, {} bed channels)",
         input.display(),
         config_path.display(),
-        source.pcm.channels,
+        recovered.tracks.len(),
         reader.frames(),
         config.presentations[0].objects.len(),
         config.presentations[0]
@@ -317,6 +324,7 @@ fn report(notes: &[String]) {
 mod tests {
     use super::*;
     use crate::fixtures;
+    use hz_io::adm::chna::Chna;
     use hz_io::adm::model::{JumpPosition, Position};
     use hz_programme::source::Source;
     use hz_programme::{Part, parts_of};
@@ -355,6 +363,81 @@ mod tests {
                 .unwrap();
         }
         (samples, updates)
+    }
+
+    /// The parts of this input, each with the samples of its channel, in an order
+    /// that is not that of the channels.
+    fn sounding(path: &Path) -> Vec<(Vec<i32>, Part)> {
+        let source = Source::open(path, None).unwrap();
+        let stride = source.channels();
+        let samples = heard(path).0;
+        let parts = parts_of(path, &source).unwrap().into_iter();
+        let mut parts: Vec<_> = parts
+            .map(|mut part| {
+                let of = samples.iter().skip(part.channel()).step_by(stride);
+                let (Part::Lfe { channel }
+                | Part::Bed { channel, .. }
+                | Part::Object { channel, .. }) = &mut part;
+                *channel = 0;
+                (of.copied().collect::<Vec<_>>(), part)
+            })
+            .collect();
+        parts.sort_by(|a, b| a.0.cmp(&b.0));
+        parts
+    }
+
+    /// The master set made of a file of a 7.1 bed and two objects that `edit` has
+    /// changed, which sounds as the file does, and the IDs of its objects.
+    fn numbered(name: &str, edit: impl Fn(&mut Chna, &mut AudioFormatExtended)) -> Vec<u32> {
+        let dir = fixtures::scratch("convert", name);
+        let input = fixtures::master(&dir, FRAMES as usize);
+        let converted = dir.join("converted.wav");
+        run(&input, &converted, 0, false).unwrap();
+        let file = fixtures::bw64_with_tracks(&converted, "file.wav", edit, |_, _, s| s);
+        let set = dir.join("set.atmos");
+        run(&file, &set, 0, false).unwrap();
+        assert!(sounding(&set) == sounding(&file));
+        let config = MasterSet::open(&set).unwrap().config;
+        let objects = config.presentations[0].objects.iter();
+        objects.map(|object| object.id).collect()
+    }
+
+    /// A config has the bed first, and the audio goes with it.
+    #[test]
+    fn a_speaker_after_an_object_keeps_its_sound() {
+        let ids = numbered("speaker-last", |chna, _| {
+            (chna.ids[7].track_index, chna.ids[8].track_index) = (9, 8);
+        });
+        assert_eq!(ids, [10, 11]);
+    }
+
+    /// Neither the config nor the audio has it.
+    #[test]
+    fn a_track_of_no_element_is_left_out() {
+        let ids = numbered("no-element", |chna, _| drop(chna.ids.remove(2)));
+        assert_eq!(ids, [10, 11]);
+    }
+
+    /// Some speakers have IDs from 10 up, and what has one of them as well would
+    /// start as loud as the speaker is.
+    #[test]
+    fn an_object_has_an_id_that_no_speaker_has() {
+        for (labels, first) in [
+            (["U+030", "U-030"], 10),
+            (["U+090", "U-090"], 12),
+            (["U+135", "U-135"], 14),
+        ] {
+            let ids = numbered("ids", |_, adm| {
+                for (format, label) in adm.channel_formats[6..8].iter_mut().zip(labels) {
+                    format.blocks[0].speaker_label = Some(label.into());
+                }
+                for format in &mut adm.channel_formats[8..] {
+                    format.blocks.remove(0);
+                    format.blocks[0].gain = Some(0.25);
+                }
+            });
+            assert_eq!(ids, [first, first + 1], "{labels:?}");
+        }
     }
 
     const FRAMES: u64 = 9000;
