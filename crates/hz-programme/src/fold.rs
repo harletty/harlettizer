@@ -357,8 +357,8 @@ impl<T: Default> Folder<T> {
 
     /// A block that another reads: `signals`, one a member, their gains on
     /// them, and what the scene is told of each: where it is at the block's
-    /// end, how wide, and what it is worth. Each is folded as it is told here,
-    /// whatever its [`Member`] says. The signals are changed for those of a
+    /// end, how wide, and what it is worth; a gain told here is not taken. Each is
+    /// folded as it is told here, whatever its [`Member`] says. The signals are changed for those of a
     /// block that is done with; [`Block::signals`] has them. [`Block::at`] is
     /// left as it is.
     ///
@@ -373,7 +373,9 @@ impl<T: Default> Folder<T> {
         block.frames = signals.first().map_or(0, Vec::len);
         std::mem::swap(&mut block.signals, signals);
         block.told.clear();
-        block.told.extend_from_slice(told);
+        // The gain is on the samples: told again, it would weigh twice.
+        let unity = |&told| SceneSource { gain: 1.0, ..told };
+        block.told.extend(told.iter().map(unity));
         let reader = self.reader.as_mut();
         let ahead = &mut reader.expect("the fold's reader, not taken apart").ahead;
         block.weigh(ahead);
@@ -945,9 +947,11 @@ mod tests {
     fn a_block_that_is_given_is_folded_as_one_that_is_read() {
         const FRAMES: usize = 512;
         const MEMBERS: usize = 5;
+        let gain = |member: usize| if member == 1 { 0.25 } else { 1.0 };
         let keyframes = |member: usize| -> Vec<Keyframe> {
             let x = member as f64 / 2.0 - 1.0;
-            vec![keyframe(0, x, 1.0, 0), keyframe(900, -x, 1.0, 6000)]
+            let gain = gain(member);
+            vec![keyframe(0, x, gain, 0), keyframe(900, -x, gain, 6000)]
         };
         let moving = |m| (m, Member::Moving(Path::new(&keyframes(m)), 0));
         let mut read: Folder<usize> = Folder::new(
@@ -981,13 +985,16 @@ mod tests {
             let at = (k * FRAMES) as i64;
             read.read(block, at, FRAMES, |_, n, m| sample(k, n, m));
             signals.clear();
-            signals
-                .extend((0..MEMBERS).map(|m| -> Vec<f32> {
-                    (0..FRAMES).map(|n| sample(k, n, m) as f32).collect()
-                }));
+            signals.extend((0..MEMBERS).map(|m| -> Vec<f32> {
+                (0..FRAMES)
+                    .map(|n| (sample(k, n, m) * gain(m)) as f32)
+                    .collect()
+            }));
             let end = ((k + 1) * FRAMES - 1) as u64;
             let told: Vec<SceneSource> = (0..MEMBERS)
                 .map(|m| SceneSource {
+                    // On the signal already.
+                    gain: gain(m),
                     position: Path::new(&keyframes(m))
                         .segment(end, &mut 0)
                         .at(end)
