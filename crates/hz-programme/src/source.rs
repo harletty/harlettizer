@@ -142,7 +142,7 @@ impl Element<'_> {
         self.span.start >= self.span.end || object && self.keyframes.iter().all(|k| k.gain == 0.0)
     }
 
-    /// Whether it is the other, for all that is read of either: its importance too,
+    /// Whether it is the other, for all that is made of either: its importance too,
     /// which a fold weighs an object by and `convert` writes.
     fn says_what(&self, other: &Self) -> bool {
         let kind = self.format.type_definition;

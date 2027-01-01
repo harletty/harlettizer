@@ -390,8 +390,8 @@ mod tests {
     }
 
     /// The master set made of a file of a 7.1 bed and two objects that `edit` has
-    /// changed, which sounds as the file does, and the IDs of its objects.
-    fn numbered(name: &str, edit: impl Fn(&mut Chna, &mut AudioFormatExtended)) -> Vec<u32> {
+    /// changed, which sounds as the file does.
+    fn set_of(name: &str, edit: impl Fn(&mut Chna, &mut AudioFormatExtended)) -> PathBuf {
         let dir = fixtures::scratch("convert", name);
         let input = fixtures::master(&dir, FRAMES as usize);
         let converted = dir.join("converted.wav");
@@ -400,7 +400,12 @@ mod tests {
         let set = dir.join("set.atmos");
         run(&file, &set, 0, false).unwrap();
         assert!(sounding(&set) == sounding(&file));
-        let config = MasterSet::open(&set).unwrap().config;
+        set
+    }
+
+    /// The IDs of the objects of [`set_of`].
+    fn numbered(name: &str, edit: impl Fn(&mut Chna, &mut AudioFormatExtended)) -> Vec<u32> {
+        let config = MasterSet::open(&set_of(name, edit)).unwrap().config;
         let objects = config.presentations[0].objects.iter();
         objects.map(|object| object.id).collect()
     }
@@ -509,43 +514,97 @@ mod tests {
         assert!(heard(&set) == expected);
     }
 
-    /// A file with a second element on `track`, a copy of the one that is there which
-    /// `edit` has changed, or that one: `[theirs, copy]`, as object and format.
+    /// Put a second element on the track of the entry `index`, a copy of the one that
+    /// is there which `edit` has changed, or that one: `[theirs, copy]`, as object and
+    /// format.
+    fn share(
+        chna: &mut Chna,
+        adm: &mut AudioFormatExtended,
+        index: usize,
+        edit: impl Fn([(&mut AudioObject, &mut AudioChannelFormat); 2]),
+    ) {
+        let entry = chna.ids[index].clone();
+        let mut uid = adm.track_uids[index].clone();
+        let mut format = adm.channel_format_for_track(&uid.uid).unwrap().clone();
+        let of = |o: &AudioObject| o.track_uid_refs.contains(&uid.uid);
+        let theirs = adm.objects.iter().position(of).unwrap();
+        let mut object = adm.objects[theirs].clone();
+        let id = format.id.clone();
+        (object.id, object.name) = ("AO_1FFF".into(), "the second".into());
+        adm.objects[theirs].name = "the first".into();
+        format.id = format!("{}FFF", &id[..id.len() - 3]);
+        uid.uid = "ATU_00000FFF".into();
+        uid.channel_format_ref = Some(format.id.clone());
+        object.track_uid_refs = vec![uid.uid.clone()];
+        chna.ids.push(AudioId {
+            uid: uid.uid.clone(),
+            ..entry
+        });
+        let mine = adm.channel_formats.iter_mut().find(|f| f.id == id);
+        edit([
+            (&mut adm.objects[theirs], mine.unwrap()),
+            (&mut object, &mut format),
+        ]);
+        adm.objects.push(object);
+        adm.channel_formats.push(format);
+        adm.track_uids.push(uid);
+    }
+
+    /// A file where the track of the entry `index` is shared, as [`share`] has it.
     fn shared(
         input: &Path,
-        track: usize,
+        index: usize,
         edit: impl Fn([(&mut AudioObject, &mut AudioChannelFormat); 2]),
     ) -> PathBuf {
         let converted = input.with_file_name("converted.wav");
         run(input, &converted, 0, false).unwrap();
-        let add = |chna: &mut Chna, adm: &mut AudioFormatExtended| {
-            let entry = chna.ids[track].clone();
-            let mut uid = adm.track_uids[track].clone();
-            let mut format = adm.channel_format_for_track(&uid.uid).unwrap().clone();
-            let of = |o: &AudioObject| o.track_uid_refs.contains(&uid.uid);
-            let theirs = adm.objects.iter().position(of).unwrap();
-            let mut object = adm.objects[theirs].clone();
-            let id = format.id.clone();
-            (object.id, object.name) = ("AO_1FFF".into(), "the second".into());
-            adm.objects[theirs].name = "the first".into();
-            format.id = format!("{}FFF", &id[..id.len() - 3]);
-            uid.uid = "ATU_00000FFF".into();
-            uid.channel_format_ref = Some(format.id.clone());
-            object.track_uid_refs = vec![uid.uid.clone()];
-            chna.ids.push(AudioId {
-                uid: uid.uid.clone(),
-                ..entry
-            });
-            let mine = adm.channel_formats.iter_mut().find(|f| f.id == id);
-            edit([
-                (&mut adm.objects[theirs], mine.unwrap()),
-                (&mut object, &mut format),
-            ]);
-            adm.objects.push(object);
-            adm.channel_formats.push(format);
-            adm.track_uids.push(uid);
-        };
+        let add = |chna: &mut Chna, adm: &mut AudioFormatExtended| share(chna, adm, index, &edit);
         fixtures::bw64_with_tracks(&converted, "shared.wav", add, |_, _, sample| sample)
+    }
+
+    /// A shared track that is left a speaker, or an object, makes the master set that
+    /// one that is not shared does: here with a speaker after the objects, two with IDs
+    /// from 10 up, a track of no element, and objects that are placed late.
+    #[test]
+    fn a_shared_track_is_converted_as_one_that_is_not() {
+        let mut alone = None;
+        // The entry whose track is shared, if any, and which of the two is silent.
+        for (index, silent) in [
+            (None, None),
+            (Some(7), Some(0)),
+            (Some(7), Some(1)),
+            (Some(7), None),
+            (Some(8), None),
+        ] {
+            let set = set_of("shared-order", |chna, adm| {
+                (chna.ids[7].track_index, chna.ids[9].track_index) = (10, 8);
+                for (format, label) in adm.channel_formats[6..8].iter_mut().zip(["U+090", "U-090"])
+                {
+                    format.blocks[0].speaker_label = Some(label.into());
+                }
+                for format in &mut adm.channel_formats[8..] {
+                    format.blocks.remove(0);
+                    format.blocks[0].gain = Some(0.25);
+                }
+                let silence = |mut both: [(&mut AudioObject, &mut AudioChannelFormat); 2]| {
+                    // An object that is never told where it is.
+                    if let Some(silent) = silent {
+                        let format = &mut both[silent].1;
+                        format.type_definition = TypeDefinition::Objects;
+                        format.blocks[0].speaker_label = None;
+                        format.blocks[0].position = None;
+                    }
+                };
+                if let Some(index) = index {
+                    share(chna, adm, index, silence);
+                }
+                chna.ids.remove(2);
+            });
+            let files = ["atmos", "atmos.metadata", "atmos.audio"]
+                .map(|extension| std::fs::read(set.with_extension(extension)).unwrap());
+            let alone = alone.get_or_insert_with(|| files.clone());
+            assert!(files == *alone, "{index:?} {silent:?}");
+        }
     }
 
     /// Refused by what every encoder opens a file with, and by `convert`, with the

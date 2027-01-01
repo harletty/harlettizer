@@ -198,13 +198,16 @@ What its tracks hold before that, or from the end of its
 and for a bed as for an object. One that states neither sounds all through.
 
 A track can be shared by several elements in ADM, and what is written has one
-for each. A file where that would lose one is refused, by every encoder and by
-`convert`, with the number of the track and the names of the two: objects that
-differ in where they are, how loud, or when, two speakers, a speaker and an
-object, or any two that are heard where one is of another type. Objects or
-speakers that all say the same are written once, which is 6 dB below the two of
-them added up. One that is silent all through is left out: an object with a gain
-of 0 in all of its blocks or no position, or anything with no time in the file.
+element for a track. A file where that would lose one is refused, by every encoder
+and by `convert`, with the number of the track and the names of the two: objects
+that differ in when they are heard, in a block (place, gain, move, size or
+importance) or in the gain, `mute`, offset or importance of the `audioObject`, two
+speakers, a speaker and an object, or any two that are heard where one is of
+another type. So is one where an entry of the track table for a shared track leads
+to nothing. Objects or speakers that all say the same are written once, which is 6
+dB below the two of them added up. One that is silent all through is left out: an
+object with a gain of 0 in all of its blocks that sound or no position, or
+anything with no time in the file. One with a `mute` is not taken for silent.
 
 A duration past the end of the file is to its end. So is one that is short of it
 by no more than five digits of a second can be, in a file that writes its times
