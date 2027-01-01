@@ -689,6 +689,8 @@ pub struct Blocks {
     waiting: VecDeque<Vec<Object>>,
     said: Vec<Object>,
     frames: u64,
+    /// Those that are done with, to be used again.
+    spare: Vec<Vec<Object>>,
 }
 
 impl Blocks {
@@ -700,11 +702,23 @@ impl Blocks {
             waiting: VecDeque::new(),
             said: Vec::new(),
             frames: 0,
+            spare: Vec::new(),
         }
     }
 
-    /// The updates of the next frame: `objects` as they are at its block's end.
-    pub fn frame(&mut self, objects: Vec<Object>, independent: bool, lfe: bool) -> Vec<Update> {
+    /// The updates of the next frame: `objects` as they are at its block's end. They go
+    /// in the place of those of a frame that is done with.
+    pub fn frame(
+        &mut self,
+        objects: impl Iterator<Item = Object>,
+        independent: bool,
+        lfe: bool,
+        into: &mut Vec<Update>,
+    ) {
+        self.spare.extend(into.drain(..).map(|done| done.objects));
+        let mut next = self.spare.pop().unwrap_or_default();
+        next.clear();
+        next.extend(objects);
         let ahead = u64::from(self.lead / FRAME_LENGTH);
         // The first block's elements start where they are.
         let (at, ramp) = match self.frames <= ahead {
@@ -712,21 +726,22 @@ impl Blocks {
             false => (self.lead % FRAME_LENGTH, FRAME_LENGTH),
         };
         if self.frames == 0 {
-            self.waiting.extend((0..ahead).map(|_| objects.clone()));
+            self.waiting.extend((0..ahead).map(|_| next.clone()));
         }
-        self.waiting.push_back(objects);
+        self.waiting.push_back(next);
         let objects = self.waiting.pop_front().expect("one just put in");
         self.frames += 1;
         if !independent && self.said == objects {
-            return Vec::new();
+            self.spare.push(objects);
+            return;
         }
         self.said.clone_from(&objects);
-        vec![Update {
+        into.push(Update {
             at,
             ramp,
             lfe: lfe.then(Level::default),
             objects,
-        }]
+        });
     }
 }
 
@@ -1352,17 +1367,30 @@ mod tests {
     fn a_folds_blocks_go_across_the_samples_they_were_read_from() {
         let there = |x| vec![object([x, 0.0, 0.0], Mode::default(), 0.0, 1.0)];
         let mut blocks = Blocks::new(METADATA_LEAD);
-        let first = blocks.frame(there(0.0), true, false);
+        // In the place of another frame's, which are not in it.
+        let mut frame = |x, independent| {
+            let objects = there(0.3);
+            let (at, ramp, lfe) = (7, 7, None);
+            let mut said = vec![Update {
+                at,
+                ramp,
+                lfe,
+                objects,
+            }];
+            blocks.frame(there(x).into_iter(), independent, false, &mut said);
+            said
+        };
+        let first = frame(0.0, true);
         assert_eq!((first[0].at, first[0].ramp), (0, 0));
         // The second block's place, in the frame it is heard in: from sample
         // 2048 of the master to the block's end.
-        assert!(blocks.frame(there(1.0), false, false).is_empty());
-        let second = blocks.frame(there(1.0), false, false);
+        assert!(frame(1.0, false).is_empty());
+        let second = frame(1.0, false);
         let at = 2 * FRAME_LENGTH + second[0].at - METADATA_LEAD;
         assert_eq!((at, second[0].ramp), (FRAME_LENGTH, FRAME_LENGTH));
         assert_eq!(second[0].objects, there(1.0));
-        assert!(blocks.frame(there(1.0), false, false).is_empty());
-        assert_eq!(blocks.frame(there(1.0), true, false).len(), 1);
+        assert!(frame(1.0, false).is_empty());
+        assert_eq!(frame(1.0, true).len(), 1);
     }
 
     /// Blocks on the metadata's own clock are in the frame they are given with.
@@ -1372,7 +1400,8 @@ mod tests {
         let mut blocks = Blocks::new(0);
         for (block, ramp) in [(0, 0), (1, FRAME_LENGTH), (2, FRAME_LENGTH)] {
             let place = there(f64::from(block) / 2.0);
-            let said = blocks.frame(place.clone(), block == 0, false);
+            let mut said = Vec::new();
+            blocks.frame(place.clone().into_iter(), block == 0, false, &mut said);
             assert_eq!((said[0].at, said[0].ramp), (0, ramp));
             assert_eq!(said[0].objects, place);
         }

@@ -1237,9 +1237,10 @@ impl Folded {
             .positions()
             .iter()
             .zip(self.folder.modes())
-            .map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0))
-            .collect();
-        into.updates = self.blocks.frame(objects, independent, lfe.is_some());
+            .map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0));
+        let updates = &mut into.updates;
+        self.blocks
+            .frame(objects, independent, lfe.is_some(), updates);
         Ok(())
     }
 }

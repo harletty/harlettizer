@@ -45,6 +45,8 @@ pub struct Refolded {
     /// The updates of the objects and of the signals, of frames to come, each
     /// with [`Beside::latest`].
     updates: VecDeque<([Vec<Update>; 2], u32)>,
+    /// Those of frames that are done with, to be used again.
+    spent: Vec<[Vec<Update>; 2]>,
     /// That of the last frame given.
     latest: u32,
     /// The samples of a block that is done with, to be used again.
@@ -125,6 +127,7 @@ impl Refolded {
             samples: Default::default(),
             before: LEAD,
             updates: VecDeque::new(),
+            spent: Vec::new(),
             latest: 0,
             spare: Vec::new(),
             told: Vec::new(),
@@ -159,8 +162,13 @@ impl Refolded {
             take(kept, into.lfe.get_or_insert_default());
         }
         let updates = self.updates.pop_front();
-        ([into.updates, into.downmix_updates], self.latest) =
-            updates.expect("those of a block a frame");
+        let (updates, latest) = updates.expect("those of a block a frame");
+        let [objects, signals] = updates;
+        self.spent.push([
+            std::mem::replace(&mut into.updates, objects),
+            std::mem::replace(&mut into.downmix_updates, signals),
+        ]);
+        self.latest = latest;
         Ok(())
     }
 
@@ -180,12 +188,12 @@ impl Refolded {
             }
         }
         let places = self.folder.positions().iter();
-        let signals = places
-            .map(|&position| updates::object(position, Mode::default(), 0.0, 1.0))
-            .collect();
+        let places = places.map(|&position| updates::object(position, Mode::default(), 0.0, 1.0));
         let independent = independent(self.folded);
-        let signals = self.positions.frame(signals, independent, self.lfe);
-        let objects = std::mem::take(&mut block.carry.updates);
+        let [spent, mut signals] = self.spent.pop().unwrap_or_default();
+        self.positions
+            .frame(places, independent, self.lfe, &mut signals);
+        let objects = std::mem::replace(&mut block.carry.updates, spent);
         self.updates
             .push_back(([objects, signals], block.carry.latest));
         self.folded += 1;
@@ -248,10 +256,9 @@ impl Refolded {
                     ..Told::default()
                 }));
                 let objects = positions.iter().zip(folder.modes());
-                let objects = objects
-                    .map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0))
-                    .collect();
-                *updates = said.frame(objects, independent(self.made), self.lfe);
+                let objects =
+                    objects.map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0));
+                said.frame(objects, independent(self.made), self.lfe, updates);
             }
         }
         self.made += 1;
