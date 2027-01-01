@@ -606,19 +606,23 @@ fn on_the_way(from: &Cut, to: &Cut, way: f64, at: u32) -> Cut {
 
 /// The samples at which an element moves otherwise than before, or renders
 /// otherwise. An update that says again what holds is none, nor is one that
-/// changes only the gain, which is on the samples.
+/// changes only the gain, which is on the samples, or what is not [`carried`].
 fn changes_of(keyframes: &[Keyframe], changes: &mut Vec<u64>) {
-    let Some(mut held) = keyframes.first().copied() else {
+    let said = |keyframe: &Keyframe| Keyframe {
+        mode: carried(keyframe.mode),
+        ..*keyframe
+    };
+    let Some(mut held) = keyframes.first().map(said) else {
         return;
     };
     let mut arrived = held.sample_pos;
-    for (index, keyframe) in keyframes.iter().enumerate().skip(1) {
+    for (index, keyframe) in keyframes.iter().map(said).enumerate().skip(1) {
         let at = keyframe.sample_pos;
         let again = Keyframe {
             sample_pos: held.sample_pos,
             gain: held.gain,
             ramp_samples: held.ramp_samples,
-            ..*keyframe
+            ..keyframe
         } == held;
         if !(again && arrived <= at) {
             changes.push(at);
@@ -628,7 +632,7 @@ fn changes_of(keyframes: &[Keyframe], changes: &mut Vec<u64>) {
                 changes.push(arrived);
             }
         }
-        held = *keyframe;
+        held = keyframe;
     }
 }
 
@@ -1087,6 +1091,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The screen factor and zones without a snap are not in the stream: where they
+    /// change, what moves is not cut.
+    #[test]
+    fn what_the_stream_does_not_say_cuts_nothing() {
+        let with = |mode: Mode| {
+            let other = Keyframe {
+                mode,
+                ..keyframe(3216, 0, 0.0)
+            };
+            let moving = vec![keyframe(0, 0, -1.0), keyframe(3200, 64, 1.0)];
+            updates(&[moving, vec![keyframe(0, 0, 0.0), other]], 4)
+        };
+        let free = Mode::default();
+        let screen = Some((3, 1));
+        let (alone, latest) = with(free);
+        assert_eq!(latest, 0);
+        assert!(
+            alone
+                .iter()
+                .any(|(at, update)| (*at, update.ramp) == (3200, 64))
+        );
+        for mode in [Mode { screen, ..free }, Mode { zones: 2, ..free }] {
+            let (updates, latest) = with(mode);
+            assert_eq!(latest, 0, "{mode:?}");
+            assert!(updates == alone, "{mode:?}");
+        }
+        // With a snap the zones are said, and the move is cut there.
+        let snap = Mode {
+            snap: true,
+            zones: 2,
+            ..free
+        };
+        assert!(with(snap).0.len() > alone.len());
     }
 
     #[test]
