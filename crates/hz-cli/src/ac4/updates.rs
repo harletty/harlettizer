@@ -605,34 +605,29 @@ fn on_the_way(from: &Cut, to: &Cut, way: f64, at: u32) -> Cut {
 }
 
 /// The samples at which an element moves otherwise than before, or renders
-/// otherwise. An update that says again what holds is none, nor is one that
-/// changes only the gain, which is on the samples, or what is not [`carried`].
+/// otherwise, in the stream: its gain is on the samples, and what of it is not
+/// [`carried`] is nowhere. An update that says again what holds is none.
 fn changes_of(keyframes: &[Keyframe], changes: &mut Vec<u64>) {
-    let said = |keyframe: &Keyframe| Keyframe {
-        mode: carried(keyframe.mode),
-        ..*keyframe
-    };
-    let Some(mut held) = keyframes.first().map(said) else {
+    let said = |k: &Keyframe| object(k.position, k.mode, k.spread, k.importance);
+    let Some(first) = keyframes.first() else {
         return;
     };
-    let mut arrived = held.sample_pos;
-    for (index, keyframe) in keyframes.iter().map(said).enumerate().skip(1) {
-        let at = keyframe.sample_pos;
-        let again = Keyframe {
-            sample_pos: held.sample_pos,
-            gain: held.gain,
-            ramp_samples: held.ramp_samples,
-            ..keyframe
-        } == held;
-        if !(again && arrived <= at) {
+    let (mut held, mut arrived) = (said(first), first.sample_pos);
+    for (index, keyframe) in keyframes.iter().enumerate().skip(1) {
+        let (at, now) = (keyframe.sample_pos, said(keyframe));
+        let moving = arrived > at;
+        if moving || now != held {
             changes.push(at);
-            arrived = at + u64::from(keyframe.ramp_samples);
+            // What stays where it is renders otherwise at once: its ramp has no end.
+            let moves = moving || place(&now) != place(&held);
+            let ramp = if moves { keyframe.ramp_samples } else { 0 };
+            arrived = at + u64::from(ramp);
             let next = keyframes.get(index + 1).map_or(u64::MAX, |k| k.sample_pos);
             if arrived > at && arrived <= next {
                 changes.push(arrived);
             }
         }
-        held = keyframe;
+        held = now;
     }
 }
 
@@ -1126,6 +1121,54 @@ mod tests {
             ..free
         };
         assert!(with(snap).0.len() > alone.len());
+    }
+
+    /// An object that stays where it is and renders otherwise does so at once, however
+    /// long its ramp: what moves where that would end is not cut. One stopped on its
+    /// way goes on to the end of the ramp it is given.
+    #[test]
+    fn a_change_that_does_not_move_has_no_end() {
+        let snap = Mode {
+            snap: true,
+            ..Mode::default()
+        };
+        let low = Mode {
+            elevation: false,
+            ..Mode::default()
+        };
+        let still = keyframe(3200, 240, 0.0);
+        for change in [
+            Keyframe {
+                mode: snap,
+                ..still
+            },
+            Keyframe { mode: low, ..still },
+            Keyframe {
+                importance: 0.5,
+                ..still
+            },
+        ] {
+            let moving = vec![keyframe(0, 0, -1.0), keyframe(3424, 64, 1.0)];
+            let master = [moving, vec![keyframe(0, 0, 0.0), change]];
+            let (updates, latest) = updates(&master, 4);
+            assert_eq!(latest, 0, "{change:?}");
+            for (time, there) in [(3424, -1.0), (3456, 0.0), (3488, 1.0)] {
+                assert_eq!(heard(&updates, 0, time), there, "{change:?} at {time}");
+            }
+        }
+        let stopped = Keyframe {
+            mode: snap,
+            ..keyframe(3200, 256, 1.0)
+        };
+        let master = [vec![
+            keyframe(0, 0, -1.0),
+            keyframe(3072, 256, 1.0),
+            stopped,
+        ]];
+        let (updates, _) = updates(&master, 4);
+        for (time, there) in [(3200, 0.0), (3328, 0.5), (3456, 1.0)] {
+            assert_eq!(heard(&updates, 0, time), there, "stopped, at {time}");
+        }
     }
 
     #[test]
