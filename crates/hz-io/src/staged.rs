@@ -4,7 +4,7 @@
 //! part of a file, and where there was one before, nothing of that.
 
 use hz_core::{Error, Result};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 #[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 /// alone.
 ///
 /// Elsewhere a file that is there is refused: none can be replaced without
-/// opening it to others. A new one takes the access list of its folder, as any
-/// new file does.
+/// opening it to others. So is a device that does not say it is one, as `NUL` may
+/// not. A new file takes the access list of its folder, as any new file does.
 ///
 /// A file that has appeared meanwhile where there was none is not replaced. It is
 /// looked for just before the move: one that comes between the two is.
@@ -61,8 +61,8 @@ impl Staged {
     /// Whether `out` can be written, to be asked before anything else is done:
     /// see [`Staged`] for what cannot.
     pub fn check(out: &Path) -> Result<()> {
-        let there = cfg!(not(unix)) && std::fs::metadata(out).is_ok_and(|there| there.is_file());
-        if there {
+        let looked = || found(std::fs::metadata(out)).map_err(|e| Error::io(out, e));
+        if cfg!(not(unix)) && looked()?.is_some_and(|there| there.is_file()) {
             let why = "is there already, and here a file cannot be replaced without opening \
                        it to others; remove it or name another";
             return Err(Error::refused(out, why));
@@ -84,17 +84,18 @@ impl Staged {
             beside,
         };
         let failed = |e| Error::io(out, e);
-        let (place, over) = match std::fs::metadata(out) {
+        let (place, over) = match found(std::fs::metadata(out)).map_err(failed)? {
             // Only on Unix: [`Staged::check`].
-            Ok(there) if there.is_file() => {
+            Some(there) if there.is_file() => {
                 // Said before anything is written, not after all of it.
                 let place = std::fs::canonicalize(out).map_err(failed)?;
                 let over = OpenOptions::new().write(true).open(&place);
                 (place, Some(over.map_err(failed)?))
             }
-            Err(e) if e.kind() == ErrorKind::NotFound && !out.is_symlink() => {
+            None if found(out.symlink_metadata()).map_err(failed)?.is_none() => {
                 (out.to_path_buf(), None)
             }
+            // No regular file, or a link that leads nowhere yet.
             _ => return Ok((File::create(out).map_err(failed)?, staged(None))),
         };
         let (path, file) = beside(&place, over.is_some()).map_err(failed)?;
@@ -164,9 +165,19 @@ fn put(beside: Beside, _out: &Path) -> io::Result<()> {
     put_where_nothing_was(&path, &place)
 }
 
+/// What was looked for, or none where it is not there. That it could not be seen is no
+/// reason to take it for either: what is there would be lost.
+fn found(looked: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
+    match looked {
+        Ok(there) => Ok(Some(there)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn put_where_nothing_was(path: &Path, place: &Path) -> io::Result<()> {
     // Nobody was told that one that has appeared meanwhile would be replaced.
-    if place.symlink_metadata().is_ok() {
+    if found(place.symlink_metadata())?.is_some() {
         return Err(io::Error::other("a file has appeared there meanwhile"));
     }
     std::fs::rename(path, place)
@@ -340,6 +351,17 @@ mod tests {
             assert!(said.contains("names a directory"), "{said}");
         }
         assert_eq!(scratch.files(), 0);
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_not_taken_for_gone() {
+        let scratch = Scratch::new("unseen");
+        assert!(found(std::fs::metadata(&scratch.0)).unwrap().is_some());
+        let nothing = std::fs::metadata(scratch.0.join("out"));
+        assert!(found(nothing).unwrap().is_none());
+        for kind in [ErrorKind::Other, ErrorKind::PermissionDenied] {
+            assert_eq!(found(Err(kind.into())).unwrap_err().kind(), kind);
+        }
     }
 
     #[test]
