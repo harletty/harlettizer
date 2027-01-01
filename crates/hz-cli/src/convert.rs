@@ -903,11 +903,20 @@ mod tests {
         type Gains = &'static [(u64, f64)];
         // The gains of the one and of the other, which both end at 4000, and that of
         // the one that is left.
-        let cases: [(Gains, Gains, Option<Gains>); 7] = [
+        let cases: [(Gains, Gains, Option<Gains>); 11] = [
             (&[(0, 0.5)], &[(0, 0.5), (2000, 0.5)], Some(&[(0, 0.5)])),
             (&[(0, 0.5)], &[(0, 0.5), (4800, 0.25)], Some(&[(0, 0.5)])),
             (&[(0, 1.0)], &[(0, 1.0), (4800, 0.25)], Some(&[])),
             (&[(0, 0.5)], &[(0, 0.5), (2000, 0.25)], None),
+            // Before the first it is as that says, and of two at a sample the last is it.
+            (&[(0, 0.5)], &[(100, 0.5)], Some(&[(0, 0.5)])),
+            (&[(0, 0.5)], &[(100, 0.25), (100, 0.5)], None),
+            (
+                &[(0, 0.5)],
+                &[(0, 0.5), (2000, 0.25), (2000, 0.5)],
+                Some(&[(0, 0.5)]),
+            ),
+            (&[(0, 0.5)], &[(0, 1.0), (0, 0.0)], Some(&[(0, 0.5)])),
             // Silent all through, which the other is not.
             (&[(0, 1.0)], &[(0, 0.0)], Some(&[])),
             (&[(0, 0.5)], &[(0, 0.0), (4800, 1.0)], Some(&[(0, 0.5)])),
@@ -935,11 +944,15 @@ mod tests {
                 };
                 let source = read.unwrap();
                 let tracks = tracks(&shared, source.adm(), source.channels()).unwrap();
-                let mut gains = gains_of(&tracks[1], 48_000);
-                gains.retain(|&(from, _)| from < 4000);
-                gains.dedup_by_key(|(_, gain)| *gain);
-                gains.retain(|&(_, gain)| gain != 1.0);
-                assert_eq!(gains, left, "{one:?} {other:?} {turned}");
+                // At every sample that it sounds, as who puts them on it has them.
+                let at = |gains: &[(u64, f64)], sample| {
+                    let until = gains.iter().take_while(|&&(from, _)| from <= sample);
+                    let first = gains.first().map_or(1.0, |&(_, gain)| gain);
+                    until.last().map_or(first, |&(_, gain)| gain)
+                };
+                let gains = gains_of(&tracks[1], 48_000);
+                let same = (0..4000).all(|n| at(&gains, n) == at(left, n));
+                assert!(same, "{one:?} {other:?} {turned}");
             }
         }
     }

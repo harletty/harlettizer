@@ -58,14 +58,7 @@ impl Described {
                 let (mut keyframes, mut gains) = (Vec::new(), Vec::new());
                 let start = object.and_then(|object| object.start);
                 if format.type_definition == TypeDefinition::DirectSpeakers {
-                    gains = gains_from(format, start, self.sample_rate);
-                    // What is heard of them, however it is written.
-                    let within = gains.partition_point(|&(from, _)| from < span.end);
-                    gains.truncate(within.max(1));
-                    gains.dedup_by_key(|(_, gain)| *gain);
-                    if matches!(gains[..], [(_, 1.0)]) {
-                        gains.clear();
-                    }
+                    gains = heard(gains_from(format, start, self.sample_rate), span);
                 }
                 if format.type_definition == TypeDefinition::Objects {
                     keyframes = unclamped(format, start, self.sample_rate);
@@ -150,7 +143,7 @@ struct Element<'a> {
     span: Span,
     /// Of an object, where it is and how loud while it sounds, its first place always.
     keyframes: Vec<Keyframe>,
-    /// Of a speaker feed, as [`gains_of`] has them, where they change while it sounds.
+    /// Of a speaker feed, what is [`heard`] of its gains.
     gains: Vec<(u64, f64)>,
 }
 
@@ -653,6 +646,30 @@ fn gains_from(
     };
     let gains = blocks.into_iter().map(|block| (from(block), gain(block)));
     gains.collect()
+}
+
+/// What is heard over `span` of the gains of a feed, however they are written: the one
+/// it starts with, and each that another follows. Nothing where that is 1 all through.
+fn heard(gains: Vec<(u64, f64)>, span: Span) -> Vec<(u64, f64)> {
+    let mut heard: Vec<(u64, f64)> = Vec::new();
+    for (from, gain) in gains {
+        // The first is that of what is before it too.
+        let from = match heard.is_empty() {
+            true => span.start,
+            false => from.max(span.start),
+        };
+        if from >= span.end {
+            break;
+        }
+        // Of those at one sample, the last is heard.
+        heard.pop_if(|&mut (at, _)| at == from);
+        heard.push((from, gain));
+    }
+    heard.dedup_by_key(|&mut (_, gain)| gain);
+    if let [(_, 1.0)] = heard[..] {
+        heard.clear();
+    }
+    heard
 }
 
 /// The blocks of one channel format, as the panner's keyframes, their times

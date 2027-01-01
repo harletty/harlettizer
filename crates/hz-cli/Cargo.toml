@@ -31,6 +31,9 @@ signal-hook.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [features]
 # Native Opus. The legacy libopus feature enables the reference API in hz-iamf.
 opus = ["hz-iamf/opus"]

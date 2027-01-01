@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 /// The place of an output that is written beside it, and put there by
 /// [`Staged::keep`]. Dropped before that, what was written is removed and what
-/// was there is as it was. Drop the file first: Windows may neither move nor
-/// remove one that is open.
+/// was there is as it was. Drop the file first: what it has yet to write would
+/// come too late.
 ///
 /// On Unix a file that is there is written over, not moved onto: it stays the
 /// same file, with its owner, its group, its permissions and any access list,
@@ -44,6 +44,9 @@ pub struct Staged {
 
 #[derive(Debug)]
 struct Beside {
+    /// What is written, as who writes it has it: a second handle would not be told
+    /// of what went wrong before it was opened.
+    file: File,
     /// Where it is written.
     path: PathBuf,
     /// Where it is to be.
@@ -95,7 +98,12 @@ impl Staged {
             _ => return Ok((File::create(out).map_err(failed)?, staged(None))),
         };
         let (path, file) = beside(&place, over.is_some()).map_err(failed)?;
+        let kept = file.try_clone().map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            failed(e)
+        })?;
         let beside = Beside {
+            file: kept,
             path,
             place,
             #[cfg(unix)]
@@ -104,11 +112,16 @@ impl Staged {
         Ok((file, staged(Some(beside))))
     }
 
-    /// Put what was written in its place. The file has to be closed. Where that
-    /// fails it stays beside: it is whole, and the error says where. A file
-    /// to be written over is as it was if there is no room for what it gains,
-    /// and nothing is written if its name has come to lead elsewhere.
+    /// Put what was written in its place. The file has to be closed. It is seen
+    /// written first: where that fails, as on a share that is full, it is not whole,
+    /// and is removed. Where it cannot take its place it stays beside, and the error
+    /// says where. A file to be written over is as it was if there is no room for
+    /// what it gains, and nothing is written if its name has come to lead elsewhere.
     pub fn keep(mut self) -> Result<()> {
+        if let Some(beside) = &self.beside {
+            let written = beside.file.sync_all();
+            written.map_err(|e| Error::io(&self.out, e))?;
+        }
         let Some(beside) = self.beside.take() else {
             return Ok(());
         };
@@ -123,7 +136,9 @@ impl Staged {
 /// Put what is written at `beside` where `out` asked for it.
 #[cfg(unix)]
 fn put(beside: Beside, out: &Path) -> io::Result<()> {
-    let Beside { path, place, over } = beside;
+    let Beside {
+        path, place, over, ..
+    } = beside;
     let Some(mut to) = over else {
         return put_where_nothing_was(&path, &place);
     };
@@ -134,8 +149,6 @@ fn put(beside: Beside, out: &Path) -> io::Result<()> {
     if !(there(&place)? && there(out)?) {
         return Err(io::Error::other("it is no longer the file that was there"));
     }
-    // It is all there is of either while the other is written over.
-    from.sync_all()?;
     write_over(&mut from, &mut to)?;
     // The output is whole, so one left over is no failure.
     let _ = std::fs::remove_file(&path);
@@ -145,7 +158,10 @@ fn put(beside: Beside, out: &Path) -> io::Result<()> {
 /// Put what is written at `beside` where nothing was.
 #[cfg(not(unix))]
 fn put(beside: Beside, _out: &Path) -> io::Result<()> {
-    put_where_nothing_was(&beside.path, &beside.place)
+    let Beside { file, path, place } = beside;
+    // Windows may not move one that is open.
+    drop(file);
+    put_where_nothing_was(&path, &place)
 }
 
 fn put_where_nothing_was(path: &Path, place: &Path) -> io::Result<()> {
@@ -158,9 +174,11 @@ fn put_where_nothing_was(path: &Path, place: &Path) -> io::Result<()> {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(beside) = &self.beside {
+        if let Some(Beside { file, path, .. }) = self.beside.take() {
+            // Windows may not remove one that is open.
+            drop(file);
             // Whatever stopped the command is what there is to say.
-            let _ = std::fs::remove_file(&beside.path);
+            let _ = std::fs::remove_file(path);
         }
     }
 }
