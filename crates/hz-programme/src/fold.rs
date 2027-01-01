@@ -19,7 +19,7 @@
 //! drives a [`Placer`] of its own.
 
 use crate::mix::{Mixer, Mixing};
-use crate::path::{self, Path};
+use crate::path::{self, Path, State};
 use hz_cluster::scene::{Scene, Source as SceneSource};
 use hz_cluster::smooth::{Smoother, Smoothing};
 use hz_cluster::{Clusterer, Clustering, Object, Weighting};
@@ -133,8 +133,8 @@ impl Member {
         Self::of(keyframes, false)
     }
 
-    /// As [`Member::classed`], and folded as wide as its updates say it is and
-    /// for what they say it is worth.
+    /// As [`Member::classed`], and folded as wide as its updates have it there, in a
+    /// ramp too, and for what they say it is worth.
     pub fn weighed(keyframes: Vec<Keyframe>) -> Self {
         Self::of(keyframes, true)
     }
@@ -241,11 +241,11 @@ impl Reader {
                 }
                 Member::Moving(path, hint) => {
                     let end = clock(at + frames as i64 - 1);
-                    let position = gained(signal, path, hint, at, frames, end, |n| {
+                    let there = gained(signal, path, hint, at, frames, end, |n| {
                         sample(carry, n, channel)
                     });
                     SceneSource {
-                        position,
+                        position: there.position,
                         ..SceneSource::default()
                     }
                 }
@@ -259,17 +259,17 @@ impl Reader {
                         current,
                         weighed,
                     } = &mut **classed;
-                    let position = gained(signal, path, hint, at, frames, end, |n| {
+                    let there = gained(signal, path, hint, at, frames, end, |n| {
                         sample(carry, n, channel)
                     });
                     crate::path::advance(keyframes, next, current, end);
                     let mut told = SceneSource {
-                        position,
+                        position: there.position,
                         mode: current.mode,
                         ..SceneSource::default()
                     };
                     if *weighed {
-                        (told.size, told.importance) = (current.spread, current.importance);
+                        (told.size, told.importance) = (there.spread, current.importance);
                     }
                     told
                 }
@@ -567,7 +567,7 @@ fn mix<T>(
 }
 
 /// An object's `frames` samples from the master's sample `at`, `sample(n)`
-/// each, with its gain on them, into `signal`; where it is at `end`.
+/// each, with its gain on them, into `signal`; how it is at `end`.
 fn gained(
     signal: &mut Vec<f32>,
     path: &Path,
@@ -576,7 +576,7 @@ fn gained(
     frames: usize,
     end: u64,
     sample: impl Fn(usize) -> f64,
-) -> [f64; 3] {
+) -> State {
     // Before the programme an object is where it starts; its samples there
     // are the writer's to make silent.
     let mut n = 0;
@@ -600,7 +600,7 @@ fn gained(
             n += 1;
         }
     }
-    path.segment(end, hint).at(end).position
+    path.segment(end, hint).at(end)
 }
 
 #[cfg(test)]
@@ -618,12 +618,12 @@ mod tests {
         frames: usize,
         end: u64,
         sample: impl Fn(usize) -> f64,
-    ) -> [f64; 3] {
+    ) -> State {
         signal.extend((0..frames).map(|n| {
             let gain = path.gain((at + n as i64).max(0) as u64, hint);
             (sample(n) * gain) as f32
         }));
-        path.segment(end, hint).at(end).position
+        path.segment(end, hint).at(end)
     }
 
     fn keyframe(sample_pos: u64, x: f64, gain: f64, ramp_samples: u32) -> Keyframe {
@@ -681,7 +681,11 @@ mod tests {
                         old.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                         "from {start}, {frames} frames"
                     );
-                    assert_eq!(new_at.map(f64::to_bits), old_at.map(f64::to_bits));
+                    let bits = |at: State| {
+                        let [x, y, z] = at.position;
+                        [x, y, z, at.gain, at.spread].map(f64::to_bits)
+                    };
+                    assert_eq!(bits(new_at), bits(old_at));
                     assert_eq!(new_hint, old_hint);
                 }
             }
@@ -842,8 +846,8 @@ mod tests {
     }
 
     /// The scene that a block is placed on and that the look-ahead records the
-    /// energies of are one, and it has the size and the importance in force at the
-    /// block's end, of a member that is weighed by them.
+    /// energies of are one, and it has the size that a member which is weighed by it has
+    /// come to at the block's end, in a ramp too, and the importance in force there.
     #[test]
     fn a_weighed_member_has_its_size_and_importance_in_the_scene() {
         const FRAMES: usize = 512;
@@ -856,7 +860,7 @@ mod tests {
             Keyframe {
                 spread: 1.0,
                 importance: 0.1,
-                ..keyframe(FRAMES as u64 + 100, 0.0, 1.0, 0)
+                ..keyframe(FRAMES as u64 + 100, 0.0, 1.0, 1024)
             },
         ];
         let members = vec![
@@ -865,7 +869,14 @@ mod tests {
             (0, Member::classed(vec![keyframe(0, 1.0, 1.0, 0)])),
         ];
         let mut folder: Folder<()> = Folder::new(members, 3, 48_000.0, &Mixing::default()).unwrap();
-        for (k, (size, importance)) in [(0.25, 0.5), (1.0, 0.1)].into_iter().enumerate() {
+        let ramp = |gone: f64| 0.25 + 0.75 * gone / 1024.0;
+        let blocks = [
+            (0.25, 0.5),
+            (ramp(411.0), 0.1),
+            (ramp(923.0), 0.1),
+            (1.0, 0.1),
+        ];
+        for (k, (size, importance)) in blocks.into_iter().enumerate() {
             let block = folder.block();
             folder.read(block, (k * FRAMES) as i64, FRAMES, |_, _, _| 0.5);
             let scene = &folder.read.back().unwrap().weighed;
