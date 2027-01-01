@@ -39,7 +39,12 @@ pub(crate) fn master_of_objects(dir: &Path, samples: usize, objects: usize) -> P
 
 /// A master set in `dir`, `samples` long, of the bed `bed` and `objects`
 /// objects after it, numbered from past the bed's last: its config's path.
-fn master_on(dir: &Path, samples: usize, bed: &[(&str, u32)], objects: usize) -> PathBuf {
+pub(crate) fn master_on(
+    dir: &Path,
+    samples: usize,
+    bed: &[(&str, u32)],
+    objects: usize,
+) -> PathBuf {
     let first = bed.iter().map(|(_, id)| id + 1).max().unwrap_or(0);
     let ids = || (first..).take(objects);
     let stated: Vec<String> = bed.iter().map(|(_, id)| id.to_string()).collect();

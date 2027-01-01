@@ -33,6 +33,7 @@ pub mod master;
 pub mod paths;
 pub mod project;
 pub mod settings;
+pub mod staged;
 mod yaml;
 
 pub use yaml::{Num, Real};

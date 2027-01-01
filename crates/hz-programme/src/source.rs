@@ -13,7 +13,8 @@ use hz_core::{Error, Result};
 use hz_io::adm::bw64;
 use hz_io::adm::chna::{AudioId, Chna};
 use hz_io::adm::model::{
-    AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position, TypeDefinition,
+    AudioBlockFormat, AudioChannelFormat, AudioFormatExtended, AudioObject, JumpPosition, Position,
+    TypeDefinition,
 };
 use hz_io::adm::time::Time;
 use hz_io::container::FrameSource;
@@ -24,8 +25,10 @@ use hz_io::container::wav::WavReader;
 use hz_io::master::MasterSet;
 use hz_io::project;
 use hz_render::{Keyframe, Mode};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 /// What both kinds of input boil down to: an ADM description and a reader.
 pub struct Described {
@@ -52,9 +55,12 @@ impl Described {
             }
             for object in objects {
                 let span = span_of(object, self.sample_rate, frames);
-                let mut keyframes = Vec::new();
+                let (mut keyframes, mut gains) = (Vec::new(), Vec::new());
+                let start = object.and_then(|object| object.start);
+                if format.type_definition == TypeDefinition::DirectSpeakers {
+                    gains = heard(gains_from(format, start, self.sample_rate), span);
+                }
                 if format.type_definition == TypeDefinition::Objects {
-                    let start = object.and_then(|object| object.start);
                     keyframes = unclamped(format, start, self.sample_rate);
                     // Before its first it is as that one has it, wherever that is.
                     let within = keyframes.partition_point(|k| k.sample_pos < span.end);
@@ -66,6 +72,7 @@ impl Described {
                     format,
                     span,
                     keyframes,
+                    gains,
                 });
             }
         }
@@ -136,6 +143,8 @@ struct Element<'a> {
     span: Span,
     /// Of an object, where it is and how loud while it sounds, its first place always.
     keyframes: Vec<Keyframe>,
+    /// Of a speaker feed, what is [`heard`] of its gains.
+    gains: Vec<(u64, f64)>,
 }
 
 impl Element<'_> {
@@ -143,7 +152,9 @@ impl Element<'_> {
     /// is has no keyframes, and is not.
     fn is_silent(&self) -> bool {
         let object = self.format.type_definition == TypeDefinition::Objects;
-        self.span.start >= self.span.end || object && self.keyframes.iter().all(|k| k.gain == 0.0)
+        self.span.start >= self.span.end
+            || object && self.keyframes.iter().all(|k| k.gain == 0.0)
+            || matches!(self.gains[..], [(_, 0.0)])
     }
 
     /// Whether it is the other, for all that is made of either: its importance too,
@@ -161,7 +172,9 @@ impl Element<'_> {
             && self.span == other.span
             && match kind {
                 TypeDefinition::Objects => self.keyframes == other.keyframes,
-                TypeDefinition::DirectSpeakers => speaker(self) == speaker(other),
+                TypeDefinition::DirectSpeakers => {
+                    speaker(self) == speaker(other) && self.gains == other.gains
+                }
                 _ => self.format.blocks == other.format.blocks,
             }
     }
@@ -203,7 +216,8 @@ fn resolves_to_nothing(path: &Path, entry: &AudioId) -> Error {
 /// [`Source::open`], and nothing after it asks again.
 pub struct Source {
     reader: Box<dyn FrameSource>,
-    described: Described,
+    audio: Audio,
+    described: Arc<Described>,
     format: PcmFormat,
     /// Every file the input is read from.
     files: Vec<PathBuf>,
@@ -212,11 +226,44 @@ pub struct Source {
     at: u64,
 }
 
+/// What the frames are read from.
+#[derive(Clone)]
+enum Audio {
+    Caf(PathBuf),
+    /// By the prefix of their names, so many files.
+    Mono(PathBuf, usize),
+    Wav(PathBuf),
+}
+
+impl Audio {
+    fn open(&self) -> Result<Box<dyn FrameSource>> {
+        Ok(match self {
+            Self::Caf(path) => Box::new(CafReader::open(path)?),
+            Self::Mono(prefix, waveforms) => Box::new(MonoSet::open(prefix, *waveforms)?),
+            Self::Wav(path) => Box::new(WavReader::open(path)?),
+        })
+    }
+}
+
 impl Source {
     /// Open `path`; `mono_prefix`, for a master set, reads its waveforms from
     /// their own files instead of from the interleaved audio its header
     /// names.
+    ///
+    /// A speaker feed that a description has turned up, down or off is
+    /// refused: see [`Source::open_with_feed_gains`].
     pub fn open(path: &Path, mono_prefix: Option<&Path>) -> Result<Self> {
+        Self::opened(path, mono_prefix, false)
+    }
+
+    /// [`Source::open`] for a writer that puts the gains of the speaker feeds
+    /// on their samples itself, by [`gains_of`]: what is read here is without
+    /// them.
+    pub fn open_with_feed_gains(path: &Path, mono_prefix: Option<&Path>) -> Result<Self> {
+        Self::opened(path, mono_prefix, true)
+    }
+
+    fn opened(path: &Path, mono_prefix: Option<&Path>, feed_gains: bool) -> Result<Self> {
         if path.extension().and_then(|e| e.to_str()) == Some("atmos") {
             let set = MasterSet::open(path)?;
             let events = set.read_events(0)?;
@@ -226,7 +273,7 @@ impl Source {
                     files.extend(component.path().map(Path::to_path_buf));
                 }
             }
-            let reader: Box<dyn FrameSource> =
+            let audio =
                 match mono_prefix {
                     Some(prefix) => {
                         // As many files as the header declares waveforms: the
@@ -239,7 +286,7 @@ impl Source {
                             .sum::<usize>()
                             + presentation.objects.len();
                         files.extend((0..waveforms).map(|n| MonoSet::path(prefix, n)));
-                        Box::new(MonoSet::open(prefix, waveforms)?)
+                        Audio::Mono(prefix.to_path_buf(), waveforms)
                     }
                     None => {
                         let audio = set.components[0].audio.path().ok_or_else(|| {
@@ -248,9 +295,10 @@ impl Source {
                                 reference: set.config.presentations[0].audio.clone(),
                             }
                         })?;
-                        Box::new(CafReader::open(audio)?)
+                        Audio::Caf(audio.to_path_buf())
                     }
                 };
+            let reader = audio.open()?;
             let format = *reader.pcm_format();
 
             let projected = project::to_adm(
@@ -268,13 +316,14 @@ impl Source {
 
             Ok(Self {
                 reader,
-                described: Described {
+                audio,
+                described: Arc::new(Described {
                     chna: projected.chna,
                     adm: projected.adm,
                     // The projection's times are at the audio's rate, whatever
                     // the metadata declares.
                     sample_rate: format.sample_rate_hz(),
-                },
+                }),
                 format,
                 files,
                 // A master set's elements last as long as it does.
@@ -292,7 +341,9 @@ impl Source {
             reader.check_whole()?;
             let description = bw64::read(path, &reader)?
                 .ok_or_else(|| Error::malformed(path, "no ADM: this is a plain WAV"))?;
-            description.adm().check_speaker_gains(path)?;
+            if !feed_gains {
+                description.adm().check_speaker_gains(path)?;
+            }
             let format = reader.format().pcm;
             let mut described = Described {
                 chna: description.chna,
@@ -302,7 +353,8 @@ impl Source {
             let sounds = Sounds::of(path, &mut described, format.channels, reader.frame_count())?;
             Ok(Self {
                 reader: Box::new(reader),
-                described,
+                audio: Audio::Wav(path.to_path_buf()),
+                described: Arc::new(described),
                 format,
                 files: vec![path.to_path_buf()],
                 sounds,
@@ -342,6 +394,40 @@ impl Source {
     /// sample is read rather than discovered at the end.
     pub fn frames(&self) -> u64 {
         self.reader.frame_count()
+    }
+
+    /// The frames that a channel is not silenced in, as its `audioObject` sounds.
+    pub fn sounds(&self, channel: usize) -> Range<u64> {
+        let mut spans = self.sounds.spans.iter();
+        spans
+            .find(|(of, _)| *of == channel)
+            .map_or(0..self.frames(), |(_, span)| span.start..span.end)
+    }
+
+    /// The same input from its first frame, for what goes through a programme twice or
+    /// beside itself: the audio is opened again, and the description is one for both.
+    /// Audio that states another length or format than was found is refused; other
+    /// samples of the same are not noticed.
+    pub fn again(&self) -> Result<Self> {
+        let reader = self.audio.open()?;
+        let same = |a: &dyn FrameSource, b: &dyn FrameSource| {
+            a.frame_count() == b.frame_count() && a.pcm_format() == b.pcm_format()
+        };
+        if !same(&*reader, &*self.reader) {
+            return Err(Error::malformed(
+                &self.files[0],
+                "its audio has changed since it was opened",
+            ));
+        }
+        Ok(Self {
+            reader,
+            audio: self.audio.clone(),
+            described: self.described.clone(),
+            format: self.format,
+            files: self.files.clone(),
+            sounds: self.sounds.clone(),
+            at: 0,
+        })
     }
 
     /// The next frames, as many as were read. What a channel holds while its
@@ -536,6 +622,56 @@ pub fn tracks<'a>(
     Ok(out)
 }
 
+/// The gains of a speaker feed, block after block: from a sample on, this
+/// factor. Each holds until the next, as nothing moves a speaker feed from one
+/// block to another; the first is that of what is before it too. Nothing where
+/// all are 1.
+pub fn gains_of(track: &Track, sample_rate: u32) -> Vec<(u64, f64)> {
+    gains_from(track.format, track.start, sample_rate)
+}
+
+/// [`gains_of`] a feed whose `audioObject` starts at `start`.
+fn gains_from(
+    format: &AudioChannelFormat,
+    start: Option<Time>,
+    sample_rate: u32,
+) -> Vec<(u64, f64)> {
+    let blocks = format.in_order(sample_rate);
+    let gain = |block: &AudioBlockFormat| block.gain.unwrap_or(1.0);
+    if blocks.iter().all(|block| gain(block) == 1.0) {
+        return Vec::new();
+    }
+    let from = |block: &AudioBlockFormat| {
+        Time::sum_to_samples(start.into_iter().chain(block.rtime), sample_rate)
+    };
+    let gains = blocks.into_iter().map(|block| (from(block), gain(block)));
+    gains.collect()
+}
+
+/// What is heard over `span` of the gains of a feed, however they are written: the one
+/// it starts with, and each that another follows. Nothing where that is 1 all through.
+fn heard(gains: Vec<(u64, f64)>, span: Span) -> Vec<(u64, f64)> {
+    let mut heard: Vec<(u64, f64)> = Vec::new();
+    for (from, gain) in gains {
+        // The first is that of what is before it too.
+        let from = match heard.is_empty() {
+            true => span.start,
+            false => from.max(span.start),
+        };
+        if from >= span.end {
+            break;
+        }
+        // Of those at one sample, the last is heard.
+        heard.pop_if(|&mut (at, _)| at == from);
+        heard.push((from, gain));
+    }
+    heard.dedup_by_key(|&mut (_, gain)| gain);
+    if let [(_, 1.0)] = heard[..] {
+        heard.clear();
+    }
+    heard
+}
+
 /// The blocks of one channel format, as the panner's keyframes, their times
 /// counted from `start`: those [`AudioChannelFormat::placed`] keeps.
 ///
@@ -704,7 +840,7 @@ pub fn curve_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hz_io::adm::model::{AudioBlockFormat, Frequency};
+    use hz_io::adm::model::Frequency;
 
     fn channel_format(blocks: Vec<AudioBlockFormat>) -> AudioChannelFormat {
         AudioChannelFormat {
@@ -942,6 +1078,33 @@ mod tests {
             });
             assert_eq!(ramps(same), [(0, 0), (1000, 0), (2000, 0)]);
         }
+    }
+
+    /// The gains of a speaker feed are at the samples of its blocks, counted from
+    /// the start of its object and in the order of their times.
+    #[test]
+    fn the_gains_of_a_speaker_feed_step_from_block_to_block() {
+        let block = |start: u64, gain| AudioBlockFormat {
+            rtime: Some(Time::at_sample(start, 48_000)),
+            gain,
+            ..AudioBlockFormat::default()
+        };
+        let gains = |blocks: Vec<AudioBlockFormat>| {
+            let track = Track {
+                number: 1,
+                start: Some(Time::at_sample(100, 48_000)),
+                source_channel: 0,
+                format: &channel_format(blocks),
+            };
+            gains_of(&track, 48_000)
+        };
+        let blocks = vec![
+            block(0, Some(2.0)),
+            block(9007, None),
+            block(3001, Some(0.0)),
+        ];
+        assert_eq!(gains(blocks), [(100, 2.0), (3101, 0.0), (9107, 1.0)]);
+        assert_eq!(gains(vec![block(0, None), block(50, Some(1.0))]), []);
     }
 
     /// The blocks of an object count from its start.

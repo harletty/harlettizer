@@ -13,6 +13,7 @@ mod iamf;
 mod iamf_objects;
 mod joc;
 mod lane;
+mod stop;
 mod trace;
 
 use clap::{Parser, Subcommand};
