@@ -311,7 +311,14 @@ fn encode_on(config: Config, threads: bool, waiting: usize) -> Result<()> {
     let floor = config.dialnorm.unwrap_or(FLOOR_LEVEL);
 
     let shape = (objects, carried);
-    let feed = Feed::new(elements, lfe.is_some(), shape, floor, &weighing, path)?;
+    let feed = Feed::new(
+        elements,
+        lfe.is_some(),
+        shape,
+        floor,
+        weighing.as_ref(),
+        path,
+    )?;
     let programme = Programme {
         master,
         lfe,
@@ -625,18 +632,40 @@ fn until(keyframes: &mut Vec<Keyframe>, end: u64) {
 }
 
 /// Have the elements of an encode of `total` samples as it takes them, `folds` if
-/// there are more of them than signals, and find what those are weighed by.
-fn held_to(elements: &mut [Part], source: &Source, total: u64, folds: bool) -> Weighing {
+/// there are more of them than signals, and find what those are weighed by then.
+fn held_to(elements: &mut [Part], source: &Source, total: u64, folds: bool) -> Option<Weighing> {
+    if !folds {
+        return None;
+    }
     let weighing = Weighing::of(elements, source, total);
-    if folds {
-        // Either fold goes by whole blocks, past the last sample there is to code.
-        for part in elements {
-            if let Part::Object { keyframes, .. } = part {
-                until(keyframes, total);
-            }
+    // Either fold goes by whole blocks, past the last sample there is to code.
+    for part in elements {
+        if let Part::Object { keyframes, .. } = part {
+            until(keyframes, total);
         }
     }
-    weighing
+    Some(weighing)
+}
+
+/// The next block of a fold, whose first sample is the master's sample `start`, of
+/// `total`. What it comes to is counted if it has any of them: the silence before and
+/// after would make the mean error less.
+fn next_block<T: Default>(
+    folder: &mut Folder<T>,
+    ceiling: f64,
+    start: i64,
+    total: u64,
+) -> Result<hz_programme::fold::Block<T>> {
+    let cost = folder.mixer.cost;
+    let limited = folder.mixer.limiter.as_ref().map(|limiter| limiter.limited);
+    let block = folder.fold(ceiling)?;
+    if start + FRAME as i64 <= 0 || start >= total as i64 {
+        folder.mixer.cost = cost;
+        for (limiter, limited) in folder.mixer.limiter.iter_mut().zip(limited) {
+            limiter.limited = limited;
+        }
+    }
+    Ok(block.expect("a block, once the fold is ready"))
 }
 
 /// What an object matters to a fold at the least, of 1: a step of the scale of 10
@@ -949,20 +978,21 @@ impl Feed {
         lfe: bool,
         (objects, carried): (usize, usize),
         floor: f64,
-        weighing: &Weighing,
+        weighing: Option<&Weighing>,
         path: &Path,
     ) -> Result<Self> {
+        let Some(weighing) = weighing else {
+            return Ok(Self::Direct(Box::new(Direct::new(elements, lfe, None))));
+        };
         Ok(if carried < objects {
             let shape = (objects, carried);
             let made = parametric::Refolded::new(elements, shape, floor, lfe, weighing);
             let made = made.map_err(|why| Error::unsupported(path, why.to_string()))?;
             Self::Refolded(Box::new(made))
-        } else if elements.len() > objects {
+        } else {
             Self::Folded(Box::new(Folded::new(
                 elements, objects, floor, weighing, path,
             )?))
-        } else {
-            Self::Direct(Box::new(Direct::new(elements, lfe, weighing)))
         })
     }
 }
@@ -971,7 +1001,7 @@ impl Feed {
 struct Direct {
     /// Of each, its channel and its path, and where the walk along it is.
     elements: Vec<(usize, Trajectory, usize)>,
-    /// What of each a fold is told beside where it is.
+    /// What of each a fold is told beside where it is, if they are folded.
     weights: Vec<Weights>,
     moves: Moves,
     /// The master's samples of a frame.
@@ -1018,8 +1048,9 @@ struct Folded {
     /// Each block with the master's samples it was read from, for the LFE.
     folder: Folder<Vec<f32>>,
     blocks: Blocks,
-    /// Blocks read.
+    /// Blocks read, and folded.
     read: u64,
+    folded: u64,
 }
 
 impl Master {
@@ -1096,14 +1127,16 @@ fn channel(samples: &[f32], stride: usize, channel: usize) -> impl Iterator<Item
 }
 
 impl Direct {
-    fn new(parts: Vec<Part>, lfe: bool, weighing: &Weighing) -> Self {
-        let mut weighed = parts.clone();
-        weighable(&mut weighed, weighing);
-        let weights = weighed.into_iter().map(|part| match part {
-            Part::Object { keyframes, .. } => Weights::new(keyframes),
-            _ => Weights::new(Vec::new()),
-        });
-        let weights = weights.collect();
+    fn new(parts: Vec<Part>, lfe: bool, weighing: Option<&Weighing>) -> Self {
+        let mut weights = Vec::new();
+        if let Some(weighing) = weighing {
+            let mut weighed = parts.clone();
+            weighable(&mut weighed, weighing);
+            weights.extend(weighed.into_iter().map(|part| match part {
+                Part::Object { keyframes, .. } => Weights::new(keyframes),
+                _ => Weights::new(Vec::new()),
+            }));
+        }
         // A bed channel is an object that never moves, at its speaker's place.
         let elements: Vec<(usize, Vec<Keyframe>)> = parts
             .into_iter()
@@ -1179,6 +1212,7 @@ impl Folded {
                 .map_err(|why| Error::unsupported(path, why.to_string()))?,
             blocks: Blocks::new(METADATA_LEAD),
             read: 0,
+            folded: 0,
         })
     }
 
@@ -1200,10 +1234,9 @@ impl Folded {
             });
             self.read += 1;
         }
-        let block = self
-            .folder
-            .fold(1.0)?
-            .expect("a block, once the fold is ready");
+        let start = (self.folded * FRAME as u64) as i64;
+        let block = next_block(&mut self.folder, 1.0, start, master.total)?;
+        self.folded += 1;
         into.take_lfe(&block.carry, stride, lfe);
         self.folder.recycle(block);
         let mixed = &self.folder.mixer.mixed;
@@ -2296,13 +2329,6 @@ mod tests {
         }
     }
 
-    /// Where no object is ranked over another.
-    const ALIKE: Weighing = Weighing {
-        ranked: false,
-        end: u64::MAX,
-        stops: Vec::new(),
-    };
-
     /// The ways there are from so many elements to a stream: each a signal, folded
     /// into nine, made from fewer signals, and both.
     const WAYS: [(usize, Option<usize>); 4] = [(3, None), (12, Some(9)), (12, None), (17, None)];
@@ -2341,6 +2367,16 @@ mod tests {
         signals: Option<usize>,
         frames: u64,
     ) -> Result<Vec<Block>> {
+        Ok(run_of(input, objects, signals, frames)?.0)
+    }
+
+    /// And what made them.
+    fn run_of(
+        input: &Path,
+        objects: Option<usize>,
+        signals: Option<usize>,
+        frames: u64,
+    ) -> Result<(Vec<Block>, Feed)> {
         let source = Source::open_with_feed_gains(input, None)?;
         let (mut lfe, mut elements) = (None, Vec::new());
         for part in parts_of(input, &source)? {
@@ -2362,15 +2398,43 @@ mod tests {
                 lfe.is_some(),
                 shape,
                 FLOOR_LEVEL,
-                &weighing,
+                weighing.as_ref(),
                 input,
             )?,
             frames: 0,
         };
         let frames = (total + OUTPUT_DELAY as u64).div_ceil(FRAME as u64);
-        (0..frames)
-            .map(|_| programme.run(Block::default()))
-            .collect()
+        let blocks = (0..frames).map(|_| programme.run(Block::default()));
+        Ok((blocks.collect::<Result<_>>()?, programme.feed))
+    }
+
+    /// What is told of a fold is of the blocks that have some of the master in them, and
+    /// not of the silence before and after.
+    #[test]
+    fn a_fold_tells_of_the_programme_only() {
+        let dir = fixtures::scratch("ac4", "told");
+        let input = fixtures::master_of_objects(&dir, 9000, 17);
+        // All loud enough to be held down, which goes on for longer than a block.
+        change_events(&input, |text| text.replace("gain: 0\n", "gain: 24\n"));
+        let told = |objects, signals, frames| {
+            let mixers = match run_of(&input, objects, signals, frames).unwrap().1 {
+                Feed::Folded(folded) => vec![folded.folder.mixer],
+                Feed::Refolded(refolded) => refolded.into_mixers(),
+                Feed::Direct(_) => unreachable!("17 in fewer"),
+            };
+            let of = |mixer: Mixer| (mixer.cost.blocks, mixer.limiter.unwrap().limited);
+            mixers.into_iter().map(of).collect::<Vec<_>>()
+        };
+        for (frames, blocks) in [(1, 1), (2048, 1), (2049, 2), (9000, 5)] {
+            assert_eq!(told(Some(9), None, frames)[0].0, blocks, "{frames}");
+        }
+        assert_eq!(told(Some(9), None, 9000)[0].1, 5);
+        // The blocks begin 3073 samples before the master: its first 1023 are in one.
+        for (frames, blocks) in [(1, 1), (1023, 1), (1024, 2), (9000, 5)] {
+            let of_both = told(None, Some(9), frames);
+            assert_eq!([of_both[0].0, of_both[1].0], [blocks; 2], "{frames}");
+        }
+        assert_eq!(told(None, Some(9), 9000)[0].1, 5);
     }
 
     fn at(sample: u64) -> Option<Time> {
@@ -3195,7 +3259,7 @@ mod tests {
             channel: 0,
             keyframes: Vec::new(),
         };
-        let mut direct = Direct::new(vec![nowhere], false, &ALIKE);
+        let mut direct = Direct::new(vec![nowhere], false, None);
         direct.samples = vec![0.5; FRAME];
         let mut signals = Vec::new();
         direct.signals(1, 0, &mut signals);

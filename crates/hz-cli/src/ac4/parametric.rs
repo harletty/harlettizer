@@ -7,7 +7,9 @@
 //! either fold go in a line through a block, as the gains do that undo them.
 
 use super::updates::{self, Blocks};
-use super::{Block, Direct, FRAME, Master, Told, Weighing, channel, independent, members};
+use super::{
+    Block, Direct, FRAME, Master, Told, Weighing, channel, independent, members, next_block,
+};
 use hz_ac4::oamd::Update;
 use hz_ac4::{INPUT_LIMIT, METADATA_LEAD, SAMPLE_RATE};
 use hz_core::Result;
@@ -103,7 +105,7 @@ impl Refolded {
                 read: 0,
             }
         } else {
-            Objects::Direct(Box::new(Direct::new(parts, lfe, weighing)))
+            Objects::Direct(Box::new(Direct::new(parts, lfe, Some(weighing))))
         };
         // Where each is comes with each block.
         let anywhere = |index| {
@@ -167,8 +169,8 @@ impl Refolded {
         while !self.folder.ready() {
             self.make(master, lfe)?;
         }
-        let block = self.folder.fold(CEILING)?;
-        let mut block = block.expect("a block, once the fold is ready");
+        let start = start_of(self.folded);
+        let mut block = next_block(&mut self.folder, CEILING, start, master.total)?;
         let mixed = &self.folder.mixer.mixed;
         let made = [block.signals(), mixed, &block.carry.lfe];
         for (kept, made) in self.samples.iter_mut().zip(made) {
@@ -236,8 +238,7 @@ impl Refolded {
                     });
                     *read += 1;
                 }
-                let block = folder.fold(1.0)?;
-                let block = block.expect("a block, once the fold is ready");
+                let block = next_block(folder, 1.0, start_of(self.made), master.total)?;
                 low(&block.carry);
                 folder.recycle(block);
                 self.spare.clone_from(&folder.mixer.mixed);
@@ -256,6 +257,16 @@ impl Refolded {
         self.made += 1;
         self.folder.give(block, &mut self.spare, told);
         Ok(())
+    }
+
+    /// What the folds came to, into the objects if there is one, and into the signals.
+    #[cfg(test)]
+    pub fn into_mixers(self) -> Vec<hz_programme::mix::Mixer> {
+        let objects = match self.objects {
+            Objects::Direct(_) => None,
+            Objects::Folded { folder, .. } => Some(folder.mixer),
+        };
+        objects.into_iter().chain([self.folder.mixer]).collect()
     }
 
     /// Say what the folds came to.
@@ -292,7 +303,7 @@ mod tests {
         let all = Weighing::of(&elements(), &source(), 12 * FRAME as u64);
         let mut refolded = Refolded::new(elements(), (7, 5), -31.0, false, &all).unwrap();
         let mut master = Master::new(source(), Vec::new(), 12 * FRAME as u64);
-        let mut direct = Direct::new(elements(), false, &all);
+        let mut direct = Direct::new(elements(), false, Some(&all));
         let mut told = Vec::new();
         for frame in 0..10 {
             let mut block = Block::default();
