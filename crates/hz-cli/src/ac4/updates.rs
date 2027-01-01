@@ -390,20 +390,10 @@ impl Moves {
         let lfe = self.lfe;
         let said = &mut self.said;
         let mut say = |at: u32, ramp: u32, cut: &Cut, to: &[Place]| {
-            let objects: Vec<Object> = cut
-                .after
-                .iter()
-                .zip(to)
-                .map(|(object, &to)| put(object, to))
-                .collect();
             let needed = independent && updates.is_empty();
-            if !needed
-                && said.len() == objects.len()
-                && said.iter().zip(&objects).all(|(a, b)| unchanged(a, b))
-            {
+            let Some(objects) = says(cut, to, said, needed) else {
                 return;
-            }
-            said.clone_from(&objects);
+            };
             updates.push(Update {
                 at,
                 ramp,
@@ -468,33 +458,46 @@ fn moves_later(cut: &Cut, then: u64) -> bool {
     then > u64::from(cut.at + GRID) && cut.at + GRID < FRAME_LENGTH
 }
 
+/// The objects of a cut, each at the place it is to get to; none where that is what
+/// was said, unless it has to be again.
+fn says(cut: &Cut, to: &[Place], said: &mut Vec<Object>, needed: bool) -> Option<Vec<Object>> {
+    let objects = cut.after.iter().zip(to);
+    let objects: Vec<Object> = objects.map(|(object, &to)| put(object, to)).collect();
+    let again =
+        said.len() == objects.len() && said.iter().zip(&objects).all(|(a, b)| unchanged(a, b));
+    if again && !needed {
+        return None;
+    }
+    said.clone_from(&objects);
+    Some(objects)
+}
+
 /// How many updates [`Moves::frame`] makes of these cuts, `last` being the one before
 /// them, if they need not say again what holds.
 fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usize {
-    let one = |(index, cut): (usize, &Cut)| {
+    // What the one before says: where everything has got to by the first of these.
+    let mut said = Vec::new();
+    if let (Some(last), Some(first)) = (last, cuts.first()) {
+        says(last, &first.before, &mut said, true);
+    }
+    let mut count = 0;
+    for (index, cut) in cuts.iter().enumerate() {
         let next = match cuts.get(index + 1) {
             Some(next) => Some((&next.before, u64::from(next.at))),
             None => onward.map(|onward| (&onward.before, onward.at)),
         };
-        match next.filter(|(before, _)| !still(cut, before)) {
-            Some((_, then)) => 1 + usize::from(cut.jump && moves_later(cut, then)),
-            // Said already, where everything has got to what the one before said.
-            None => {
-                let was = if index == 0 {
-                    last
-                } else {
-                    cuts.get(index - 1)
-                };
-                let said = was.is_some_and(|was| {
-                    let said = was.after.iter().zip(&cut.before);
-                    let mut said = said.map(|(object, &to)| put(object, to)).zip(&cut.after);
-                    said.all(|(said, object)| unchanged(&said, object))
-                });
-                usize::from(!said)
-            }
+        let mut say = |to: &[Place]| {
+            count += usize::from(says(cut, to, &mut said, false).is_some());
+        };
+        let moves = next.filter(|(before, _)| !still(cut, before));
+        if moves.is_none_or(|(_, then)| cut.jump && moves_later(cut, then)) {
+            say(&cut.after.iter().map(place).collect::<Vec<_>>());
         }
-    };
-    cuts.iter().enumerate().map(one).sum()
+        if let Some((before, _)) = moves {
+            say(before);
+        }
+    }
+    count
 }
 
 /// What joining the cut at `index` to the one before it costs: the most any object is
@@ -876,6 +879,26 @@ mod tests {
                 let end = (start + every * n) as i64 + 128;
                 assert_eq!(heard(&updates, 0, end), x(n), "{n}, {every} apart");
             }
+        }
+    }
+
+    /// The last two jumps, as one, go nowhere, and what moves on then is one update.
+    #[test]
+    fn jumps_that_cancel_out_leave_room_for_the_others() {
+        let start = 2 * FRAME - u64::from(METADATA_LEAD);
+        let at = [0, 256, 512, 768, 1024, 1280, 1664, 1696];
+        let jumps = at.into_iter().enumerate().map(|(n, at)| {
+            let x = if n % 2 == 0 { 1.0 } else { -1.0 };
+            keyframe(start + at, 0, x)
+        });
+        let master = vec![
+            [keyframe(0, 0, -1.0)].into_iter().chain(jumps).collect(),
+            vec![keyframe(0, 0, 0.0), keyframe(start + 1696, 1024, 1.0)],
+        ];
+        let (updates, _) = updates(&master, 6);
+        for (n, at) in at.into_iter().enumerate().take(6) {
+            let x = if n % 2 == 0 { 1.0 } else { -1.0 };
+            assert_eq!(heard(&updates, 0, (start + at) as i64 + 128), x, "{n}");
         }
     }
 
