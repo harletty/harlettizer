@@ -15,7 +15,7 @@
 
 use hz_ac4::oamd::{Level, MAX_RAMP, MAX_UPDATES, Object, Update, Zones};
 use hz_ac4::{FRAME_LENGTH, METADATA_LEAD};
-use hz_programme::path::{self, Path};
+use hz_programme::path::{self, Path, Segment, State};
 use hz_render::{Keyframe, Mode};
 
 const FRAME: u64 = FRAME_LENGTH as u64;
@@ -607,36 +607,51 @@ fn on_the_way(from: &Cut, to: &Cut, way: f64, at: u32) -> Cut {
 
 /// The samples at which an element moves otherwise than before, or renders
 /// otherwise, in the stream: its gain is on the samples, and what of it is not
-/// [`carried`] is nowhere. An update that says again what holds is none.
+/// [`carried`] is nowhere. An update that says again what holds, or has a move go
+/// on as it does, is none.
 fn changes_of(keyframes: &[Keyframe], path: &Path, changes: &mut Vec<u64>) {
-    let said = |k: &Keyframe| object(k.position, k.mode, k.spread, k.importance);
-    let Some(first) = keyframes.first() else {
-        return;
+    let renders = |k: &Keyframe| object([0.0; 3], k.mode, 0.0, k.importance);
+    let mut hint = 0;
+    let mut turns = |at: u64| {
+        let (here, goes) = course(path.segment(at, &mut hint), at);
+        // Before the programme, nothing moves.
+        let before = at.checked_sub(1);
+        let (was, went) = before.map_or((here, [0.0; 4]), |before| {
+            course(path.segment(before, &mut hint), at)
+        });
+        !same(was, here) || !same(went, goes)
     };
-    let (mut held, mut arrived, mut hint) = (said(first), first.sample_pos, 0);
-    for (index, keyframe) in keyframes.iter().enumerate().skip(1) {
-        let (at, now) = (keyframe.sample_pos, said(keyframe));
-        let moving = arrived > at;
-        if moving || now != held {
+    for (index, pair) in keyframes.windows(2).enumerate() {
+        let (was, keyframe) = (&pair[0], &pair[1]);
+        let at = keyframe.sample_pos;
+        if renders(was) != renders(keyframe) || turns(at) {
             changes.push(at);
-            // Where it is by now, on its way or not. What stays there renders otherwise at
-            // once: its ramp has no end.
-            let here = if moving {
-                let there = path.segment(at - 1, &mut hint).at(at);
-                place(&object(there.position, keyframe.mode, there.spread, 0.0))
-            } else {
-                place(&held)
-            };
-            let stays = same(here, place(&now));
-            let ramp = if stays { 0 } else { keyframe.ramp_samples };
-            arrived = at + u64::from(ramp);
-            let next = keyframes.get(index + 1).map_or(u64::MAX, |k| k.sample_pos);
-            if arrived > at && arrived <= next {
-                changes.push(arrived);
-            }
         }
-        held = now;
+        let end = at.saturating_add(u64::from(keyframe.ramp_samples));
+        let next = keyframes.get(index + 2).map_or(u64::MAX, |k| k.sample_pos);
+        if end > at && end <= next && turns(end) {
+            changes.push(end);
+        }
     }
+}
+
+/// Where a stretch of a path has an object at a sample, and how far it takes it over
+/// the longest ramp there is: nowhere in a direction in which the stream has it stay.
+fn course(stretch: &Segment, at: u64) -> (Place, Place) {
+    let place = |s: State| place(&object(s.position, Mode::default(), s.spread, 0.0));
+    let (from, to) = (place(stretch.from), place(stretch.to));
+    let values = |s: State| [s.position[0], s.position[1], s.position[2], s.spread];
+    let (start, stop) = (values(stretch.from), values(stretch.to));
+    let ramps = (stretch.end - stretch.start) as f64 / f64::from(MAX_RAMP);
+    let goes = [0, 1, 2, 3].map(|i| {
+        let stays = from[i] == to[i];
+        if stays {
+            0.0
+        } else {
+            (stop[i] - start[i]) / ramps
+        }
+    });
+    (place(stretch.at(at)), goes)
 }
 
 /// The sample nearest to one, of those of a frame at this remainder.
@@ -1202,6 +1217,37 @@ mod tests {
                 let is = (heard(&updates, 1, time) + 1.0) / 2.0;
                 let is = is.max(size(&updates, 1, time));
                 assert_eq!(is, way, "stopped, at {time}");
+            }
+        }
+    }
+
+    /// Nor does an event that has a move go on as it does change anything, whether it
+    /// comes on the way or takes over where the last one ends.
+    #[test]
+    fn a_move_that_goes_on_is_not_cut() {
+        let sized = |at, ramp, spread| Keyframe {
+            spread,
+            ..keyframe(at, ramp, -1.0)
+        };
+        let on = [(0, 0, -1.0), (3072, 512, 1.0), (3440, 144, 1.0)];
+        let after = [(0, 0, -1.0), (3072, 368, 0.4375), (3440, 144, 1.0)];
+        for goes in [on, after] {
+            let all = [
+                goes.map(|(at, ramp, x)| keyframe(at, ramp, x)),
+                goes.map(|(at, ramp, x)| sized(at, ramp, (x + 1.0) / 2.0)),
+            ];
+            for goes in all {
+                let moving = vec![keyframe(0, 0, -1.0), keyframe(3424, 64, 1.0)];
+                let (updates, latest) = updates(&[moving, goes.to_vec()], 4);
+                assert_eq!(latest, 0);
+                for (time, there) in [(3424, -1.0), (3456, 0.0), (3488, 1.0)] {
+                    assert_eq!(heard(&updates, 0, time), there, "at {time}");
+                }
+                for (time, way) in [(3072, 0.0), (3328, 0.5), (3456, 0.75), (3584, 1.0)] {
+                    let is = (heard(&updates, 1, time) + 1.0) / 2.0;
+                    let is = is.max(size(&updates, 1, time));
+                    assert!((is - way).abs() < 1e-9, "{is} at {time}");
+                }
             }
         }
     }
