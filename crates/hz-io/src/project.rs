@@ -323,6 +323,7 @@ pub fn to_adm(
             duration: Some(Time::at_sample(frames, sample_rate)),
             pack_format_refs: vec![bed_pack],
             track_uid_refs: bed_track_uids,
+            overall: Vec::new(),
         });
         object_refs.push(format!("AO_{FIRST_FREE_ID:04X}"));
     }
@@ -335,6 +336,7 @@ pub fn to_adm(
             duration: Some(Time::at_sample(frames, sample_rate)),
             pack_format_refs: vec![ids.pack_format],
             track_uid_refs: vec![ids.track_uid],
+            overall: Vec::new(),
         });
         object_refs.push(ids.object);
     }
@@ -765,8 +767,8 @@ pub fn to_master(
                     group_name: None,
                     id,
                 });
-                // Its blocks count from there. A track that objects share at
-                // different times is refused where its audio is opened.
+                // Its blocks count from there. A track that is shared is left one
+                // object, or refused, where its audio is opened.
                 let object = adm.objects_of_track(uid).next();
                 let from = object.and_then(|object| object.start);
                 events.extend(object_events(

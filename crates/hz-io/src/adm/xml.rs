@@ -283,12 +283,23 @@ fn read_object(
 ) -> Result<AudioObject> {
     let mut packs = Vec::new();
     let mut uids = Vec::new();
+    let importance = attrs.0.get("importance");
+    let importance =
+        importance.and_then(|rank| of_the_whole("importance", &Attrs::default(), rank));
+    if importance.is_some() {
+        parsed.ignored.note("importance");
+    }
+    let mut overall: Vec<_> = importance.into_iter().collect();
     read_children(
         path,
         reader,
         parsed,
         &["audioPackFormatIDRef", "audioTrackUIDRef"],
-        |name, _, text| match name {
+        |name, attrs, text| match name {
+            "gain" | "mute" | "positionOffset" => {
+                overall.extend(of_the_whole(name, attrs, text));
+                Child::NotModelled
+            }
             "audioPackFormatIDRef" => {
                 packs.push(text.to_string());
                 Child::Read
@@ -300,6 +311,7 @@ fn read_object(
             _ => Child::NotModelled,
         },
     )?;
+    overall.sort();
     Ok(AudioObject {
         id: attrs.get("audioObjectID"),
         name: attrs.get("audioObjectName"),
@@ -307,7 +319,32 @@ fn read_object(
         duration: attrs.time(path, "duration")?,
         pack_format_refs: packs,
         track_uid_refs: uids,
+        overall,
     })
+}
+
+/// What an `audioObject` states of the whole of itself, the same for the same value
+/// however it is written, or as it is written where that is no value. Nothing where
+/// it is what holds where nothing is stated.
+fn of_the_whole(name: &str, attrs: &Attrs, text: &str) -> Option<String> {
+    let mut bad = None;
+    let (unit, axis) = (attrs.get("gainUnit"), attrs.get("coordinate"));
+    let value = match (name, unit.as_str()) {
+        ("mute", _) => flag(name, text, &mut bad).map(|mute| f64::from(u8::from(mute))),
+        ("gain", "dB") => decibels(name, text, &mut bad),
+        (_, "" | "linear") => finite(name, text, &mut bad),
+        _ => None,
+    };
+    let usual = match name {
+        "gain" => 1.0,
+        "importance" => 10.0,
+        _ => 0.0,
+    };
+    match value.filter(|_| bad.is_none()) {
+        Some(value) if value == usual => None,
+        Some(value) => Some(format!("{name} {axis} {value}")),
+        None => Some(format!("{name} {axis} {unit} {text}")),
+    }
 }
 
 fn read_pack_format(
@@ -1339,6 +1376,7 @@ mod tests {
                 duration: Some(Time::at_sample(96_000, 48_000)),
                 pack_format_refs: vec!["AP_00031001".into()],
                 track_uid_refs: vec!["ATU_00000001".into()],
+                overall: Vec::new(),
             }],
             pack_formats: vec![AudioPackFormat {
                 id: "AP_00031001".into(),
@@ -2167,12 +2205,17 @@ mod tests {
     #[test]
     fn an_unmodelled_element_is_reported_not_dropped_in_silence() {
         let xml = "<audioFormatExtended>\
-             <audioObject audioObjectID=\"AO_1001\" audioObjectName=\"o\">\
+             <audioObject audioObjectID=\"AO_1001\" audioObjectName=\"o\" importance=\"5\">\
              <gain>0.5</gain></audioObject>\
              <audioMatrixThing/></audioFormatExtended>";
         let parsed = parse(Path::new("t.wav"), xml).unwrap();
         assert_eq!(parsed.adm.objects.len(), 1);
+        assert_eq!(
+            parsed.adm.objects[0].overall,
+            ["gain  0.5", "importance  5"]
+        );
         assert_eq!(parsed.ignored.elements.get("gain"), Some(&1));
+        assert_eq!(parsed.ignored.elements.get("importance"), Some(&1));
         assert_eq!(parsed.ignored.elements.get("audioMatrixThing"), Some(&1));
     }
 

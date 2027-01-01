@@ -7,10 +7,10 @@
 //! conversion, named rather than discovered later.
 
 use hz_core::{Error, Result};
-use hz_io::adm::bw64;
 use hz_io::adm::model::{AudioFormatExtended, Position};
+use hz_io::adm::{bw64, xml};
 use hz_io::container::wav::WavReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Options {
     pub files: Vec<PathBuf>,
@@ -135,12 +135,7 @@ pub fn rewrite_check(file: &PathBuf) -> Result<()> {
         return Err(Error::malformed(file, "no ADM to check"));
     };
 
-    let chunks = bw64::chunks(&description.chna, description.adm());
-    let text = std::str::from_utf8(&chunks[1].body)
-        .map_err(|e| Error::malformed(file, format!("our own axml is not UTF-8: {e}")))?;
-    let again = hz_io::adm::xml::parse(file, text)?;
-
-    if again.adm == description.parsed.adm {
+    if survives(file, description.adm())? {
         println!("  ADM survives our own model");
         Ok(())
     } else {
@@ -148,5 +143,43 @@ pub fn rewrite_check(file: &PathBuf) -> Result<()> {
             file,
             "the ADM does not survive our own model",
         ))
+    }
+}
+
+/// Whether it is the same once it is written and read, but for what the model says is
+/// not written: `run` has that as not modelled.
+fn survives(file: &Path, adm: &AudioFormatExtended) -> Result<bool> {
+    let mut written = adm.clone();
+    for object in &mut written.objects {
+        object.overall.clear();
+    }
+    Ok(xml::parse(file, &xml::to_xml(adm))?.adm == written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It is not written, and no reason to say that the rest is not.
+    #[test]
+    fn what_an_object_states_for_the_whole_of_itself_is_no_difference() {
+        for (attribute, child) in [
+            ("", ""),
+            ("", "<gain>0.5</gain>"),
+            ("", "<mute>1</mute>"),
+            ("", "<positionOffset coordinate=\"X\">0.5</positionOffset>"),
+            ("importance=\"5\"", ""),
+        ] {
+            let text = format!(
+                "<audioFormatExtended><audioObject audioObjectID=\"AO_1001\" \
+                 audioObjectName=\"o\" {attribute}>{child}</audioObject></audioFormatExtended>"
+            );
+            let file = Path::new("t.wav");
+            let parsed = xml::parse(file, &text).unwrap();
+            let stated = !attribute.is_empty() || !child.is_empty();
+            assert_eq!(!parsed.adm.objects[0].overall.is_empty(), stated, "{text}");
+            assert_eq!(!parsed.ignored.is_empty(), stated, "{text}");
+            assert!(survives(file, &parsed.adm).unwrap(), "{text}");
+        }
     }
 }
