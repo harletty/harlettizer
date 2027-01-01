@@ -9,8 +9,8 @@
 //!
 //! What does not fit moves in time, never in place. A frame whose cuts are not
 //! a multiple of 32 apart has them on the nearest that are; one with more than
-//! seven, counting one for what may move on after a jump, has some joined, those
-//! that take the objects the least far.
+//! seven, counting one for what moves on after a jump, has some joined, those that
+//! keep the objects the least off their paths.
 //! [`Moves::latest`] is the furthest any was taken.
 
 use hz_ac4::oamd::{Level, MAX_RAMP, MAX_UPDATES, Object, Update, Zones};
@@ -78,17 +78,31 @@ pub fn in_time(keyframe: &Keyframe) -> bool {
         .is_some()
 }
 
+/// What of an object goes in a straight line over a ramp: its position in the
+/// stream's room, and its size.
+type Place = [f64; 4];
+
+fn place(object: &Object) -> Place {
+    let [x, y, z] = object.position;
+    [x, y, z, object.size[0]]
+}
+
+/// An object as it is, at another place.
+fn put(object: &Object, [x, y, z, size]: Place) -> Object {
+    Object {
+        position: [x, y, z],
+        size: [size; 3],
+        ..*object
+    }
+}
+
 /// The same place, but for the rounding of what is worked out twice.
-fn same(a: [f64; 3], b: [f64; 3]) -> bool {
+fn same(a: Place, b: Place) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
 }
 
 fn unchanged(a: &Object, b: &Object) -> bool {
-    same(a.position, b.position)
-        && Object {
-            position: b.position,
-            ..*a
-        } == *b
+    same(place(a), place(b)) && put(a, place(b)) == *b
 }
 
 /// An element walked from cut to cut.
@@ -110,30 +124,62 @@ struct Cut {
     /// The first and the last sample it stands for.
     span: (u32, u32),
     /// Where every object has got to, and what it is from here on.
-    before: Vec<[f64; 3]>,
+    before: Vec<Place>,
     after: Vec<Object>,
+    /// The least and the most each has been at meanwhile, in each direction.
+    reach: Vec<[Place; 2]>,
     /// Whether an object is not where it had got to.
     jump: bool,
 }
 
+/// What the last cut of a frame goes on to: where everything has got to at the
+/// next change there is, and its sample, counted from the start of that frame.
+struct Onward {
+    at: u64,
+    before: Vec<Place>,
+}
+
 impl Cut {
+    fn new(at: u32, span: (u32, u32), before: Vec<Place>, after: Vec<Object>) -> Self {
+        let both = || before.iter().zip(&after).map(|(&a, b)| (a, place(b)));
+        Self {
+            at,
+            span,
+            jump: both().any(|(a, b)| !same(a, b)),
+            reach: both().map(|(a, b)| around([a, a], [b, b])).collect(),
+            before,
+            after,
+        }
+    }
+
+    /// Where the update of this and the next one, as one, is.
+    fn joined_at(&self, next: &Cut) -> u32 {
+        if next.jump && !self.jump {
+            next.at
+        } else {
+            self.at
+        }
+    }
+
     /// This and the next one, as one.
     fn join(&mut self, next: Cut) {
-        if next.jump && !self.jump {
-            self.at = next.at;
-        }
+        self.at = self.joined_at(&next);
         self.span.1 = next.span.1;
+        for (reach, next) in self.reach.iter_mut().zip(next.reach) {
+            *reach = around(*reach, next);
+        }
         self.after = next.after;
         // What was on its way between the two is there at once.
         self.jump |= next.jump || self.displaced();
     }
 
     /// Whether an object is further from where it had got to than half the step
-    /// its position is coded in.
+    /// its place is coded in.
     fn displaced(&self) -> bool {
         self.before.iter().zip(&self.after).any(|(before, after)| {
-            let far = |i: usize| (before[i] - after.position[i]).abs();
-            far(0) > 0.5 / 62.0 || far(1) > 0.5 / 62.0 || far(2) > 0.5 / 15.0
+            let after = place(after);
+            let steps = [62.0, 62.0, 15.0, 31.0];
+            (0..4).any(|i| (before[i] - after[i]).abs() > 0.5 / steps[i])
         })
     }
 
@@ -207,28 +253,29 @@ impl Moves {
             (frame * FRAME + u64::from(sample)).saturating_sub(u64::from(METADATA_LEAD))
         };
         let (first, last) = (time(span.0), time(span.1));
-        let mut cut = Cut {
-            at,
-            span,
-            before: Vec::with_capacity(self.walks.len()),
-            after: Vec::with_capacity(self.walks.len()),
-            jump: false,
-        };
-        for walk in &mut self.walks {
-            let point = |position, state: &Keyframe| {
-                object(position, state.mode, state.spread, state.importance)
-            };
-            // The end of the stretch that holds the sample before.
-            let segment = walk.path.segment(first.saturating_sub(1), &mut walk.before);
-            let before = point(segment.at(first).position, &walk.state).position;
+        let before = self.got_to(first);
+        let after = self.walks.iter_mut().map(|walk| {
             path::advance(&walk.keyframes, &mut walk.next, &mut walk.state, last);
-            let segment = walk.path.segment(last, &mut walk.after);
-            let after = point(segment.at(last).position, &walk.state);
-            cut.jump |= !same(before, after.position);
-            cut.before.push(before);
-            cut.after.push(after);
-        }
-        cut
+            let there = walk.path.segment(last, &mut walk.after).at(last);
+            let state = &walk.state;
+            object(there.position, state.mode, there.spread, state.importance)
+        });
+        let after = after.collect();
+        Cut::new(at, span, before, after)
+    }
+
+    /// Where every object has got to at a sample of the master, before what
+    /// changes there.
+    fn got_to(&mut self, sample: u64) -> Vec<Place> {
+        let walks = self.walks.iter_mut().map(|walk| {
+            // The end of the stretch that holds the sample before.
+            let segment = walk
+                .path
+                .segment(sample.saturating_sub(1), &mut walk.before);
+            let there = segment.at(sample);
+            place(&object(there.position, walk.state.mode, there.spread, 0.0))
+        });
+        walks.collect()
     }
 
     /// The cuts of the next frame. In one that is independent there is at
@@ -272,7 +319,11 @@ impl Moves {
                 // cut than a ramp lasts. That cut is then the only one of its
                 // frame, being before a step into it, so there is room for one
                 // a step later. After a jump, the move starts there as it is.
-                if since == FRAME_LENGTH && offset > last.at && !last.jump && !still(&last, first) {
+                if since == FRAME_LENGTH
+                    && offset > last.at
+                    && !last.jump
+                    && !still(&last, &first.before)
+                {
                     let way = f64::from(GRID) / f64::from(since + first.at - last.at);
                     let cut = on_the_way(&last, first, way, last.at + GRID);
                     self.ahead.push(cut);
@@ -287,7 +338,7 @@ impl Moves {
                     let furthest = last.at.saturating_sub(offset) / GRID * GRID + offset;
                     let at = if waiting { offset } else { furthest };
                     let needed = waiting || since + first.at > last.at + MAX_RAMP;
-                    if needed && first.at > at && !still(&last, first) {
+                    if needed && first.at > at && !still(&last, &first.before) {
                         let way =
                             f64::from(since + at - last.at) / f64::from(since + first.at - last.at);
                         let cut = on_the_way(&last, first, way, at);
@@ -301,17 +352,23 @@ impl Moves {
                         last.at
                     };
                     let cut = self.look(frame, at, (at, at));
-                    if independent || !still(&last, &cut) {
+                    if independent || !still(&last, &cut.before) {
                         cuts.push(cut);
                     }
                 }
             }
             self.last = Some((of, last));
         }
-        while cuts.len() + moves_after_jumps(&cuts) > MAX_UPDATES {
+        let onward = self.changes.get(self.next_change).copied();
+        let onward = onward.map(|change| Onward {
+            at: change + u64::from(METADATA_LEAD) - start,
+            before: self.got_to(change),
+        });
+        let last = self.last.as_ref().map(|(_, last)| last);
+        while updates_of(&cuts, last.filter(|_| !independent), onward.as_ref()) > MAX_UPDATES {
             let least = (1..cuts.len())
                 .min_by(|&a, &b| {
-                    let harm = |i: usize| harm(&cuts[i - 1], &cuts[i]);
+                    let harm = |i| harm(&cuts, i, onward.as_ref());
                     harm(a).total_cmp(&harm(b))
                 })
                 .expect("more than one");
@@ -332,15 +389,12 @@ impl Moves {
         let mut updates: Vec<Update> = Vec::with_capacity(cuts.len());
         let lfe = self.lfe;
         let said = &mut self.said;
-        let mut say = |at: u32, ramp: u32, cut: &Cut, to: &[[f64; 3]]| {
+        let mut say = |at: u32, ramp: u32, cut: &Cut, to: &[Place]| {
             let objects: Vec<Object> = cut
                 .after
                 .iter()
                 .zip(to)
-                .map(|(object, &position)| Object {
-                    position,
-                    ..*object
-                })
+                .map(|(object, &to)| put(object, to))
                 .collect();
             let needed = independent && updates.is_empty();
             if !needed
@@ -357,8 +411,6 @@ impl Moves {
                 objects,
             });
         };
-        // Updates there is room for beside one a cut.
-        let mut spare = MAX_UPDATES - cuts.len();
         let mut latest = self.latest;
         for (index, cut) in cuts.iter().enumerate() {
             let next = match cuts.get(index + 1) {
@@ -369,9 +421,9 @@ impl Moves {
                     .map(|next| (next, next.at + FRAME_LENGTH)),
             };
             latest = latest.max(cut.moved());
-            match next.filter(|(next, _)| !still(cut, next)) {
+            match next.filter(|(next, _)| !still(cut, &next.before)) {
                 None => {
-                    let here: Vec<_> = cut.after.iter().map(|o| o.position).collect();
+                    let here: Vec<_> = cut.after.iter().map(place).collect();
                     say(cut.at, 0, cut, &here);
                 }
                 Some((next, then)) if !cut.jump => {
@@ -381,18 +433,14 @@ impl Moves {
                 }
                 // An object jumps and one moves on from here, at once or
                 // another: the jump first, and the move a step later.
-                Some((next, then))
-                    if spare > 0 && then > cut.at + GRID && cut.at + GRID < FRAME_LENGTH =>
-                {
-                    spare -= 1;
+                Some((next, then)) if moves_later(cut, u64::from(then)) => {
                     let (ramp, off) = ramp(cut.at + GRID, next, then);
                     latest = latest.max(cut.moved() + GRID).max(off);
-                    let here: Vec<_> = cut.after.iter().map(|o| o.position).collect();
+                    let here: Vec<_> = cut.after.iter().map(place).collect();
                     say(cut.at, 0, cut, &here);
                     say(cut.at + GRID, ramp, cut, &next.before);
                 }
-                // No room for both, or no time: everything jumps to where it
-                // is going.
+                // No time for both: everything jumps to where it is going.
                 Some((next, then)) => {
                     latest = latest.max(cut.moved() + then - cut.at);
                     say(cut.at, 0, cut, &next.before);
@@ -414,70 +462,111 @@ fn ramp(from: u32, next: &Cut, then: u32) -> (u32, u32) {
     (MAX_RAMP, due.abs_diff(from + MAX_RAMP))
 }
 
-/// The cuts that may take two updates: a jump, then the move that goes on from
-/// it. What the last one goes on to is not known yet.
-fn moves_after_jumps(cuts: &[Cut]) -> usize {
-    let on = cuts
-        .windows(2)
-        .filter(|w| w[0].jump && !still(&w[0], &w[1]));
-    on.count() + usize::from(cuts.last().is_some_and(|cut| cut.jump))
+/// Whether what moves on from a jump, to a cut at `then`, starts a step after it:
+/// there is time, and that is in the frame.
+fn moves_later(cut: &Cut, then: u64) -> bool {
+    then > u64::from(cut.at + GRID) && cut.at + GRID < FRAME_LENGTH
 }
 
-/// What joining two cuts costs: how far the object that changes most gets over the
-/// two, in place or size, there and back too, for all the samples they stand for,
-/// those of cuts joined before included. What that keeps off its path for over
-/// half a frame is joined last.
-fn harm(cut: &Cut, next: &Cut) -> f64 {
-    let places = (0..cut.before.len()).flat_map(|object| {
-        let was = [cut.before[object], cut.after[object].position];
-        let goes_on = [next.before[object], next.after[object].position];
-        [0, 1, 2].map(|axis| {
-            let along = was.iter().chain(&goes_on).map(|place| place[axis]);
-            along.clone().fold(f64::MIN, f64::max) - along.fold(f64::MAX, f64::min)
-        })
-    });
-    let sizes = cut
-        .after
-        .iter()
-        .zip(&next.after)
-        .flat_map(|(a, b)| a.size.iter().zip(b.size).map(|(a, b)| (a - b).abs()));
-    let far = places.chain(sizes).fold(0.0, f64::max);
-    let long = next.span.1 - cut.span.0;
-    let told = far > 1e-3 && long > FRAME_LENGTH / 2;
+/// How many updates [`Moves::frame`] makes of these cuts, `last` being the one before
+/// them, if they need not say again what holds.
+fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usize {
+    let one = |(index, cut): (usize, &Cut)| {
+        let next = match cuts.get(index + 1) {
+            Some(next) => Some((&next.before, u64::from(next.at))),
+            None => onward.map(|onward| (&onward.before, onward.at)),
+        };
+        match next.filter(|(before, _)| !still(cut, before)) {
+            Some((_, then)) => 1 + usize::from(cut.jump && moves_later(cut, then)),
+            // Said already, where everything has got to what the one before said.
+            None => {
+                let was = if index == 0 {
+                    last
+                } else {
+                    cuts.get(index - 1)
+                };
+                let said = was.is_some_and(|was| {
+                    let said = was.after.iter().zip(&cut.before);
+                    let mut said = said.map(|(object, &to)| put(object, to)).zip(&cut.after);
+                    said.all(|(said, object)| unchanged(&said, object))
+                });
+                usize::from(!said)
+            }
+        }
+    };
+    cuts.iter().enumerate().map(one).sum()
+}
+
+/// What joining the cut at `index` to the one before it costs: the most any object is
+/// kept off its path, in place or size, times the samples it is for. That is how
+/// far it gets over the two, there and back too, for all they stand for, cuts joined
+/// before included; and the move before or after them, which then takes longer. What
+/// is off for over half a frame is joined last.
+fn harm(cuts: &[Cut], index: usize, onward: Option<&Onward>) -> f64 {
+    let (cut, next) = (&cuts[index - 1], &cuts[index]);
+    let long = f64::from(next.span.1 - cut.span.0 + 1);
+    let late = f64::from(cut.joined_at(next) - cut.at);
+    let early = f64::from(next.at - cut.joined_at(next));
+    let before = index.checked_sub(2).map(|i| &cuts[i]);
+    let then = match cuts.get(index + 1) {
+        Some(then) => Some((&then.before, f64::from(then.at))),
+        None => onward.map(|onward| (&onward.before, onward.at as f64)),
+    };
+    let half = f64::from(FRAME_LENGTH / 2);
+    let (mut most, mut told) = (0.0f64, false);
+    for object in 0..cut.before.len() {
+        let [low, high] = around(cut.reach[object], next.reach[object]);
+        let from = before.map(|before| (place(&before.after[object]), before.at));
+        let to = then.map(|(then, at)| (then[object], at));
+        let (arrives, leaves) = (cut.before[object], place(&next.after[object]));
+        for i in 0..4 {
+            let far = high[i] - low[i];
+            // A move that starts early or ends late is off by a triangle.
+            let mut moved = 0.0;
+            let mut off = |way: f64, by: f64, lasts: f64| {
+                moved += way.abs() * by / 2.0;
+                told |= by > half && way.abs() * by / (lasts + by) > 1e-3;
+            };
+            if let Some((from, at)) = from {
+                off(arrives[i] - from[i], late, f64::from(cut.at - at));
+            }
+            if let Some((to, at)) = to {
+                off(to[i] - leaves[i], early, at - f64::from(next.at));
+            }
+            most = most.max(far * long + moved);
+            told |= far > 1e-3 && long > half;
+        }
+    }
     // Among those where nothing changes, the closest.
-    (far + 1e-6) * f64::from(long + 1) * if told { 1e6 } else { 1.0 }
+    (most + 1e-6 * long) * if told { 1e6 } else { 1.0 }
 }
 
-/// Whether nothing moves from one cut to the next.
-fn still(from: &Cut, to: &Cut) -> bool {
-    from.after
-        .iter()
-        .zip(&to.before)
-        .all(|(from, &to)| same(from.position, to))
+/// The least and the most of both.
+fn around([low, high]: [Place; 2], [a, b]: [Place; 2]) -> [Place; 2] {
+    let all = [0, 1, 2, 3];
+    [
+        all.map(|i| low[i].min(a[i])),
+        all.map(|i| high[i].max(b[i])),
+    ]
+}
+
+/// Whether nothing moves from a cut to where everything has got to at the next.
+fn still(from: &Cut, to: &[Place]) -> bool {
+    let places = from.after.iter().map(place);
+    places.zip(to).all(|(from, &to)| same(from, to))
 }
 
 /// A cut at `at`, `way` of the way along the straight line from one to the
 /// other.
 fn on_the_way(from: &Cut, to: &Cut, way: f64, at: u32) -> Cut {
-    let after: Vec<Object> = from
-        .after
-        .iter()
-        .zip(&to.before)
-        .map(|(object, to)| Object {
-            position: [0, 1, 2].map(|i| {
-                let start = object.position[i];
-                start + (to[i] - start) * way
-            }),
-            ..*object
-        })
-        .collect();
-    Cut {
-        at,
-        span: (at, at),
-        before: after.iter().map(|o| o.position).collect(),
-        after,
-        jump: false,
-    }
+    let after = from.after.iter().zip(&to.before).map(|(object, to)| {
+        let start = place(object);
+        let there = [0, 1, 2, 3].map(|i| start[i] + (to[i] - start[i]) * way);
+        put(object, there)
+    });
+    let after: Vec<Object> = after.collect();
+    let before = after.iter().map(place).collect();
+    Cut::new(at, (at, at), before, after)
 }
 
 /// The samples at which an element moves otherwise than before, or renders
@@ -566,7 +655,16 @@ mod tests {
     /// Where a decoder has object `index` at a sample: each update ramps from
     /// where the object is to where it says.
     fn heard(updates: &[(i64, Update)], index: usize, time: i64) -> f64 {
-        let mut x = updates[0].1.objects[index].position[0];
+        2.0 * followed(updates, time, |update| update.objects[index].position[0]) - 1.0
+    }
+
+    /// The same of its size.
+    fn size(updates: &[(i64, Update)], index: usize, time: i64) -> f64 {
+        followed(updates, time, |update| update.objects[index].size[0])
+    }
+
+    fn followed(updates: &[(i64, Update)], time: i64, of: impl Fn(&Update) -> f64) -> f64 {
+        let mut x = of(&updates[0].1);
         for (n, (at, update)) in updates.iter().enumerate() {
             if *at > time {
                 break;
@@ -576,9 +674,9 @@ mod tests {
                 0 => 1.0,
                 ramp => ((end - at) as f64 / f64::from(ramp)).min(1.0),
             };
-            x += (update.objects[index].position[0] - x) * way;
+            x += (of(update) - x) * way;
         }
-        2.0 * x - 1.0
+        x
     }
 
     #[test]
@@ -736,8 +834,80 @@ mod tests {
         assert!(latest <= 2 * GRID, "{latest}");
     }
 
-    /// Nine busy objects, more changes than frames carry: each size is the
-    /// master's of some sample within half a frame.
+    /// Whether the object moves or not, and where another event cuts the ramp short.
+    #[test]
+    fn a_size_goes_in_a_line_over_its_ramp() {
+        let sized = |at, ramp, x, spread| Keyframe {
+            spread,
+            ..keyframe(at, ramp, x)
+        };
+        for x in [0.0, 1.0] {
+            let master = vec![vec![
+                sized(0, 0, 0.0, 0.0),
+                sized(3200, 4096, x, 1.0),
+                sized(5248, 1024, x, 0.0),
+            ]];
+            let (updates, latest) = updates(&master, 6);
+            for time in (0..8000i64).step_by(32) {
+                let grown = (time - 3200).clamp(0, 2048) as f64 / 4096.0;
+                let there = grown * (1.0 - (time - 5248).clamp(0, 1024) as f64 / 1024.0);
+                let off = (size(&updates, 0, time) - there).abs();
+                assert!(off < 1e-9, "{off} at {time}, to {x}");
+            }
+            assert_eq!(latest, 0);
+        }
+    }
+
+    /// Nothing moves on after the last, and where a ramp has ended needs no update.
+    #[test]
+    fn as_many_moves_as_a_frame_takes_are_all_there() {
+        let start = 2 * FRAME - u64::from(METADATA_LEAD);
+        let x = |n: u64| if n.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let jumps = (0..7).map(|n| keyframe(start + 256 * n, 0, x(n)));
+        let ramps = (0..7).map(|n| keyframe(start + 288 * n, 128, x(n)));
+        for (moves, every) in [
+            (jumps.collect::<Vec<_>>(), 256),
+            (ramps.collect::<Vec<_>>(), 288),
+        ] {
+            let master = vec![[keyframe(0, 0, -1.0)].into_iter().chain(moves).collect()];
+            let (updates, latest) = updates(&master, 6);
+            assert_eq!(latest, 0);
+            for n in 0..7 {
+                let end = (start + every * n) as i64 + 128;
+                assert_eq!(heard(&updates, 0, end), x(n), "{n}, {every} apart");
+            }
+        }
+    }
+
+    /// What holds is a place to keep too: a move after it would start with it.
+    #[test]
+    fn a_move_after_a_hold_does_not_start_with_it() {
+        let start = 2 * FRAME - u64::from(METADATA_LEAD);
+        for out in [false, true] {
+            // There and back at first, or a ramp that ends.
+            let first = if out {
+                vec![keyframe(start, 0, 1.0), keyframe(start + 128, 0, -1.0)]
+            } else {
+                vec![keyframe(start, 256, -1.0)]
+            };
+            let back = keyframe(start + 1408, 96, 1.0);
+            let jumps = (0..4).map(|n| {
+                let x = if n % 2 == 0 { 0.0 } else { 1.0 };
+                keyframe(start + 1600 + 96 * n, 0, x)
+            });
+            let at = if out { -1.0 } else { 1.0 };
+            let moves = first.into_iter().chain([back]).chain(jumps);
+            let master = vec![[keyframe(0, 0, at)].into_iter().chain(moves).collect()];
+            let (updates, latest) = updates(&master, 5);
+            for time in (start + 300..start + 1408).step_by(32) {
+                assert_eq!(heard(&updates, 0, time as i64), -1.0, "{time}, {out}");
+            }
+            assert!(latest < 300, "{latest}, {out}");
+        }
+    }
+
+    /// Nine busy objects, more changes than frames carry: each size is
+    /// within those the master has over half a frame around.
     #[test]
     fn joined_changes_of_size_stay_within_half_a_frame() {
         let end = 4690 * FRAME;
@@ -774,14 +944,19 @@ mod tests {
             .collect();
         let (updates, _) = updates(&master, 4690);
         for (index, events) in master.iter().enumerate() {
-            for time in (4096..end - 8192).step_by(64) {
-                let after = updates.partition_point(|u| u.0 <= time as i64);
-                let heard = updates[after - 1].1.objects[index].size[0];
-                let from = events.partition_point(|k| k.sample_pos <= time - 1024);
-                let to = events.partition_point(|k| k.sample_pos <= time + 1024);
+            let (path, mut hint) = (Path::new(events), 0);
+            for (n, pair) in updates.windows(2).enumerate() {
+                let (time, until) = (pair[0].0, pair[1].0);
+                if time < 4096 || time > end as i64 - 8192 {
+                    continue;
+                }
+                let heard = size(&updates[n.saturating_sub(4)..n + 2], index, until - 1);
+                let around = (until - 1 - 1024..until + 1024).step_by(16);
+                let sizes = around.map(|t| path.segment(t as u64, &mut hint).at(t as u64).spread);
+                let (low, high) = sizes.fold((1.0f64, 0.0f64), |(a, b), s| (a.min(s), b.max(s)));
                 assert!(
-                    events[from - 1..to].iter().any(|k| k.spread == heard),
-                    "object {index} of size {heard} at {time}"
+                    (low - 0.02..=high + 0.02).contains(&heard),
+                    "object {index} of size {heard} at {until}, not {low} to {high}"
                 );
             }
         }
