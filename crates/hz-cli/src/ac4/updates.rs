@@ -621,17 +621,23 @@ fn changes_of(keyframes: &[Keyframe], path: &Path, changes: &mut Vec<u64>) {
         });
         !same(was, here) || !same(went, goes)
     };
-    for (index, pair) in keyframes.windows(2).enumerate() {
-        let (was, keyframe) = (&pair[0], &pair[1]);
+    // Of those at one sample, the last says how it renders from there.
+    let moments = keyframes.chunk_by(|a, b| a.sample_pos == b.sample_pos);
+    let mut moments = moments.filter_map(<[_]>::last).peekable();
+    let mut was = keyframes.first();
+    while let Some(keyframe) = moments.next() {
         let at = keyframe.sample_pos;
-        if renders(was) != renders(keyframe) || turns(at) {
+        // What is said at the first sample holds before it.
+        let other = at > 0 && was.map(renders) != Some(renders(keyframe));
+        if other || turns(at) {
             changes.push(at);
         }
         let end = at.saturating_add(u64::from(keyframe.ramp_samples));
-        let next = keyframes.get(index + 2).map_or(u64::MAX, |k| k.sample_pos);
+        let next = moments.peek().map_or(u64::MAX, |k| k.sample_pos);
         if end > at && end <= next && turns(end) {
             changes.push(end);
         }
+        was = Some(keyframe);
     }
 }
 
@@ -1250,6 +1256,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Nor does what is taken back at the sample it is said at, and what is said at the
+    /// first sample is how it starts.
+    #[test]
+    fn of_what_is_said_at_one_sample_the_last_holds() {
+        let snaps = |at, snap| Keyframe {
+            mode: Mode {
+                snap,
+                ..Mode::default()
+            },
+            ..keyframe(at, 0, 0.0)
+        };
+        let back = [snaps(0, false), snaps(3216, true), snaps(3216, false)];
+        let first = [snaps(0, true), snaps(0, false)];
+        for still in [back.to_vec(), first.to_vec()] {
+            for from in [5, 3200] {
+                let moving = vec![keyframe(0, 0, -1.0), keyframe(from, 64, 1.0)];
+                let (updates, latest) = updates(&[moving, still.clone()], 4);
+                assert_eq!(latest, 0);
+                let from = from as i64;
+                for (time, there) in [(from, -1.0), (from + 32, 0.0), (from + 64, 1.0)] {
+                    assert_eq!(heard(&updates, 0, time), there, "at {time}");
+                }
+                assert!(updates.iter().all(|(_, u)| !u.objects[1].snap));
+            }
+        }
+        let late = vec![snaps(3200, true), snaps(3200, false)];
+        let (updates, _) = updates(&[late], 4);
+        let snaps = |time| updates.iter().rfind(|u| u.0 <= time).unwrap().1.objects[0].snap;
+        assert_eq!([snaps(3199), snaps(3200)], [true, false]);
     }
 
     #[test]
