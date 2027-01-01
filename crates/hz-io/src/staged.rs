@@ -42,6 +42,9 @@ pub struct Staged {
     beside: Option<Beside>,
 }
 
+/// Nobody was told that it would be replaced.
+const APPEARED: &str = "a file has appeared there meanwhile";
+
 #[derive(Debug)]
 struct Beside {
     /// What is written, as who writes it has it: a second handle would not be told
@@ -84,6 +87,7 @@ impl Staged {
             beside,
         };
         let failed = |e| Error::io(out, e);
+        let in_place = || Ok((File::create(out).map_err(failed)?, staged(None)));
         let (place, over) = match found(std::fs::metadata(out)).map_err(failed)? {
             // Only on Unix: [`Staged::check`].
             Some(there) if there.is_file() => {
@@ -92,11 +96,13 @@ impl Staged {
                 let over = OpenOptions::new().write(true).open(&place);
                 (place, Some(over.map_err(failed)?))
             }
-            None if found(out.symlink_metadata()).map_err(failed)?.is_none() => {
-                (out.to_path_buf(), None)
-            }
-            // No regular file, or a link that leads nowhere yet.
-            _ => return Ok((File::create(out).map_err(failed)?, staged(None))),
+            // Nothing, or a link that leads nowhere yet.
+            None => match found(out.symlink_metadata()).map_err(failed)? {
+                None => (out.to_path_buf(), None),
+                Some(link) if link.is_symlink() => return in_place(),
+                Some(_) => return Err(failed(io::Error::other(APPEARED))),
+            },
+            Some(_) => return in_place(),
         };
         let (path, file) = beside(&place, over.is_some()).map_err(failed)?;
         let kept = file.try_clone().map_err(|e| {
@@ -178,7 +184,7 @@ fn found(looked: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
 fn put_where_nothing_was(path: &Path, place: &Path) -> io::Result<()> {
     // Nobody was told that one that has appeared meanwhile would be replaced.
     if found(place.symlink_metadata())?.is_some() {
-        return Err(io::Error::other("a file has appeared there meanwhile"));
+        return Err(io::Error::other(APPEARED));
     }
     std::fs::rename(path, place)
 }
