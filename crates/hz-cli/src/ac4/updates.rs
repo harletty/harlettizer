@@ -137,8 +137,9 @@ struct Cut {
 struct Onward {
     at: u64,
     before: Vec<Place>,
-    /// Whether the next frame has its first update there, with none on the way.
-    first: bool,
+    /// Where the first cut of the next frame is, and the remainder of them all, if that
+    /// is the change.
+    first: Option<(u32, u32)>,
 }
 
 impl Cut {
@@ -318,39 +319,24 @@ impl Moves {
         }
         if let Some((of, last)) = self.last.take() {
             let since = (frame - of) as u32 * FRAME_LENGTH;
-            if let Some(first) = cuts.first() {
-                // The first sample this frame can name is further from the last
-                // cut than a ramp lasts. That cut is then the only one of its
-                // frame, being before a step into it, so there is room for one
-                // a step later. After a jump, the move starts there as it is.
-                if since == FRAME_LENGTH
-                    && offset > last.at
-                    && !last.jump
-                    && !still(&last, &first.before)
-                {
-                    let way = f64::from(GRID) / f64::from(since + first.at - last.at);
-                    let cut = on_the_way(&last, first, way, last.at + GRID);
-                    self.ahead.push(cut);
-                }
-            }
-            // A jump with no room left in its frame for the move after it, which
-            // then starts here.
-            let waiting = last.jump && since == FRAME_LENGTH && last.at + GRID >= FRAME_LENGTH;
             match cuts.first() {
                 Some(first) => {
-                    // As far after the last cut as a ramp lasts.
-                    let furthest = last.at.saturating_sub(offset) / GRID * GRID + offset;
-                    let at = if waiting { offset } else { furthest };
-                    let needed = waiting || since + first.at > last.at + MAX_RAMP;
-                    if needed && first.at > at && !still(&last, &first.before) {
-                        let way =
-                            f64::from(since + at - last.at) / f64::from(since + first.at - last.at);
+                    let stops = stops(&last, since, first.at, offset);
+                    let moves = !still(&last, &first.before);
+                    let whole = f64::from(since + first.at - last.at);
+                    let [there, here] = stops.map(|stop| stop.filter(|_| moves));
+                    if let Some(at) = there {
+                        let way = f64::from(at - last.at) / whole;
+                        self.ahead.push(on_the_way(&last, first, way, at));
+                    }
+                    if let Some(at) = here {
+                        let way = f64::from(since + at - last.at) / whole;
                         let cut = on_the_way(&last, first, way, at);
                         cuts.insert(0, cut);
                     }
                 }
                 None => {
-                    let at = if waiting {
+                    let at = if waiting(&last, since) {
                         last.at + GRID - FRAME_LENGTH
                     } else {
                         last.at
@@ -368,9 +354,9 @@ impl Moves {
         let onward = onward.map(|change| Onward {
             at: change + u64::from(METADATA_LEAD) - start,
             before: self.got_to(change),
-            first: following.first().is_some_and(|&first| {
+            first: following.first().map(|&first| {
                 let offset = remainder(&following);
-                nearest(first, offset) == offset
+                (nearest(first, offset), offset)
             }),
         });
         let last = self.last.as_ref().map(|(_, last)| last);
@@ -467,10 +453,30 @@ fn moves_later(cut: &Cut, then: u64) -> bool {
     then > u64::from(cut.at + GRID) && cut.at + GRID < FRAME_LENGTH
 }
 
-/// Whether the last cut of a frame, a jump with no room there for the move after it,
-/// goes straight to where that ends, which may be where everything was.
-fn back_at_once(cut: &Cut, onward: Option<&Onward>) -> bool {
-    onward.is_some_and(|onward| cut.jump && !moves_later(cut, onward.at) && onward.first)
+/// Whether a jump has no room left in its frame for the move after it, which then
+/// starts in the next one.
+fn waiting(last: &Cut, since: u32) -> bool {
+    last.jump && since == FRAME_LENGTH && last.at + GRID >= FRAME_LENGTH
+}
+
+/// Where a move from the last cut stops on its way to the first one of a frame that
+/// starts `since` samples after that of the last: in the frame of the last, and in
+/// this one.
+fn stops(last: &Cut, since: u32, first: u32, offset: u32) -> [Option<u32>; 2] {
+    // The first sample this frame can name is further from the last cut than a ramp
+    // lasts. That cut is then the only one of its frame, being before a step into it,
+    // so there is room for one a step later. After a jump, the move starts there as it
+    // is.
+    let short = since == FRAME_LENGTH && offset > last.at && !last.jump;
+    // As far after the last cut as a ramp lasts.
+    let furthest = last.at.saturating_sub(offset) / GRID * GRID + offset;
+    let waiting = waiting(last, since);
+    let at = if waiting { offset } else { furthest };
+    let needed = waiting || since + first > last.at + MAX_RAMP;
+    [
+        short.then_some(last.at + GRID),
+        (needed && first > at).then_some(at),
+    ]
 }
 
 /// The objects of a cut, each at the place it is to get to; none where that is what
@@ -488,7 +494,8 @@ fn says(cut: &Cut, to: &[Place], said: &mut Vec<Object>, needed: bool) -> Option
 }
 
 /// How many updates [`Moves::frame`] makes of these cuts, `last` being the one before
-/// them, if they need not say again what holds: never fewer than it does.
+/// them, if they need not say again what holds. One that [`stops`] adds later to a
+/// frame of one cut is not among them.
 fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usize {
     // What the one before says: where everything has got to by the first of these.
     let mut said = Vec::new();
@@ -508,11 +515,18 @@ fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usiz
         if moves.is_none_or(|(_, then)| cut.jump && moves_later(cut, then)) {
             say(&cut.after.iter().map(place).collect::<Vec<_>>());
         }
-        match moves {
-            // Most often to a place on the way, which has not been said.
-            Some(_) if index + 1 == cuts.len() && !back_at_once(cut, onward) => count += 1,
-            Some((before, _)) => say(before),
-            None => {}
+        if let Some((before, _)) = moves {
+            let first = onward.and_then(|onward| onward.first);
+            let straight = index + 1 < cuts.len()
+                || first.is_some_and(|(first, offset)| {
+                    stops(cut, FRAME_LENGTH, first, offset) == [None; 2]
+                });
+            if straight {
+                say(before);
+            } else {
+                // To a place on the way, which has not been said.
+                count += 1;
+            }
         }
     }
     count
@@ -938,6 +952,26 @@ mod tests {
             let master = vec![first.into_iter().chain(jumps).chain(last).collect()];
             let (updates, _) = updates(&master, 8);
             assert_eq!(heard(&updates, 0, 20_000), 1.0);
+        }
+    }
+
+    /// A ramp that is turned back at once, before it has got anywhere, is no update.
+    #[test]
+    fn a_ramp_turned_back_at_once_leaves_room_for_the_others() {
+        let start = 2 * FRAME - u64::from(METADATA_LEAD);
+        let at = [0, 128, 384, 640, 896, 1152, 1408];
+        let x = |n: usize| if n.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let jumps = at.iter().enumerate();
+        let jumps = jumps.map(|(n, at)| keyframe(start + at, 0, x(n)));
+        let turned = [
+            keyframe(start + 1792, 1024, -1.0),
+            keyframe(start + 1800, 1024, 1.0),
+        ];
+        let first = [keyframe(0, 0, -1.0)];
+        let master = vec![first.into_iter().chain(jumps).chain(turned).collect()];
+        let (updates, _) = updates(&master, 6);
+        for (n, at) in at.iter().enumerate() {
+            assert_eq!(heard(&updates, 0, (start + at) as i64 + 64), x(n), "{n}");
         }
     }
 
