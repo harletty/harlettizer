@@ -1,6 +1,7 @@
 //! The `harlettizer` command line.
 
 mod ac3;
+mod ac4;
 mod batch;
 mod convert;
 #[cfg(test)]
