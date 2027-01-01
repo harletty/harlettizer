@@ -154,6 +154,16 @@ impl Output {
         toc: &Toc,
         samples: u64,
     ) -> Result<Self> {
+        // Before it is opened, which waits for who reads it.
+        #[cfg(unix)]
+        if let (Container::Mp4, Ok(there)) = (container, std::fs::metadata(path)) {
+            use std::os::unix::fs::FileTypeExt;
+            if there.file_type().is_fifo() {
+                let why =
+                    "is a FIFO, and its start is what an MP4 has written last; name an `.ac4`";
+                return Err(Error::refused(path, why));
+            }
+        }
         let (file, place) = Staged::create(path)?;
         let stream = Stream::new(container, file, toc, samples).map_err(|e| Error::io(path, e))?;
         Ok(Self {

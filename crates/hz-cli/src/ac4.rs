@@ -280,9 +280,12 @@ fn encode_on(config: Config, threads: bool, waiting: usize) -> Result<()> {
         for &sample in block.signals.iter().chain(&block.lfe).flatten() {
             peak = peak.max(sample.abs());
         }
-        let full_band: Vec<&[f32]> = block.signals.iter().map(Vec::as_slice).collect();
+        let mut full_band = [&[][..]; MAX_DOWNMIX];
+        for (to, signal) in full_band.iter_mut().zip(&block.signals) {
+            *to = signal;
+        }
         let signals = Signals {
-            full_band: &full_band,
+            full_band: &full_band[..block.signals.len()],
             lfe: block.lfe.as_deref(),
         };
         let independent = encoder
@@ -337,11 +340,12 @@ fn encode_on(config: Config, threads: bool, waiting: usize) -> Result<()> {
     if let Some(hertz) = crossover {
         println!("  crossover    {hertz} Hz: a decoder makes what is above from what is below");
     }
-    let written = std::fs::metadata(out).map_err(|e| Error::io(out, e))?;
-    match written.is_file() {
-        true => println!("  wrote        {}, {} bytes", out.display(), written.len()),
-        // A FIFO or a device has no size.
-        false => println!("  wrote        {}", out.display()),
+    match std::fs::metadata(out) {
+        Ok(file) if file.is_file() => {
+            println!("  wrote        {}, {} bytes", out.display(), file.len());
+        }
+        // A FIFO or a device has no size, and who reads a FIFO may have removed its name.
+        _ => println!("  wrote        {}", out.display()),
     }
     Ok(())
 }
@@ -1463,6 +1467,38 @@ mod tests {
         let said = said.unwrap_err().to_string();
         assert!(said.contains("would destroy the input"), "{said}");
         assert!(std::fs::read(&out).unwrap() == whole);
+    }
+
+    /// A raw stream goes into one whole, also where its reader takes the name away as
+    /// soon as it is open. An MP4 cannot, which is said without waiting for a reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_takes_a_raw_stream_and_no_mp4() {
+        let dir = fixtures::scratch("ac4", "fifo");
+        let input = fixtures::master_of_objects(&dir, 9000, 2);
+        let whole = encode(config(input.clone(), dir.join("o.ac4")), false).unwrap();
+        let [raw, mp4] = ["fifo.ac4", "fifo.mp4"].map(|name| {
+            let path = dir.join(name);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            path
+        });
+        let from = raw.clone();
+        let reader = std::thread::spawn(move || {
+            let mut fifo = std::fs::File::open(&from).unwrap();
+            std::fs::remove_file(&from).unwrap();
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut fifo, &mut read).unwrap();
+            read
+        });
+        encode_on(config(input.clone(), raw), false, MOST_WAITING).unwrap();
+        assert!(reader.join().unwrap() == whole);
+
+        // Open at both ends, so that nothing waits if it is not refused.
+        let both = std::fs::File::options().read(true).write(true).open(&mp4);
+        let _both = both.unwrap();
+        let said = encode(config(input, mp4), false).unwrap_err();
+        assert!(said.contains("name an `.ac4`"), "{said}");
     }
 
     /// A gain that makes of a sound what is no number any more, of an object or a feed.

@@ -467,7 +467,7 @@ enum Command {
         input: PathBuf,
 
         /// Write the stream here: an `.mp4`, or an `.ac4`. A file that is there
-        /// is replaced on Unix, and refused elsewhere.
+        /// is replaced on Unix, and refused elsewhere. A FIFO takes an `.ac4` only.
         #[arg(long)]
         out: PathBuf,
 
