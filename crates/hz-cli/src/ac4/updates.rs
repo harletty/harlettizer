@@ -221,9 +221,10 @@ impl Moves {
             .into_iter()
             .map(|mut keyframes| {
                 keyframes.sort_by_key(|k| k.sample_pos);
-                changes_of(&keyframes, &mut changes);
+                let path = Path::new(&keyframes);
+                changes_of(&keyframes, &path, &mut changes);
                 Walk {
-                    path: Path::new(&keyframes),
+                    path,
                     before: 0,
                     after: 0,
                     next: 0,
@@ -607,20 +608,27 @@ fn on_the_way(from: &Cut, to: &Cut, way: f64, at: u32) -> Cut {
 /// The samples at which an element moves otherwise than before, or renders
 /// otherwise, in the stream: its gain is on the samples, and what of it is not
 /// [`carried`] is nowhere. An update that says again what holds is none.
-fn changes_of(keyframes: &[Keyframe], changes: &mut Vec<u64>) {
+fn changes_of(keyframes: &[Keyframe], path: &Path, changes: &mut Vec<u64>) {
     let said = |k: &Keyframe| object(k.position, k.mode, k.spread, k.importance);
     let Some(first) = keyframes.first() else {
         return;
     };
-    let (mut held, mut arrived) = (said(first), first.sample_pos);
+    let (mut held, mut arrived, mut hint) = (said(first), first.sample_pos, 0);
     for (index, keyframe) in keyframes.iter().enumerate().skip(1) {
         let (at, now) = (keyframe.sample_pos, said(keyframe));
         let moving = arrived > at;
         if moving || now != held {
             changes.push(at);
-            // What stays where it is renders otherwise at once: its ramp has no end.
-            let moves = moving || place(&now) != place(&held);
-            let ramp = if moves { keyframe.ramp_samples } else { 0 };
+            // Where it is by now, on its way or not. What stays there renders otherwise at
+            // once: its ramp has no end.
+            let here = if moving {
+                let there = path.segment(at - 1, &mut hint).at(at);
+                place(&object(there.position, keyframe.mode, there.spread, 0.0))
+            } else {
+                place(&held)
+            };
+            let stays = same(here, place(&now));
+            let ramp = if stays { 0 } else { keyframe.ramp_samples };
             arrived = at + u64::from(ramp);
             let next = keyframes.get(index + 1).map_or(u64::MAX, |k| k.sample_pos);
             if arrived > at && arrived <= next {
@@ -1168,6 +1176,33 @@ mod tests {
         let (updates, _) = updates(&master, 4);
         for (time, there) in [(3200, 0.0), (3328, 0.5), (3456, 1.0)] {
             assert_eq!(heard(&updates, 0, time), there, "stopped, at {time}");
+        }
+    }
+
+    /// Nor has one that stops a move where the object is by then, in place or in size.
+    #[test]
+    fn a_move_stopped_where_it_is_has_no_other_end() {
+        let sized = |at, ramp, spread| Keyframe {
+            spread,
+            ..keyframe(at, ramp, -1.0)
+        };
+        let placed = [(0, 0, -1.0), (3072, 256, 1.0), (3200, 240, 0.0)];
+        let stopped = [
+            placed.map(|(at, ramp, x)| keyframe(at, ramp, x)),
+            placed.map(|(at, ramp, x)| sized(at, ramp, (x + 1.0) / 2.0)),
+        ];
+        for stopped in stopped {
+            let moving = vec![keyframe(0, 0, -1.0), keyframe(3424, 64, 1.0)];
+            let (updates, latest) = updates(&[moving, stopped.to_vec()], 4);
+            assert_eq!(latest, 0);
+            for (time, there) in [(3424, -1.0), (3456, 0.0), (3488, 1.0)] {
+                assert_eq!(heard(&updates, 0, time), there, "at {time}");
+            }
+            for (time, way) in [(3072, 0.0), (3136, 0.25), (3200, 0.5), (3440, 0.5)] {
+                let is = (heard(&updates, 1, time) + 1.0) / 2.0;
+                let is = is.max(size(&updates, 1, time));
+                assert_eq!(is, way, "stopped, at {time}");
+            }
         }
     }
 
