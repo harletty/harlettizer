@@ -162,7 +162,7 @@ pub struct AudioObject {
     pub pack_format_refs: Vec<String>,
     pub track_uid_refs: Vec<String>,
     /// What it states for all of its tracks at once, how loud, where or how important they are.
-    /// Nothing is made of it but to tell two objects apart.
+    /// Nothing is made of it but to tell two objects apart: it is not written.
     pub overall: Vec<String>,
 }
 

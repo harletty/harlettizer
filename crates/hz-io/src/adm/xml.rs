@@ -286,6 +286,9 @@ fn read_object(
     let importance = attrs.0.get("importance");
     let importance =
         importance.and_then(|rank| of_the_whole("importance", &Attrs::default(), rank));
+    if importance.is_some() {
+        parsed.ignored.note("importance");
+    }
     let mut overall: Vec<_> = importance.into_iter().collect();
     read_children(
         path,
@@ -2212,6 +2215,7 @@ mod tests {
             ["gain  0.5", "importance  5"]
         );
         assert_eq!(parsed.ignored.elements.get("gain"), Some(&1));
+        assert_eq!(parsed.ignored.elements.get("importance"), Some(&1));
         assert_eq!(parsed.ignored.elements.get("audioMatrixThing"), Some(&1));
     }
 
