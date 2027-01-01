@@ -137,6 +137,8 @@ struct Cut {
 struct Onward {
     at: u64,
     before: Vec<Place>,
+    /// Whether the next frame has its first update there, with none on the way.
+    first: bool,
 }
 
 impl Cut {
@@ -278,21 +280,23 @@ impl Moves {
         walks.collect()
     }
 
+    /// The changes to come before the end of the frame that starts here, as samples
+    /// of it.
+    fn samples(&self, start: u64) -> Vec<u32> {
+        let changes = self.changes[self.next_change..].iter();
+        let samples = changes.map(|change| change + u64::from(METADATA_LEAD) - start);
+        let within = samples.take_while(|&sample| sample < FRAME);
+        within.map(|sample| sample as u32).collect()
+    }
+
     /// The cuts of the next frame. In one that is independent there is at
     /// least one.
     fn cuts(&mut self, independent: bool) -> Vec<Cut> {
         let frame = self.cut;
         self.cut += 1;
         let start = frame * FRAME;
-        let mut samples = Vec::new();
-        while let Some(&change) = self.changes.get(self.next_change) {
-            let sample = change + u64::from(METADATA_LEAD);
-            if sample >= start + FRAME {
-                break;
-            }
-            samples.push((sample - start) as u32);
-            self.next_change += 1;
-        }
+        let samples = self.samples(start);
+        self.next_change += samples.len();
         let offset = match samples.first() {
             Some(_) => remainder(&samples),
             None => self.last.as_ref().map_or(0, |(_, cut)| cut.at % GRID),
@@ -360,9 +364,14 @@ impl Moves {
             self.last = Some((of, last));
         }
         let onward = self.changes.get(self.next_change).copied();
+        let following = self.samples(start + FRAME);
         let onward = onward.map(|change| Onward {
             at: change + u64::from(METADATA_LEAD) - start,
             before: self.got_to(change),
+            first: following.first().is_some_and(|&first| {
+                let offset = remainder(&following);
+                nearest(first, offset) == offset
+            }),
         });
         let last = self.last.as_ref().map(|(_, last)| last);
         while updates_of(&cuts, last.filter(|_| !independent), onward.as_ref()) > MAX_UPDATES {
@@ -458,6 +467,12 @@ fn moves_later(cut: &Cut, then: u64) -> bool {
     then > u64::from(cut.at + GRID) && cut.at + GRID < FRAME_LENGTH
 }
 
+/// Whether the last cut of a frame, a jump with no room there for the move after it,
+/// goes straight to where that ends, which may be where everything was.
+fn back_at_once(cut: &Cut, onward: Option<&Onward>) -> bool {
+    onward.is_some_and(|onward| cut.jump && !moves_later(cut, onward.at) && onward.first)
+}
+
 /// The objects of a cut, each at the place it is to get to; none where that is what
 /// was said, unless it has to be again.
 fn says(cut: &Cut, to: &[Place], said: &mut Vec<Object>, needed: bool) -> Option<Vec<Object>> {
@@ -473,7 +488,7 @@ fn says(cut: &Cut, to: &[Place], said: &mut Vec<Object>, needed: bool) -> Option
 }
 
 /// How many updates [`Moves::frame`] makes of these cuts, `last` being the one before
-/// them, if they need not say again what holds.
+/// them, if they need not say again what holds: never fewer than it does.
 fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usize {
     // What the one before says: where everything has got to by the first of these.
     let mut said = Vec::new();
@@ -493,8 +508,11 @@ fn updates_of(cuts: &[Cut], last: Option<&Cut>, onward: Option<&Onward>) -> usiz
         if moves.is_none_or(|(_, then)| cut.jump && moves_later(cut, then)) {
             say(&cut.after.iter().map(place).collect::<Vec<_>>());
         }
-        if let Some((before, _)) = moves {
-            say(before);
+        match moves {
+            // Most often to a place on the way, which has not been said.
+            Some(_) if index + 1 == cuts.len() && !back_at_once(cut, onward) => count += 1,
+            Some((before, _)) => say(before),
+            None => {}
         }
     }
     count
@@ -899,6 +917,58 @@ mod tests {
         for (n, at) in at.into_iter().enumerate().take(6) {
             let x = if n % 2 == 0 { 1.0 } else { -1.0 };
             assert_eq!(heard(&updates, 0, (start + at) as i64 + 128), x, "{n}");
+        }
+    }
+
+    /// Where what the last one goes on to is past the next frame's first update, that is
+    /// on the way there: one more to say, though the end of it was said already.
+    #[test]
+    fn a_move_into_the_next_frame_has_its_update_counted() {
+        let start = 2 * FRAME - u64::from(METADATA_LEAD);
+        for (from, ramp) in [(2020, 1024), (2032, 4096)] {
+            let jumps = (0..7).map(|n| {
+                let x = if n % 2 == 0 { 1.0 } else { -1.0 };
+                keyframe(start + 256 * n, 0, x)
+            });
+            let last = [
+                keyframe(start + 2016, 0, -1.0),
+                keyframe(start + from, ramp, 1.0),
+            ];
+            let first = [keyframe(0, 0, -1.0)];
+            let master = vec![first.into_iter().chain(jumps).chain(last).collect()];
+            let (updates, _) = updates(&master, 8);
+            assert_eq!(heard(&updates, 0, 20_000), 1.0);
+        }
+    }
+
+    /// Changes at any distance, and many where a frame ends: [`updates`] holds each
+    /// frame to what it takes.
+    #[test]
+    fn no_frame_has_more_than_it_takes() {
+        let mut state = 7u64;
+        let mut below = |limit: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005);
+            state = state.wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % limit
+        };
+        for round in 0..2000 {
+            let step = [1, 16, 32, 256][round % 4];
+            let master: Vec<Vec<Keyframe>> = (0..1 + round % 3)
+                .map(|_| {
+                    let (mut at, mut events) = (0, Vec::new());
+                    while at < 6 * FRAME {
+                        let ramp = [0, 0, 32, 1024, 4096][below(5) as usize];
+                        let x = [-1.0, 0.0, 1.0][below(3) as usize];
+                        events.push(keyframe(at, ramp, x));
+                        at += step * (1 + below(8));
+                        if below(4) == 0 {
+                            at = at.next_multiple_of(FRAME) + 1023 - 64 + below(96);
+                        }
+                    }
+                    events
+                })
+                .collect();
+            updates(&master, 9);
         }
     }
 
