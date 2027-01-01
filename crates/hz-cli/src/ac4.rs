@@ -112,7 +112,11 @@ fn default_threads() -> usize {
 
 /// Encode. The stream is the same, to the byte, on any number of threads.
 pub fn run(config: Config) -> Result<()> {
-    stop::watch();
+    // Nothing is to be cleared up of a FIFO or a device, and one can keep a write
+    // waiting for good: whoever asks the process to stop then ends it there and then.
+    if !std::fs::metadata(&config.out).is_ok_and(|there| !there.is_file()) {
+        stop::watch();
+    }
     let threads = config.threads.unwrap_or_else(default_threads);
     if !(1..=MOST_THREADS).contains(&threads) {
         return Err(Error::unsupported(
@@ -157,14 +161,11 @@ fn encode_on(config: Config, threads: bool, waiting: usize) -> Result<()> {
             "floating-point audio; the master formats this reads are integer PCM",
         ));
     }
-    if source.sample_rate() != SAMPLE_RATE {
-        return Err(Error::unsupported(
-            path,
-            format!(
-                "{} Hz; AC-4 is written at {SAMPLE_RATE}",
-                source.sample_rate()
-            ),
-        ));
+    // As the file says it: a master set may have one that is no whole number.
+    let rate = source.pcm_format().sample_rate;
+    if rate != f64::from(SAMPLE_RATE) {
+        let why = format!("{rate} Hz; AC-4 is written at {SAMPLE_RATE}");
+        return Err(Error::unsupported(path, why));
     }
     let total = config
         .frames
@@ -1444,6 +1445,16 @@ mod tests {
         }
         let said = refused(48_000.0, 32, true);
         assert!(said.contains("floating-point"), "{said}");
+        // A master set's audio has its rate as a number of any kind.
+        let set = fixtures::master_of_objects(&dir, 3000, 2);
+        let audio = dir.join("m.atmos.audio");
+        let mut bytes = std::fs::read(&audio).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"desc").unwrap() + 12;
+        bytes[at..at + 8].copy_from_slice(&48_000.49f64.to_be_bytes());
+        std::fs::write(&audio, bytes).unwrap();
+        let said = encode(config(set, out.clone()), false).unwrap_err();
+        assert!(said.contains("48000.49 Hz"), "{said}");
+        assert!(!out.exists());
 
         // What is read is not to be written over, by any name.
         std::fs::rename(&input, &out).unwrap();

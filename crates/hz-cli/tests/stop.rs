@@ -28,6 +28,45 @@ fn interrupts_are_ignored() -> bool {
     mask.is_some_and(|mask| mask >> 1 & 1 == 1)
 }
 
+/// One that writes to a FIFO has nothing to clear up, and may never get to look whether
+/// it is to stop: where nobody reads it, or no more.
+#[test]
+fn an_encode_that_waits_for_a_fifo_can_be_stopped() {
+    let dir = fixtures::scratch("stop", "fifo");
+    let input = fixtures::master_of_objects(&dir, 60 * 48_000, 2);
+    let out = dir.join("o.ac4");
+    let made = Command::new("mkfifo").arg(&out).status();
+    assert!(made.unwrap().success());
+    for read in [false, true] {
+        let mut encode = Command::new(env!("CARGO_BIN_EXE_harlettizer"))
+            .arg("ac4")
+            .arg(&input)
+            .arg("--out")
+            .arg(&out)
+            .args(["--threads", "1", "--dialnorm", "-31"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Open, which waits for who writes, and never read.
+        let _reader = read.then(|| std::fs::File::open(&out).unwrap());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(encode.try_wait().unwrap().is_none(), "over already");
+        let pid = encode.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &pid]).status();
+        assert!(sent.unwrap().success());
+        let start = Instant::now();
+        while encode.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(20) {
+                encode.kill().unwrap();
+                panic!("goes on, read: {read}");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// It removes what it had written, leaves what was there before, and says so to
 /// the shell.
 #[test]
