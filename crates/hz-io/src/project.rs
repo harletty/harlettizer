@@ -58,6 +58,9 @@ pub struct Projected {
 pub struct Recovered {
     pub config: Config,
     pub events: EventStream,
+    /// The track, from 1, that holds the audio of each element, in the order the
+    /// config has them: the audio of the set has these channels and no other.
+    pub tracks: Vec<u16>,
     pub notes: Vec<String>,
 }
 
@@ -671,16 +674,23 @@ pub fn to_master(
     adm.check_speaker_gains(path)?;
     let mut notes = Vec::new();
     let mut bed = Vec::new();
-    let mut objects = Vec::new();
+    let mut objects: Vec<Object> = Vec::new();
     let mut events = Vec::new();
-    let mut next_object_id = 10u32;
+    let entries_of = |track: u16| {
+        let ids = chna.ids.iter();
+        ids.filter(move |id| id.track_index == track && !id.is_silent())
+    };
 
-    for track in 1..=channels as u16 {
-        let entries: Vec<&AudioId> = chna
-            .ids
-            .iter()
-            .filter(|id| id.track_index == track && !id.is_silent())
-            .collect();
+    // A config has its bed first, wherever the speakers are in the file.
+    let mut tracks: Vec<u16> = (1..=channels as u16).collect();
+    tracks.sort_by_cached_key(|&track| {
+        let format = entries_of(track).find_map(|id| adm.channel_format_for_track(&id.uid));
+        format.is_some_and(|format| format.type_definition == TypeDefinition::Objects)
+    });
+    let mut kept = Vec::with_capacity(tracks.len());
+
+    for track in tracks {
+        let entries: Vec<&AudioId> = entries_of(track).collect();
 
         // One channel per element is what a master set can express. A track
         // shared by two non-overlapping elements is legal ADM and has no
@@ -745,8 +755,11 @@ pub fn to_master(
                 bed.push(Channel { channel: name, id });
             }
             TypeDefinition::Objects => {
-                let id = next_object_id;
-                next_object_id += 1;
+                // From 10, or past the bed: some speakers have IDs from 10 up.
+                let id = match objects.last() {
+                    Some(object) => object.id + 1,
+                    None => bed.iter().map(|c| c.id + 1).fold(10, u32::max),
+                };
                 objects.push(Object {
                     description: None,
                     group_name: None,
@@ -773,6 +786,10 @@ pub fn to_master(
                 ));
             }
         }
+        kept.push(track);
+    }
+    if kept.is_empty() {
+        return Err(Error::malformed(path, "no track has an ADM entry"));
     }
 
     // Events are addressed by sample position across all elements, so a stream
@@ -819,6 +836,7 @@ pub fn to_master(
             sample_rate: Some(sample_rate),
             events,
         },
+        tracks: kept,
         notes,
     })
 }
@@ -1713,6 +1731,15 @@ mod tests {
         let err = to_master(path(), &projected.chna, &projected.adm, 48_000, 3)
             .expect_err("a shared track was accepted");
         assert!(err.to_string().contains("carries 2 elements"), "{err}");
+    }
+
+    #[test]
+    fn a_file_of_no_element_is_refused() {
+        let (config, events) = master();
+        let projected = to_adm(path(), &config, 0, &events, 3, 48_000, 48_000).unwrap();
+        let said = to_master(path(), &Chna::default(), &projected.adm, 48_000, 3)
+            .expect_err("a master set of nothing was made");
+        assert!(said.to_string().contains("no track has"), "{said}");
     }
 
     /// A polar position is converted onto the cube rather than dropped, and

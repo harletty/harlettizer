@@ -2,6 +2,7 @@
 //! under `target/` to write it and their outputs.
 
 use hz_io::adm::bw64;
+use hz_io::adm::chna::Chna;
 use hz_io::adm::model::AudioFormatExtended;
 use hz_io::container::wav::{RiffKind, Slot, WavReader, WavWriter};
 use std::path::{Path, PathBuf};
@@ -210,9 +211,19 @@ pub(crate) fn bw64_with(
     edit: impl Fn(&mut AudioFormatExtended),
     sound: impl Fn(u64, usize, i32) -> i32,
 ) -> PathBuf {
+    bw64_with_tracks(converted, name, |_, adm| edit(adm), sound)
+}
+
+/// [`bw64_with`], where `edit` has the track table as well.
+pub(crate) fn bw64_with_tracks(
+    converted: &Path,
+    name: &str,
+    edit: impl Fn(&mut Chna, &mut AudioFormatExtended),
+    sound: impl Fn(u64, usize, i32) -> i32,
+) -> PathBuf {
     let mut reader = WavReader::open(converted).unwrap();
     let mut description = bw64::read(converted, &reader).unwrap().unwrap();
-    edit(&mut description.parsed.adm);
+    edit(&mut description.chna, &mut description.parsed.adm);
     let chunks = bw64::chunks(&description.chna, description.adm());
     let layout = [
         Slot::Ds64,

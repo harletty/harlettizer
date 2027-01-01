@@ -149,8 +149,10 @@ pub fn run(options: Options) -> Result<()> {
         ));
     }
     config.push_str("    objects:\n");
+    // Past the bed, whose overhead channels have IDs from 10 up.
+    let first = bed.iter().map(|(_, id)| id + 1).fold(10, u32::max);
     for index in 0..options.objects {
-        config.push_str(&format!("      - ID: {}\n", 10 + index));
+        config.push_str(&format!("      - ID: {}\n", first + index));
     }
 
     // Parsing it back before writing it proves the fixture is a master set and
@@ -183,7 +185,7 @@ pub fn run(options: Options) -> Result<()> {
                 "  - ID: {}\n    samplePos: {sample}\n    active: true\n    \
                  pos: [{x}, {y}, {z}]\n    size: {size:.1}\n    importance: 1.0\n    \
                  gain: 0\n    rampLength: 1152\n{}{}",
-                10 + index,
+                first + index,
                 if snapped { "    snap: true\n" } else { "" },
                 if zoned { "    zones: no back\n" } else { "" },
             ));
