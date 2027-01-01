@@ -281,7 +281,7 @@ fn encode_on(config: Config, threads: bool, waiting: usize) -> Result<()> {
     } = Plan::new(&config, count, lfe.is_some())?;
     let parametric = carried < objects;
     let folded = count > objects;
-    let weighing = held_to(&mut elements, &source, total, folded || parametric);
+    let weighing = (folded || parametric).then(|| Weighing::of(&elements, &source, total));
     let frames = (total + OUTPUT_DELAY as u64).div_ceil(FRAME as u64);
     // Before what takes time, as it can be refused.
     let mut output = Output::create(container, out, &encoder.toc(), total)?;
@@ -631,22 +631,6 @@ fn until(keyframes: &mut Vec<Keyframe>, end: u64) {
     }
 }
 
-/// Have the elements of an encode of `total` samples as it takes them, `folds` if
-/// there are more of them than signals, and find what those are weighed by then.
-fn held_to(elements: &mut [Part], source: &Source, total: u64, folds: bool) -> Option<Weighing> {
-    if !folds {
-        return None;
-    }
-    let weighing = Weighing::of(elements, source, total);
-    // Either fold goes by whole blocks, past the last sample there is to code.
-    for part in elements {
-        if let Part::Object { keyframes, .. } = part {
-            until(keyframes, total);
-        }
-    }
-    Some(weighing)
-}
-
 /// The next block of a fold, whose first sample is the master's sample `start`, of
 /// `total`. What it comes to is counted if it has any of them: the silence before and
 /// after would make the mean error less.
@@ -687,8 +671,6 @@ struct Weighing {
 }
 
 impl Weighing {
-    /// Of the updates as they are stated, before [`until`]: what that adds in a ramp
-    /// to silence has the importance of what silences it.
     fn of(elements: &[Part], source: &Source, end: u64) -> Self {
         let ranked = elements.iter().any(|part| match part {
             Part::Object { channel, keyframes } => {
@@ -709,14 +691,17 @@ impl Weighing {
     /// Whether an object has an importance above 0 where it is heard, `within` these
     /// samples.
     fn ranks(keyframes: &[Keyframe], within: Range<u64>) -> bool {
-        let mut says: Vec<&Keyframe> = keyframes.iter().collect();
+        let mut says = keyframes.to_vec();
         says.sort_by_key(|k| k.sample_pos);
+        let (path, mut hint) = (Trajectory::new(&says), 0);
         says.iter().enumerate().any(|(index, k)| {
             // The first is what it is before that, too.
             let from = if index == 0 { 0 } else { k.sample_pos };
             let to = says.get(index + 1).map_or(u64::MAX, |next| next.sample_pos);
-            let heard = from.max(within.start) < to.min(within.end);
-            heard && k.gain != 0.0 && k.importance > 0.0
+            let to = to.min(within.end);
+            let heard = from.max(within.start) < to && k.gain != 0.0;
+            // A ramp from silence may not have left it.
+            heard && k.importance > 0.0 && path.gain(to - 1, &mut hint) != 0.0
         })
     }
 }
@@ -726,8 +711,7 @@ impl Weighing {
 ///
 /// What it states of an object that it silences is not of the sound still to be
 /// heard in that block: decoders write an importance of 0 where an object is off.
-/// Its size and its importance stay as they were, to the last sample if that is in
-/// the ramp to silence, where [`until`] has one more update. So do those of an object
+/// Its size and its importance stay as they were. So do those of an object
 /// that has stopped sounding, whatever is said of it later. And where no object that
 /// sounds has an importance above 0, nobody has ranked them, and they all matter
 /// alike: decoders write that for streams that have no importance to state. Beside
@@ -741,24 +725,22 @@ fn weighable(parts: &mut [Part], weighing: &Weighing) {
         let mut stops = weighing.stops.iter();
         let stop = stops.find(|(of, _)| of == channel).map(|&(_, stop)| stop);
         let mut heard: Option<Keyframe> = None;
-        let mut silenced = false;
-        for keyframe in keyframes {
+        keyframes.sort_by_key(|k| k.sample_pos);
+        for keyframe in &mut *keyframes {
             let silences = keyframe.gain == 0.0;
-            let cut = silenced && keyframe.sample_pos + 1 == end;
-            silenced = silences;
             keyframe.importance = match ranked {
                 true => keyframe.importance.max(LEAST_IMPORTANCE),
                 false => 1.0,
             };
             match heard {
-                Some(heard)
-                    if silences || cut || stop.is_some_and(|at| keyframe.sample_pos >= at) =>
-                {
+                Some(heard) if silences || stop.is_some_and(|at| keyframe.sample_pos >= at) => {
                     (keyframe.spread, keyframe.importance) = (heard.spread, heard.importance);
                 }
                 _ => heard = Some(*keyframe),
             }
         }
+        // Last: what it adds in a ramp to silence is as what is heard of that.
+        until(keyframes, end);
     }
 }
 
@@ -1127,10 +1109,15 @@ fn channel(samples: &[f32], stride: usize, channel: usize) -> impl Iterator<Item
 }
 
 impl Direct {
-    fn new(parts: Vec<Part>, lfe: bool, weighing: Option<&Weighing>) -> Self {
+    fn new(mut parts: Vec<Part>, lfe: bool, weighing: Option<&Weighing>) -> Self {
         let mut weights = Vec::new();
         if let Some(weighing) = weighing {
             let mut weighed = parts.clone();
+            for part in &mut parts {
+                if let Part::Object { keyframes, .. } = part {
+                    until(keyframes, weighing.end);
+                }
+            }
             weighable(&mut weighed, weighing);
             weights.extend(weighed.into_iter().map(|part| match part {
                 Part::Object { keyframes, .. } => Weights::new(keyframes),
@@ -2389,7 +2376,7 @@ mod tests {
         let feeds = feeds_of(input, &source)?;
         let shape = shape_of(elements.len(), objects, signals, None).unwrap();
         let folds = elements.len() > shape.1;
-        let weighing = held_to(&mut elements, &source, total, folds);
+        let weighing = folds.then(|| Weighing::of(&elements, &source, total));
         let mut programme = Programme {
             master: Master::new(source, feeds, total),
             lfe,
@@ -3146,13 +3133,53 @@ mod tests {
             ]
         );
         assert_eq!(weighed(&[least.to_vec()]), [vec![(0.0, 1.0); 2]]);
-        // Where an excerpt ends in the ramp to silence.
-        let cut = [
+        // Where an excerpt ends in the ramp to silence, which has one more update.
+        let mut cut = [at(0, 1.0, 0.5, 0.7), at(90, 0.0, 0.0, 0.0)];
+        cut[1].ramp_samples = 20;
+        assert_eq!(weighed(&[cut.to_vec()]), [vec![(0.5, 0.7); 3]]);
+        // Where the last sample is the first that is heard again.
+        let last = [
             at(0, 1.0, 0.5, 0.7),
             at(90, 0.0, 0.0, 0.0),
-            at(99, 0.4, 0.0, 0.0),
+            at(99, 1.0, 0.0, 0.3),
         ];
-        assert_eq!(weighed(&[cut.to_vec()]), [vec![(0.5, 0.7); 3]]);
+        let as_said = vec![(0.5, 0.7), (0.5, 0.7), (0.0, 0.3)];
+        assert_eq!(weighed(&[last.to_vec()]), [as_said]);
+        // A ramp from silence is heard from its second sample on.
+        for (from, heard) in [(97, true), (98, true), (99, false)] {
+            let mut rises = [at(0, 0.0, 0.0, 0.0), at(from, 1.0, 0.0, 0.7)];
+            rises[1].ramp_samples = 20;
+            assert_eq!(Weighing::ranks(&rises, 0..100), heard, "{from}");
+        }
+    }
+
+    /// What an object is when it is first heard is what it is folded by, at the last
+    /// sample too. One that only begins to rise there ranks no other.
+    #[test]
+    fn what_begins_at_the_last_sample_is_weighed_by_what_is_heard() {
+        let dir = fixtures::scratch("ac4", "last-sample");
+        const LAST: u64 = 3000;
+        let input = fixtures::master_on(&dir, 9000, &FEEDS, 12);
+        change_events(&input, |text| {
+            text.replace("importance: 1.0", "importance: 0.0")
+        });
+        let place = "pos: [0.5, 0.5, 0]";
+        let begins = |said: &str, frames| {
+            let silent = format!("samplePos: 0; active: true; gain: -inf; {place}; size: 0.0");
+            say_of(
+                &input,
+                7,
+                &[&silent, &format!("samplePos: {LAST}; gain: 0; {said}")],
+            );
+            made_until(&input, Some(9), None, frames).unwrap()
+        };
+        let sized = |size| format!("size: {size}; rampLength: 0");
+        assert!(begins(&sized("1.0"), LAST + 1) != begins(&sized("0.0"), LAST + 1));
+        let rising = |rank| format!("importance: {rank}; rampLength: 512");
+        for (frames, same) in [(LAST + 1, true), (LAST + 2, false)] {
+            let ranked = begins(&rising("1.0"), frames);
+            assert_eq!(ranked == begins(&rising("0.0"), frames), same, "{frames}");
+        }
     }
 
     /// What is said of an object where it is not heard, before it starts, once it has
