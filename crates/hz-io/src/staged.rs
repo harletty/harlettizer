@@ -31,9 +31,8 @@ use std::path::{Path, PathBuf};
 /// The folder has to take a new file, also where the one that is there could be
 /// written without.
 ///
-/// A link is followed. What is there and is no regular file, a FIFO or a
-/// device, holds nothing to keep and is written as it is; so is what a link
-/// that leads nowhere yet names.
+/// A link is followed, one that leads nowhere yet too. What is there and is no
+/// regular file, a FIFO or a device, holds nothing to keep and is written as it is.
 #[derive(Debug)]
 pub struct Staged {
     /// As it was named, for what is said of it.
@@ -99,7 +98,7 @@ impl Staged {
             // Nothing, or a link that leads nowhere yet.
             None => match found(out.symlink_metadata()).map_err(failed)? {
                 None => (out.to_path_buf(), None),
-                Some(link) if link.is_symlink() => return in_place(),
+                Some(link) if link.is_symlink() => (led_to(out)?, None),
                 Some(_) => return Err(failed(io::Error::other(APPEARED))),
             },
             Some(_) => return in_place(),
@@ -179,6 +178,17 @@ fn found(looked: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Where the file is to be that a link names, which leads nowhere yet.
+fn led_to(link: &Path) -> Result<PathBuf> {
+    let mut place = link.to_path_buf();
+    // One in a circle has been refused: looking for its file is an error of its own.
+    while let Ok(next) = std::fs::read_link(&place) {
+        place.set_file_name(next);
+    }
+    Staged::check(&place)?;
+    Ok(place)
 }
 
 fn put_where_nothing_was(path: &Path, place: &Path) -> io::Result<()> {
@@ -522,7 +532,10 @@ mod tests {
         let scratch = Scratch::new("link");
         let (to, out) = (scratch.0.join("to"), scratch.0.join("out"));
         symlink("to", &out).unwrap();
-        // There is nothing there yet.
+        // There is nothing there yet, and nothing is left there of what is not kept.
+        write(&out, false);
+        assert!(!to.exists());
+        assert_eq!(scratch.files(), 1);
         write(&out, true);
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
         std::fs::write(&to, "earlier").unwrap();
@@ -535,6 +548,35 @@ mod tests {
         let mode = std::fs::metadata(&to).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(scratch.files(), 2);
+    }
+
+    /// By way of others, into another directory, and to a whole path.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_yet_is_followed_to_its_end() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new("links");
+        let [out, next, dir] = ["out", "next", "dir"].map(|name| scratch.0.join(name));
+        std::fs::create_dir(&dir).unwrap();
+        symlink("next", &out).unwrap();
+        symlink("dir/last", &next).unwrap();
+        symlink(scratch.0.join("to"), dir.join("last")).unwrap();
+        write(&out, true);
+        assert_eq!(std::fs::read(scratch.0.join("to")).unwrap(), b"new");
+        assert!(out.is_symlink() && next.is_symlink() && dir.join("last").is_symlink());
+        assert_eq!(scratch.files(), 4);
+        // None that goes in a circle, nor into a directory that is not there.
+        let ends = ["circle", "no/out", "to/", "dir/."];
+        for (n, end) in ends.into_iter().enumerate() {
+            let link = scratch.0.join(if n == 0 {
+                "circle".into()
+            } else {
+                format!("{n}")
+            });
+            symlink(end, &link).unwrap();
+            Staged::create(&link).unwrap_err();
+        }
+        assert_eq!(scratch.files(), 4 + ends.len());
     }
 
     #[cfg(unix)]

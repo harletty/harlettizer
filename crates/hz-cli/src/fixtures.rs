@@ -4,7 +4,7 @@
 use hz_io::adm::chna::Chna;
 use hz_io::adm::model::AudioFormatExtended;
 use hz_io::adm::{bw64, xml};
-use hz_io::container::wav::{RiffKind, Slot, WavReader, WavWriter};
+use hz_io::container::wav::{RiffKind, Slot, WavFormat, WavReader, WavWriter};
 use std::path::{Path, PathBuf};
 
 /// A master set in `dir`, `samples` long, of a 7.1 bed and two objects
@@ -240,6 +240,18 @@ pub(crate) fn bw64_written(
     written: impl Fn(&mut Chna, &mut AudioFormatExtended) -> String,
     sound: impl Fn(u64, usize, i32) -> i32,
 ) -> PathBuf {
+    let format = *WavReader::open(converted).unwrap().format();
+    bw64_as(converted, name, format, written, sound)
+}
+
+/// [`bw64_written`], its samples in `format`.
+pub(crate) fn bw64_as(
+    converted: &Path,
+    name: &str,
+    format: WavFormat,
+    written: impl Fn(&mut Chna, &mut AudioFormatExtended) -> String,
+    sound: impl Fn(u64, usize, i32) -> i32,
+) -> PathBuf {
     let mut reader = WavReader::open(converted).unwrap();
     let mut description = bw64::read(converted, &reader).unwrap().unwrap();
     let text = written(&mut description.chna, &mut description.parsed.adm);
@@ -253,7 +265,6 @@ pub(crate) fn bw64_written(
         Slot::Other(chunks[1].clone()),
     ];
     let path = converted.with_file_name(name);
-    let format = *reader.format();
     let mut writer = WavWriter::create_with_layout(&path, RiffKind::Bw64, format, &layout).unwrap();
     let channels = format.pcm.channels as usize;
     let mut samples = vec![0; reader.frames() as usize * channels];
