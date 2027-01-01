@@ -767,6 +767,14 @@ mod tests {
             format.type_definition = TypeDefinition::HigherOrderAmbisonics;
         });
         as_alone(&none, &input.with_file_name("converted.wav"));
+        // Both of such a type: the track is left out, as it is with one.
+        let apart = shared(&input, 1, |[(_, first), (object, second)]| {
+            object.start = at(4000);
+            for format in [first, second] {
+                format.type_definition = TypeDefinition::HigherOrderAmbisonics;
+            }
+        });
+        assert_eq!(heard(&apart).1.len(), 1);
         // Nothing is heard: the one that can be written is there, whichever is first.
         for other in [0, 1] {
             let none = shared(&input, 1, |mut both| {

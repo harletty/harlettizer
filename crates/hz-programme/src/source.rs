@@ -77,7 +77,8 @@ impl Described {
     ///
     /// Of elements that share a track, those that are silent all through are left
     /// out, and so are those that say what the first says. Any other is refused: it
-    /// would be lost, and nothing would tell.
+    /// would be lost, and nothing would tell. Where nothing is made of either, both
+    /// are left out later, and that is told.
     fn settle_tracks(&mut self, path: &Path, channels: u32, frames: u64) -> Result<()> {
         for number in 1..=channels as u16 {
             let ids = self.chna.ids.iter();
@@ -93,7 +94,10 @@ impl Described {
                 let mut written = elements.iter().filter(|element| is_made(element.format));
                 written.next().unwrap_or(&elements[0])
             });
-            if let Some(other) = heard.find(|other| !other.says_what(kept)) {
+            let lost = |other: &&Element| {
+                (is_made(kept.format) || is_made(other.format)) && !other.says_what(kept)
+            };
+            if let Some(other) = heard.find(lost) {
                 return Err(Error::unsupported(
                     path,
                     format!(
