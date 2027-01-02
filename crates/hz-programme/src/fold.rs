@@ -122,31 +122,95 @@ pub struct Classed {
     keyframes: Vec<Keyframe>,
     next: usize,
     current: Keyframe,
-    /// Whether the scene is told its size and its importance.
-    weighed: bool,
+    /// What the scene is told of its size and its importance, if it is.
+    weights: Option<Weights>,
+}
+
+/// How wide an object is and what it is worth, for a block that ends at a sample: as
+/// it was at the last sample that was heard of it, which may be before that one. An
+/// update counts from where it is heard, by what has been reached of it. One that
+/// silences the object says nothing of the sound still in the block, nor does one whose
+/// rise from silence has not begun. Before anything is heard, it is as stated.
+pub struct Weights {
+    path: Path,
+    hint: usize,
+    keyframes: Vec<Keyframe>,
+    next: usize,
+    current: Keyframe,
+    /// Samples of the object there are.
+    end: u64,
+    heard: Option<(f64, f64)>,
+}
+
+impl Weights {
+    /// By its updates, in order, of an object that is not heard from sample `end` on.
+    pub fn new(keyframes: Vec<Keyframe>, end: u64) -> Self {
+        Self {
+            path: Path::new(&keyframes),
+            hint: 0,
+            next: 0,
+            // In force from the start, whenever its update comes.
+            current: Keyframe {
+                sample_pos: 0,
+                ..path::start(&keyframes)
+            },
+            keyframes,
+            end,
+            heard: None,
+        }
+    }
+
+    /// Its size and its importance for a block that ends at sample `at`, which is no
+    /// earlier than the last.
+    pub fn at(&mut self, at: u64) -> (f64, f64) {
+        let at = at.min(self.end.saturating_sub(1));
+        while let Some(&next) = self.keyframes.get(self.next)
+            && next.sample_pos <= at
+        {
+            if next.sample_pos > self.current.sample_pos {
+                self.reach(next.sample_pos - 1);
+            }
+            self.current = next;
+            self.next += 1;
+        }
+        let there = self.reach(at);
+        self.heard.unwrap_or(there)
+    }
+
+    /// Take what there is at sample `at`, the last so far at which the current update is
+    /// in force. If nothing is heard there, nothing was since it came: a gain that goes
+    /// in a line to another than 0 is 0 at its start only.
+    fn reach(&mut self, at: u64) -> (f64, f64) {
+        let there = self.path.segment(at, &mut self.hint).at(at);
+        let weights = (there.spread, self.current.importance);
+        if self.current.gain != 0.0 && there.gain != 0.0 {
+            self.heard = Some(weights);
+        }
+        weights
+    }
 }
 
 impl Member {
     /// An object whose class the fold keeps, from its updates. It is folded as
     /// a point that matters as much as any other: see [`Member::weighed`].
     pub fn classed(keyframes: Vec<Keyframe>) -> Self {
-        Self::of(keyframes, false)
+        Self::of(keyframes, None)
     }
 
-    /// As [`Member::classed`], and folded as wide as its updates have it there, in a
-    /// ramp too, and for what they say it is worth.
-    pub fn weighed(keyframes: Vec<Keyframe>) -> Self {
-        Self::of(keyframes, true)
+    /// As [`Member::classed`], and folded as wide as `weights` has it there and for
+    /// what that says it is worth.
+    pub fn weighed(keyframes: Vec<Keyframe>, weights: Weights) -> Self {
+        Self::of(keyframes, Some(weights))
     }
 
-    fn of(keyframes: Vec<Keyframe>, weighed: bool) -> Self {
+    fn of(keyframes: Vec<Keyframe>, weights: Option<Weights>) -> Self {
         Self::Classed(Box::new(Classed {
             path: Path::new(&keyframes),
             hint: 0,
             current: path::start(&keyframes),
             keyframes,
             next: 0,
-            weighed,
+            weights,
         }))
     }
 }
@@ -257,7 +321,7 @@ impl Reader {
                         keyframes,
                         next,
                         current,
-                        weighed,
+                        weights,
                     } = &mut **classed;
                     let there = gained(signal, path, hint, at, frames, end, |n| {
                         sample(carry, n, channel)
@@ -268,8 +332,8 @@ impl Reader {
                         mode: current.mode,
                         ..SceneSource::default()
                     };
-                    if *weighed {
-                        (told.size, told.importance) = (there.spread, current.importance);
+                    if let Some(weights) = weights {
+                        (told.size, told.importance) = weights.at(end);
                     }
                     told
                 }
@@ -866,7 +930,10 @@ mod tests {
             },
         ];
         let members = vec![
-            (0, Member::weighed(keyframes.clone())),
+            (0, {
+                let weights = Weights::new(keyframes.clone(), u64::MAX);
+                Member::weighed(keyframes.clone(), weights)
+            }),
             (0, Member::classed(keyframes)),
             (0, Member::classed(vec![keyframe(0, 1.0, 1.0, 0)])),
         ];
@@ -887,6 +954,63 @@ mod tests {
             let energies: Vec<f64> = scene.iter().map(|o| o.energy).collect();
             assert_eq!(folder.energies, energies);
         }
+    }
+
+    /// Whatever comes after the last sample that is heard, and however far an update
+    /// has come there, a block is weighed by that sample.
+    #[test]
+    fn an_object_is_weighed_as_it_was_last_heard() {
+        let said = |sample_pos, gain, spread, importance, ramp_samples| Keyframe {
+            spread,
+            importance,
+            ..keyframe(sample_pos, 0.0, gain, ramp_samples)
+        };
+        let first = said(0, 1.0, 0.2, 0.5, 0);
+        let off = said(200, 0.0, 0.0, 0.0, 0);
+        let at = |updates: &[Keyframe], end, blocks: &[u64]| {
+            let mut weights = Weights::new(updates.to_vec(), end);
+            let of = |&at: &u64| weights.at(at);
+            let (size, worth): (Vec<f64>, Vec<f64>) = blocks.iter().map(of).unzip();
+            (
+                size.iter()
+                    .map(|x| (x * 1e6).round() / 1e6)
+                    .collect::<Vec<_>>(),
+                worth,
+            )
+        };
+        let all = u64::MAX;
+        // Switched off, or in a ramp to silence, and on again.
+        let on = said(300, 1.0, 0.8, 0.1, 0);
+        let is = at(&[first, off, on], all, &[199, 200, 299, 300]);
+        assert_eq!(is, (vec![0.2, 0.2, 0.2, 0.8], vec![0.5, 0.5, 0.5, 0.1]));
+        let fades = said(200, 0.0, 0.0, 0.0, 50);
+        assert_eq!(
+            at(&[first, fades], all, &[210, 260]),
+            (vec![0.2; 2], vec![0.5; 2])
+        );
+        // A size is as far as it had come, be it cut by silence or by the end.
+        let grows = said(100, 1.0, 1.0, 0.7, 800);
+        for (updates, end) in [(&[first, grows, off][..], all), (&[first, grows], 200)] {
+            let is = at(updates, end, &[150, 250, 5000]);
+            assert_eq!(is, (vec![0.25, 0.299, 0.299], vec![0.7; 3]));
+        }
+        // A rise is heard from its second sample on, from the size there was in silence.
+        let rises = said(300, 1.0, 1.0, 0.1, 100);
+        let is = at(&[first, off, rises], all, &[300, 301, 350]);
+        assert_eq!(is, (vec![0.2, 0.01, 0.5], vec![0.5, 0.1, 0.1]));
+        // One that ends before it has begun is not.
+        let again = said(301, 0.0, 0.0, 0.0, 0);
+        let is = at(&[first, off, rises, again], all, &[400]);
+        assert_eq!(is, (vec![0.2], vec![0.5]));
+        // What the first says is so before it, even where another takes its place.
+        let [stated, silenced] = [said(50, 1.0, 0.2, 0.5, 0), said(50, 0.0, 1.0, 1.0, 0)];
+        let is = at(&[stated, silenced], all, &[90]);
+        assert_eq!(is, (vec![0.2], vec![0.5]));
+        // Nothing heard yet: as stated.
+        assert_eq!(
+            at(&[off, on], all, &[10, 250, 300]),
+            (vec![0.0, 0.0, 0.8], vec![0.0, 0.0, 0.1])
+        );
     }
 
     /// A block comes out once the blocks its window reaches ahead are in,

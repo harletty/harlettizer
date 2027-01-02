@@ -103,3 +103,20 @@ fn ac4_says_what_is_not_as_it_was() {
         "{notes}"
     );
 }
+
+/// One of more objects than signals, which are held under what is coded themselves.
+#[test]
+fn ac4_says_that_an_object_is_clipped() {
+    let dir = fixtures::scratch("feeds", "clipped");
+    let master = fixtures::master_of_objects(&dir, 3000, 12);
+    let events = master.with_extension("atmos.metadata");
+    let text = std::fs::read_to_string(&events).unwrap();
+    std::fs::write(&events, text.replace("gain: 0\n", "gain: 40\n")).unwrap();
+    let out = dir.join("out.ac4");
+    let made = run(&["ac4"], &master, &["--out", out.to_str().unwrap()]);
+    let said = String::from_utf8(made.stderr).unwrap();
+    assert!(
+        said.contains("an object peaks at 12.50 of full scale"),
+        "{said}"
+    );
+}
