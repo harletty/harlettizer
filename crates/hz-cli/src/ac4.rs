@@ -39,9 +39,9 @@ use hz_cluster::scene::Source as Told;
 use hz_core::{Error, Result};
 use hz_io::adm::model::TypeDefinition;
 use hz_io::container::SampleFormat;
-use hz_programme::fold::{Folder, Member};
+use hz_programme::fold::{Folder, Member, Weights};
 use hz_programme::mix::{Mixer, Mixing};
-use hz_programme::path::{self, Path as Trajectory};
+use hz_programme::path::Path as Trajectory;
 use hz_programme::progress::Progress;
 use hz_programme::source::{Source, gains_of, tracks};
 use hz_programme::{Part, parts_of};
@@ -706,55 +706,48 @@ impl Weighing {
     }
 }
 
-/// Have the updates say what a fold weighs their objects by, which is not all
-/// that a master states.
+/// What a fold weighs each of these by, and have each stay as it is at the last sample
+/// there is to code: either fold goes by whole blocks, past that one.
 ///
-/// What it states of an object that it silences is not of the sound still to be
-/// heard in that block: decoders write an importance of 0 where an object is off.
-/// Its size and its importance stay as they were. So do those of an object
-/// that has stopped sounding, whatever is said of it later. And where no object that
-/// sounds has an importance above 0, nobody has ranked them, and they all matter
-/// alike: decoders write that for streams that have no importance to state. Beside
-/// objects that have one, they matter by [`LEAST_IMPORTANCE`].
-fn weighable(parts: &mut [Part], weighing: &Weighing) {
-    let &Weighing { ranked, end, .. } = weighing;
-    for part in parts {
-        let Part::Object { channel, keyframes } = part else {
-            continue;
+/// Where no object that sounds has an importance above 0, nobody has ranked them, and
+/// they all matter alike: decoders write that for streams that have no importance to
+/// state. Beside objects that have one, they matter by [`LEAST_IMPORTANCE`].
+fn weigh(parts: &mut [Part], weighing: &Weighing) -> Vec<Weights> {
+    let mut stops = weighing.stops.iter().peekable();
+    let of = |part: &mut Part| {
+        let stop = stops.next_if(|(channel, _)| *channel == part.channel());
+        let end = stop.map_or(weighing.end, |&(_, stop)| stop);
+        let Part::Object { keyframes, .. } = part else {
+            return Weights::new(Vec::new(), end);
         };
-        let mut stops = weighing.stops.iter();
-        let stop = stops.find(|(of, _)| of == channel).map(|&(_, stop)| stop);
-        let mut heard: Option<Keyframe> = None;
         keyframes.sort_by_key(|k| k.sample_pos);
-        for keyframe in &mut *keyframes {
-            let silences = keyframe.gain == 0.0;
-            keyframe.importance = match ranked {
-                true => keyframe.importance.max(LEAST_IMPORTANCE),
-                false => 1.0,
-            };
-            match heard {
-                Some(heard) if silences || stop.is_some_and(|at| keyframe.sample_pos >= at) => {
-                    (keyframe.spread, keyframe.importance) = (heard.spread, heard.importance);
-                }
-                _ => heard = Some(*keyframe),
-            }
-        }
-        // Last: what it adds in a ramp to silence is as what is heard of that.
-        until(keyframes, end);
-    }
+        let worth = |k: &Keyframe| match weighing.ranked {
+            true => k.importance.max(LEAST_IMPORTANCE),
+            false => 1.0,
+        };
+        let weighed = keyframes.iter().map(|k| Keyframe {
+            importance: worth(k),
+            ..*k
+        });
+        let weights = Weights::new(weighed.collect(), end);
+        until(keyframes, weighing.end);
+        weights
+    };
+    parts.iter_mut().map(of).collect()
 }
 
 /// The elements of a master as a fold takes them.
 fn members(mut parts: Vec<Part>, weighing: &Weighing) -> Vec<(usize, Member)> {
-    weighable(&mut parts, weighing);
+    let weights = weigh(&mut parts, weighing);
     // The bed channels are folded as any object is, as `ac3 --joc` folds them: a
     // 7.1.2 bed would take every signal there is. Nor are they kept in the class
     // that snaps: the elements it shares out among them would snap a channel to
     // a speaker that is not its own.
     parts
         .into_iter()
-        .map(|part| match part {
-            Part::Object { channel, keyframes } => (channel, Member::weighed(keyframes)),
+        .zip(weights)
+        .map(|(part, weights)| match part {
+            Part::Object { channel, keyframes } => (channel, Member::weighed(keyframes, weights)),
             Part::Bed {
                 channel, position, ..
             } => (
@@ -990,36 +983,6 @@ struct Direct {
     samples: Vec<f32>,
 }
 
-/// How wide an element is and what it is worth, as [`weighable`] has them: in a ramp
-/// it is as wide as it has come to, and worth what it is on its way to.
-struct Weights {
-    path: Trajectory,
-    hint: usize,
-    keyframes: Vec<Keyframe>,
-    next: usize,
-    current: Keyframe,
-}
-
-impl Weights {
-    fn new(mut keyframes: Vec<Keyframe>) -> Self {
-        keyframes.sort_by_key(|k| k.sample_pos);
-        Self {
-            path: Trajectory::new(&keyframes),
-            hint: 0,
-            next: 0,
-            current: path::start(&keyframes),
-            keyframes,
-        }
-    }
-
-    /// Those at sample `at`, no earlier than what was last asked for.
-    fn at(&mut self, at: u64) -> (f64, f64) {
-        path::advance(&self.keyframes, &mut self.next, &mut self.current, at);
-        let there = self.path.segment(at, &mut self.hint).at(at);
-        (there.spread, self.current.importance)
-    }
-}
-
 /// The master's elements folded into as many as there are signals.
 ///
 /// A block of the fold is a frame's samples of the master, its elements going
@@ -1112,17 +1075,7 @@ impl Direct {
     fn new(mut parts: Vec<Part>, lfe: bool, weighing: Option<&Weighing>) -> Self {
         let mut weights = Vec::new();
         if let Some(weighing) = weighing {
-            let mut weighed = parts.clone();
-            for part in &mut parts {
-                if let Part::Object { keyframes, .. } = part {
-                    until(keyframes, weighing.end);
-                }
-            }
-            weighable(&mut weighed, weighing);
-            weights.extend(weighed.into_iter().map(|part| match part {
-                Part::Object { keyframes, .. } => Weights::new(keyframes),
-                _ => Weights::new(Vec::new()),
-            }));
+            weights = weigh(&mut parts, weighing);
         }
         // A bed channel is an object that never moves, at its speaker's place.
         let elements: Vec<(usize, Vec<Keyframe>)> = parts
@@ -2160,7 +2113,7 @@ mod tests {
             ramp_samples: 100,
             ..Keyframe::default()
         };
-        let mut weights = Weights::new(vec![event(0, 0.0, 1.0), event(100, 1.0, 0.5)]);
+        let mut weights = Weights::new(vec![event(0, 0.0, 1.0), event(100, 1.0, 0.5)], u64::MAX);
         let said = [0, 99, 100, 125, 150, 200, 900].map(|at| weights.at(at));
         let expected = [
             (0.0, 1.0),
@@ -2172,7 +2125,7 @@ mod tests {
             (1.0, 0.5),
         ];
         assert_eq!(said, expected);
-        assert_eq!(Weights::new(Vec::new()).at(5), (0.0, 1.0));
+        assert_eq!(Weights::new(Vec::new(), u64::MAX).at(5), (0.0, 1.0));
     }
 
     /// Of full scale, whatever the mix was held under.
@@ -3102,6 +3055,7 @@ mod tests {
             importance,
             ..Keyframe::default()
         };
+        // At each of their updates.
         let weighed = |of: &[Vec<Keyframe>]| {
             let parts = of.iter().map(|keyframes| Part::Object {
                 channel: 0,
@@ -3110,15 +3064,15 @@ mod tests {
             let mut parts: Vec<Part> = parts.collect();
             let ranked = of.iter().any(|k| Weighing::ranks(k, 0..100));
             let (end, stops) = (100, Vec::new());
-            weighable(&mut parts, &Weighing { ranked, end, stops });
-            let of = |part| match part {
+            let weights = weigh(&mut parts, &Weighing { ranked, end, stops });
+            let of = |(part, mut weights): (Part, Weights)| match part {
                 Part::Object { keyframes, .. } => keyframes
                     .iter()
-                    .map(|k| (k.spread, k.importance))
+                    .map(|k| weights.at(k.sample_pos))
                     .collect::<Vec<_>>(),
                 _ => unreachable!("they are objects"),
             };
-            parts.into_iter().map(of).collect::<Vec<_>>()
+            parts.into_iter().zip(weights).map(of).collect::<Vec<_>>()
         };
         let off = [
             at(0, 1.0, 0.5, 0.7),
@@ -3181,6 +3135,37 @@ mod tests {
             let ranked = begins(&rising("1.0"), frames);
             assert_eq!(ranked == begins(&rising("0.0"), frames), same, "{frames}");
         }
+    }
+
+    /// An object that is silenced keeps the weights that were heard of it, not those it
+    /// was on its way to, and what rises from there has its own once it is heard.
+    #[test]
+    fn what_is_not_reached_is_not_weighed() {
+        let dir = fixtures::scratch("ac4", "not-reached");
+        let input = fixtures::master_on(&dir, 9000, &FEEDS, 12);
+        let place = "pos: [0.5, 0.5, 0]";
+        let of = |events: &[&str], frames| {
+            let first = format!("samplePos: 0; active: true; gain: 0; {place}; size: 0.0");
+            say_of(&input, 7, &[&[first.as_str()], events].concat());
+            made_until(&input, Some(9), None, frames).unwrap()
+        };
+        // Muted, and about to rise where the excerpt ends.
+        let off = "samplePos: 2700; gain: -inf; rampLength: 0";
+        let rises = |rank| format!("samplePos: 3000; gain: 0; importance: {rank}; rampLength: 512");
+        let [low, high] = [0.1, 1.0].map(|rank| of(&[off, &rises(rank)], 3001));
+        assert!(low == high, "the importance of a rise that is not heard");
+        // On its way to a size, and muted a quarter of the way there.
+        let sized = |to: f64, ramp: u32| {
+            let grows = format!("samplePos: 1000; size: {to}; rampLength: {ramp}");
+            of(
+                &[&grows, "samplePos: 1400; gain: -inf; rampLength: 0"],
+                9000,
+            )
+        };
+        assert!(
+            sized(0.4, 800) == sized(0.8, 1600),
+            "a size that is not reached"
+        );
     }
 
     /// What is said of an object where it is not heard, before it starts, once it has
