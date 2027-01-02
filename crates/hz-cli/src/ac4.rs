@@ -2727,7 +2727,7 @@ mod tests {
         }
     }
 
-    /// A signal renders as the objects in it do if they all do alike, from when they do,
+    /// A signal renders as the objects in it do if they all do alike, for a whole block,
     /// and as any otherwise. What sounds is the same.
     #[test]
     fn a_signal_is_rendered_as_what_it_carries() {
@@ -2774,8 +2774,8 @@ mod tests {
                 }
                 (sounds, says)
             };
-            // The samples of the master before the end of the frame's block.
-            let ends = |frame: usize| ((frame + 1) * FRAME).saturating_sub(METADATA_LEAD as usize);
+            // The samples of the master before the frame's block.
+            let before = |frame: usize| (frame * FRAME).saturating_sub(METADATA_LEAD as usize);
             let case = format!("{elements} in {signals}");
             let (sounds, says) = of(&|_| [plain; 2]);
             assert!(!says.concat().contains(&true), "{case}");
@@ -2786,7 +2786,8 @@ mod tests {
             let (same, says) = of(&|_| [plain, other]);
             assert!(same == sounds, "{case}");
             for (frame, says) in says.iter().enumerate() {
-                let is = ends(frame) > LATER;
+                // Both are heard in the block that it changes in.
+                let is = before(frame) > LATER;
                 assert!(
                     says.iter().all(|&said| said == is),
                     "{case}, {frame}: {says:?}"
@@ -2803,6 +2804,44 @@ mod tests {
                 let says = says[1..].concat();
                 assert!(says.contains(&true) && says.contains(&false), "{case}");
             }
+        }
+    }
+
+    /// An object that goes from a signal to another is in both until the block's end.
+    #[test]
+    fn a_signal_is_rendered_as_what_leaves_it_too() {
+        let dir = fixtures::scratch("ac4", "downmix-moves");
+        for (elements, signals) in [(12, 7), (17, 7)] {
+            let input = fixtures::master_of_objects(&dir, 30_000, elements);
+            // Two at each place, which snap, but for one that goes across the room.
+            for n in 0..elements {
+                let angle = (n / 2) as f64;
+                let place = format!("pos: [{:.3}, {:.3}, 0]", angle.cos(), angle.sin());
+                let snap = n > 0;
+                let first = format!("samplePos: 0; gain: 0; {place}; snap: {snap}");
+                let goes = "samplePos: 15000; pos: [-1, -1, 0]; rampLength: 0";
+                let says = [first.as_str(), goes];
+                say_of(&input, 4 + n as u32, &says[..1 + usize::from(!snap)]);
+            }
+            let blocks = blocks(&input, None, Some(signals), u64::MAX).unwrap();
+            let snaps = |block: &Block| {
+                let update = block.downmix_updates.last()?;
+                Some(update.objects.iter().map(|o| o.snap).collect::<Vec<_>>())
+            };
+            let mut says: Vec<Vec<bool>> = Vec::new();
+            for block in &blocks[1..] {
+                says.push(snaps(block).unwrap_or_else(|| says.last().unwrap().clone()));
+            }
+            let case = format!("{elements} in {signals}: {says:?}");
+            let mut went = 0;
+            for pair in says.windows(2) {
+                let (was, is) = (&pair[0], &pair[1]);
+                if was.iter().zip(is).any(|(&was, &is)| was && !is) {
+                    went += 1;
+                    assert!(was.iter().zip(is).all(|(&was, &is)| was || !is), "{case}");
+                }
+            }
+            assert!(went > 0, "{case}");
         }
     }
 

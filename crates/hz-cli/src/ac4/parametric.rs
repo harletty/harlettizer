@@ -55,6 +55,8 @@ pub struct Refolded {
     told: Vec<Told>,
     /// How each signal is said to render.
     modes: Vec<Mode>,
+    /// Each object's weights, and how each renders, at the end of the block folded last.
+    from: (Vec<Vec<f64>>, Vec<Mode>),
 }
 
 #[derive(Default)]
@@ -136,6 +138,7 @@ impl Refolded {
             spare: Vec::new(),
             told: Vec::new(),
             modes: vec![Mode::default(); signals],
+            from: Default::default(),
         })
     }
 
@@ -208,8 +211,9 @@ impl Refolded {
     }
 
     /// How each signal of `block`, folded last, renders: as the objects that sound in
-    /// it, if they all render alike, and as any object otherwise. One that none sounds
-    /// in stays as it was.
+    /// it, if they all render alike, and as any object otherwise. A block goes from what
+    /// it was at its start to what it is at its end, in the weights and in how an object
+    /// renders, and both are heard in it. A signal that none sounds in stays as it was.
     ///
     /// The fold does not keep those that render differently apart, as the one into
     /// objects does: there are few signals, and a decoder that makes the objects of
@@ -218,12 +222,18 @@ impl Refolded {
         let Some(placed) = self.folder.placer.previous() else {
             return;
         };
-        let objects = || placed.weights.iter().zip(block.signals());
+        let (from, modes) = &mut self.from;
         for (signal, mode) in self.modes.iter_mut().enumerate() {
-            let mut of = objects()
-                .zip(&block.carry.modes)
-                .filter(|((to, sound), _)| to[signal] != 0.0 && sound.iter().any(|&x| x != 0.0))
-                .map(|(_, &mode)| updates::carried(mode));
+            let has = |weights: &[Vec<f64>], object: usize| {
+                weights.get(object).is_some_and(|to| to[signal] != 0.0)
+            };
+            let sounds = |object: &usize| block.signals()[*object].iter().any(|&x| x != 0.0);
+            let mut of = (0..block.signals().len())
+                .filter(|&object| has(from, object) || has(&placed.weights, object))
+                .filter(sounds)
+                .flat_map(|object| [modes.get(object), block.carry.modes.get(object)])
+                .flatten()
+                .map(|&mode| updates::carried(mode));
             if let Some(first) = of.next() {
                 *mode = match of.all(|other| other == first) {
                     true => first,
@@ -231,6 +241,8 @@ impl Refolded {
                 };
             }
         }
+        from.clone_from(&placed.weights);
+        modes.clone_from(&block.carry.modes);
     }
 
     /// The next block of objects, into the fold.
