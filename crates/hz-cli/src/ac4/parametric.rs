@@ -53,6 +53,8 @@ pub struct Refolded {
     spare: Vec<Vec<f32>>,
     /// What the second fold is told of a block's objects.
     told: Vec<Told>,
+    /// How each signal is said to render.
+    modes: Vec<Mode>,
 }
 
 #[derive(Default)]
@@ -61,6 +63,8 @@ struct Beside {
     updates: Vec<Update>,
     /// [`updates::Moves::latest`], as far as this block.
     latest: u32,
+    /// How each object renders.
+    modes: Vec<Mode>,
 }
 
 enum Objects {
@@ -131,6 +135,7 @@ impl Refolded {
             latest: 0,
             spare: Vec::new(),
             told: Vec::new(),
+            modes: vec![Mode::default(); signals],
         })
     }
 
@@ -187,8 +192,9 @@ impl Refolded {
                 kept.extend_from_slice(made);
             }
         }
-        let places = self.folder.positions().iter();
-        let places = places.map(|&position| updates::object(position, Mode::default(), 0.0, 1.0));
+        self.render(&block);
+        let places = self.folder.positions().iter().zip(&self.modes);
+        let places = places.map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0));
         let independent = independent(self.folded);
         let [spent, mut signals] = self.spent.pop().unwrap_or_default();
         self.positions
@@ -201,6 +207,32 @@ impl Refolded {
         Ok(())
     }
 
+    /// How each signal of `block`, folded last, renders: as the objects that sound in
+    /// it, if they all render alike, and as any object otherwise. One that none sounds
+    /// in stays as it was.
+    ///
+    /// The fold does not keep those that render differently apart, as the one into
+    /// objects does: there are few signals, and a decoder that makes the objects of
+    /// them has how each renders.
+    fn render(&mut self, block: &hz_programme::fold::Block<Beside>) {
+        let Some(placed) = self.folder.placer.previous() else {
+            return;
+        };
+        let objects = || placed.weights.iter().zip(block.signals());
+        for (signal, mode) in self.modes.iter_mut().enumerate() {
+            let mut of = objects()
+                .zip(&block.carry.modes)
+                .filter(|((to, sound), _)| to[signal] != 0.0 && sound.iter().any(|&x| x != 0.0))
+                .map(|(_, &mode)| updates::carried(mode));
+            if let Some(first) = of.next() {
+                *mode = match of.all(|other| other == first) {
+                    true => first,
+                    false => Mode::default(),
+                };
+            }
+        }
+    }
+
     /// The next block of objects, into the fold.
     fn make(&mut self, master: &mut Master, lfe: Option<usize>) -> Result<()> {
         let mut block = self.folder.block();
@@ -208,7 +240,9 @@ impl Refolded {
             lfe: low,
             updates,
             latest,
+            modes,
         } = &mut block.carry;
+        modes.clear();
         low.resize_with(usize::from(lfe.is_some()), Vec::new);
         let stride = master.stride;
         let mut low = |samples: &[f32]| {
@@ -228,7 +262,7 @@ impl Refolded {
                 low(&direct.samples);
                 let start = start_of(self.made);
                 direct.signals(stride, start, &mut self.spare);
-                direct.told(start + FRAME as i64 - 1, told);
+                direct.told(start + FRAME as i64 - 1, told, modes);
                 let [now, next] = [0, 1].map(|n| independent(self.made + n));
                 *updates = direct.moves.frame(now, next);
                 *latest = direct.moves.latest;
@@ -255,6 +289,7 @@ impl Refolded {
                     position,
                     ..Told::default()
                 }));
+                modes.extend_from_slice(folder.modes());
                 let objects = positions.iter().zip(folder.modes());
                 let objects =
                     objects.map(|(&position, &mode)| updates::object(position, mode, 0.0, 1.0));
