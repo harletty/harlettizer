@@ -45,7 +45,7 @@ use hz_programme::path::Path as Trajectory;
 use hz_programme::progress::Progress;
 use hz_programme::source::{Source, gains_of, tracks};
 use hz_programme::{Part, parts_of};
-use hz_render::{Keyframe, Mode};
+use hz_render::Keyframe;
 use level::Measuring;
 use output::{Container, MOST_WAITING, Output, Stated, Waiting};
 use std::ops::Range;
@@ -1118,14 +1118,12 @@ impl Direct {
 
 impl Direct {
     /// What a fold is told of the elements at sample `at` of the master, no earlier
-    /// than what [`Self::signals`] last went to, and how each renders: a bed channel
-    /// as any object, for what it is folded into.
-    fn told(&mut self, at: i64, into: &mut Vec<Told>, modes: &mut Vec<Mode>) {
+    /// than what [`Self::signals`] last went to.
+    fn told(&mut self, at: i64, into: &mut Vec<Told>) {
         let at = at.max(0) as u64;
         let elements = self.elements.iter_mut().zip(&mut self.weights);
         into.extend(elements.map(|((_, path, hint), weights)| {
             let (size, importance) = weights.at(at);
-            modes.push(weights.mode());
             Told {
                 position: path.segment(at, hint).at(at).position,
                 size,
@@ -2732,22 +2730,24 @@ mod tests {
     #[test]
     fn a_signal_is_rendered_as_what_it_carries() {
         const SAMPLES: usize = 20_000;
-        const LATER: usize = 9000;
+        // A block begins at the first, and has the two others in it.
+        const FIFTH: usize = 5 * FRAME - METADATA_LEAD as usize;
+        const WITHIN: [usize; 2] = [7680, 8640];
         let plain = "snap: false; elevation: true; zones: all";
         let other = "snap: true; elevation: false; zones: no back";
         let dir = fixtures::scratch("ac4", "downmix-modes");
         for (elements, signals) in [(12, 5), (17, 7)] {
             let input = fixtures::master_of_objects(&dir, SAMPLES, elements);
             // Two at each place, so that no signal is without, by how each renders
-            // first and later.
-            let of = |says: &dyn Fn(usize) -> [&'static str; 2]| {
+            // from when.
+            let of = |says: &dyn Fn(usize) -> Vec<(usize, &'static str)>| {
                 for n in 0..elements {
                     let angle = (n / 2) as f64;
                     let place = format!("pos: [{:.3}, {:.3}, 0]", angle.cos(), angle.sin());
-                    let [first, later] = says(n);
-                    let first = format!("samplePos: 0; gain: 0; {place}; {first}");
-                    let later = format!("samplePos: {LATER}; {later}");
-                    say_of(&input, 4 + n as u32, &[&first, &later]);
+                    let event = |(at, says)| format!("samplePos: {at}; gain: 0; {place}; {says}");
+                    let events: Vec<String> = says(n).into_iter().map(event).collect();
+                    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+                    say_of(&input, 4 + n as u32, &events);
                 }
                 let blocks = blocks(&input, None, Some(signals), u64::MAX).unwrap();
                 let sound = |b: &Block| (b.signals.clone(), b.objects.clone());
@@ -2774,32 +2774,46 @@ mod tests {
                 }
                 (sounds, says)
             };
-            // The samples of the master before the frame's block.
-            let before = |frame: usize| (frame * FRAME).saturating_sub(METADATA_LEAD as usize);
             let case = format!("{elements} in {signals}");
-            let (sounds, says) = of(&|_| [plain; 2]);
+            let (sounds, says) = of(&|_| vec![(0, plain)]);
             assert!(!says.concat().contains(&true), "{case}");
             // From the first block that the programme is in.
-            let (same, says) = of(&|_| [other; 2]);
+            let (same, says) = of(&|_| vec![(0, other)]);
             assert!(same == sounds, "{case}");
             assert!(!says[1..].concat().contains(&false), "{case}: {says:?}");
-            let (same, says) = of(&|_| [plain, other]);
+            // From the sample that a block begins at, or later in it: then both are heard.
+            for (at, from) in [(FIFTH, 5), (WITHIN[0], 6)] {
+                let (same, says) = of(&|_| vec![(0, plain), (at, other)]);
+                assert!(same == sounds, "{case}");
+                for (frame, says) in says.iter().enumerate() {
+                    let is = frame >= from;
+                    assert!(
+                        says.iter().all(|&said| said == is),
+                        "{case}, {frame}: {says:?}"
+                    );
+                }
+            }
+            // One that does not for a part of a block.
+            let [off, on] = WITHIN;
+            let (same, says) = of(&|n| match n {
+                0 => vec![(0, other), (off, plain), (on, other)],
+                _ => vec![(0, other)],
+            });
             assert!(same == sounds, "{case}");
-            for (frame, says) in says.iter().enumerate() {
-                // Both are heard in the block that it changes in.
-                let is = before(frame) > LATER;
-                assert!(
-                    says.iter().all(|&said| said == is),
+            for (frame, says) in says.iter().enumerate().skip(1) {
+                assert_eq!(
+                    says.contains(&false),
+                    frame == 5,
                     "{case}, {frame}: {says:?}"
                 );
             }
             // Where no fold keeps them apart before.
             if elements == 12 {
-                let (same, says) = of(&|n| [[plain, other][n % 2]; 2]);
+                let (same, says) = of(&|n| vec![(0, [plain, other][n % 2])]);
                 assert!(same == sounds, "{case}");
                 assert!(!says.concat().contains(&true), "{case}: {says:?}");
                 // Those of three places of the six, side by side.
-                let (same, says) = of(&|n| [[plain, other][usize::from(n < 6)]; 2]);
+                let (same, says) = of(&|n| vec![(0, [plain, other][usize::from(n < 6)])]);
                 assert!(same == sounds, "{case}");
                 let says = says[1..].concat();
                 assert!(says.contains(&true) && says.contains(&false), "{case}");

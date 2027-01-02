@@ -177,11 +177,6 @@ impl Weights {
         self.heard.unwrap_or(there)
     }
 
-    /// How the object renders there.
-    pub fn mode(&self) -> Mode {
-        self.current.mode
-    }
-
     /// Take what there is at sample `at`, the last so far at which the current update is
     /// in force. If nothing is heard there, nothing was since it came: a gain that goes
     /// in a line to another than 0 is 0 at its start only.
